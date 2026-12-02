@@ -1,0 +1,230 @@
+"""Tests for the Full-Web FDE Product Console (/console and /api/product/*)."""
+
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from fastapi.testclient import TestClient
+from app.product_server import app
+
+
+def test_product_console_ui_and_health():
+    client = TestClient(app)
+    res_health = client.get("/health")
+    assert res_health.status_code == 200
+    assert res_health.json() == {"status": "ok", "service": "fde-product-console"}
+
+    res_root = client.get("/")
+    assert res_root.status_code == 200
+    assert "Feishu-Driven Engineering · 全网页化产品总控台" in res_root.text
+
+    res_console = client.get("/console")
+    assert res_console.status_code == 200
+    assert "tab-overview" in res_console.text
+    assert "tab-tasks" in res_console.text
+    assert "tab-pipeline" in res_console.text
+    assert "tab-register" in res_console.text
+    assert "tab-knowledge" in res_console.text
+    assert "tab-audit" in res_console.text
+
+    res_js = client.get("/static/console.js")
+    assert res_js.status_code == 200
+    assert "/api/product/overview" in res_js.text
+
+    res_login = client.get("/login")
+    assert res_login.status_code == 200
+    assert "管理员登录" in res_login.text
+
+
+def test_product_console_session_login_change_password_and_structured_settings(tmp_path, monkeypatch):
+    import base64
+    from app import product_runtime
+
+    monkeypatch.setenv("FDE_PRODUCT_MODE", "1")
+    monkeypatch.setenv("FDE_CONSOLE_PUBLIC_ORIGIN", "http://testserver")
+    monkeypatch.setattr(product_runtime, "ROOT", tmp_path)
+    (tmp_path / "db").mkdir(parents=True)
+    for role in ("worker", "supervisor", "broker"):
+        (tmp_path / role).mkdir(parents=True, exist_ok=True)
+        (tmp_path / role / f"{role}_git_identity").write_text("dummy-private-key\n", encoding="utf-8")
+        (tmp_path / role / f"{role}_git_identity.pub").write_text(f"ssh-ed25519 AAAA dummy-{role}\n", encoding="utf-8")
+    product_runtime.initialize()
+    initial_pw = (tmp_path / "setup" / "admin-password").read_text(encoding="utf-8").strip()
+
+    client = TestClient(app, base_url="http://testserver")
+    # Browser anonymous GET / redirects to /login
+    r_root = client.get("/", headers={"Accept": "text/html"}, follow_redirects=False)
+    assert r_root.status_code == 302
+    assert r_root.headers["location"] == "/login"
+
+    # Anonymous API call stays 401
+    assert client.get("/api/product/settings").status_code == 401
+
+    # Wrong password rejected
+    assert client.post("/api/product/auth/login", json={"username": "admin", "password": "wrong"}).status_code == 401
+
+    # Valid login sets HttpOnly session cookie
+    r_login = client.post("/api/product/auth/login", json={"username": "admin", "password": initial_pw})
+    assert r_login.status_code == 200
+    assert "fde_console_session" in r_login.cookies
+    old_cookie = r_login.cookies["fde_console_session"]
+
+    # Authenticated session reads settings & saves structured visual fields without raw JSON
+    r_set = client.get("/api/product/settings")
+    assert r_set.status_code == 200
+    assert "structured_runtime" in r_set.json()
+
+    r_save = client.post("/api/product/settings", json={
+        "gitlab_read_token": "glpat-visual-test",
+        "feishu_app_id": "cli_visual123",
+        "feishu_app_secret": "sec-visual-123",
+        "feishu_allowed_chats": "oc_chat1",
+        "feishu_allowed_users": "ou_user1",
+        "feishu_intake_enabled": True,
+    })
+    assert r_save.status_code == 200
+    assert product_runtime.read_role("feishu")["feishu_intake_enabled"] is True
+    assert product_runtime.read_role("feishu-bridge")["enabled"] is True
+
+    # Change admin password revokes old session cookie and keeps current client authenticated
+    r_cpw = client.post("/api/product/auth/change-password", json={
+        "current_password": initial_pw,
+        "new_password": "NewStrongPassword#2026",
+    })
+    assert r_cpw.status_code == 200
+    assert client.get("/api/product/settings").status_code == 200
+
+    # Old cookie must now be rejected
+    stale_client = TestClient(app, base_url="http://testserver")
+    stale_client.cookies.set("fde_console_session", old_cookie)
+    assert stale_client.get("/api/product/settings").status_code == 401
+
+    # HTTP Basic Auth still works with new password
+    basic_hdr = base64.b64encode(b"admin:NewStrongPassword#2026").decode()
+    assert stale_client.get("/api/product/settings", headers={"Authorization": f"Basic {basic_hdr}"}).status_code == 200
+
+    # Logout clears session
+    assert client.post("/api/product/auth/logout").status_code == 200
+    assert client.get("/api/product/settings").status_code == 401
+
+
+def test_gitlab_oauth_pkce_and_real_identity_review_action(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    from uuid import uuid4
+    from app import product_console
+
+    monkeypatch.delenv("FDE_PRODUCT_MODE", raising=False)
+    monkeypatch.setattr(product_console, "_load_system_settings", lambda: {
+        "gitlab_public_url": "http://gitlab.example:8081",
+        "gitlab_internal_url": "http://gitlab.internal:8081",
+        "gitlab_oauth_client_id": "client-id-demo",
+        "gitlab_oauth_client_secret": "client-secret-demo",
+    })
+
+    tid = str(uuid4())
+    audit_recorded = []
+    notes_posted = []
+
+    def fake_db_query(sql, params=()):
+        if "FROM tasks t" in sql:
+            return [{"id": tid, "project_id": 2, "gitlab_project_id": 4, "project_path": "team/app"}]
+        if "FROM intake_execution_links" in sql:
+            return []
+        if "FROM external_actions" in sql:
+            return [{"id": str(uuid4()), "head_sha": "a" * 40, "mr_iid": 7}]
+        return []
+
+    def fake_gitlab_user_api(method, path, token=None, *, payload=None, form=None, timeout=10.0):
+        if method == "POST" and path == "/oauth/token":
+            assert form["client_id"] == "client-id-demo"
+            assert form["code"] == "auth-code-123"
+            return 200, {"access_token": "gl-oauth-token-xyz", "expires_in": 3600}
+        if method == "GET" and path == "/api/v4/user":
+            assert token == "gl-oauth-token-xyz"
+            return 200, {"id": 34, "username": "pwl", "name": "PWL", "state": "active", "bot": False, "is_admin": False}
+        if method == "GET" and path == "/api/v4/projects/4/members/all/34":
+            return 200, {"id": 34, "username": "pwl", "access_level": 40, "state": "active"}
+        if method == "GET" and path == "/api/v4/projects/4/merge_requests/7":
+            return 200, {"iid": 7, "state": "opened", "title": "Draft: fix bug", "sha": "a" * 40, "draft": True}
+        if method == "POST" and path == "/api/v4/projects/4/merge_requests/7/approve":
+            # Simulate GitLab CE free tier returning 404 on EE /approve
+            return 404, {"message": "404 Not Found"}
+        if method == "POST" and path == "/api/v4/projects/4/merge_requests/7/notes":
+            notes_posted.append(payload["body"])
+            return 201, {"id": 99, "body": payload["body"]}
+        if method == "POST" and path == "/api/v4/projects/4/merge_requests/7/award_emoji":
+            return 201, {"name": payload["name"]}
+        raise AssertionError(f"Unexpected GitLab call: {method} {path}")
+
+    monkeypatch.setattr(product_console, "_db_query", fake_db_query)
+    monkeypatch.setattr(product_console, "_gitlab_user_api", fake_gitlab_user_api)
+    monkeypatch.setattr(
+        product_console,
+        "_record_review_audit",
+        lambda *args, **kwargs: audit_recorded.append((args, kwargs)),
+    )
+
+    client = TestClient(app, base_url="http://127.0.0.1:18095")
+    # 1. Unconnected review must be rejected with 401
+    r_unauth = client.post(f"/api/product/tasks/{tid}/review-action", json={"action": "approve", "comment": "LGTM"})
+    assert r_unauth.status_code == 401
+
+    # 2. Start PKCE OAuth login
+    r_login = client.get("/api/product/gitlab/oauth/login", follow_redirects=False)
+    assert r_login.status_code == 302
+    qs = parse_qs(urlsplit(r_login.headers["location"]).query)
+    assert qs["scope"] == ["api read_user"]
+    assert qs["code_challenge_method"] == ["S256"]
+    oauth_state = qs["state"][0]
+
+    # 3. Complete callback -> sets fde_gl_session cookie
+    r_cb = client.get(f"/api/product/gitlab/oauth/callback?state={oauth_state}&code=auth-code-123", follow_redirects=False)
+    assert r_cb.status_code == 303
+    assert "fde_gl_session" in r_cb.cookies
+
+    # 4. Status shows connected real reviewer
+    st = client.get("/api/product/gitlab/oauth/status").json()
+    assert st["connected"] is True
+    assert st["user"]["username"] == "pwl"
+
+    # 5. Approve MR under real reviewer identity (GitLab CE graceful fallback + audit trail)
+    r_approve = client.post(f"/api/product/tasks/{tid}/review-action", json={"action": "approve", "comment": "测试通过，同意合入"})
+    assert r_approve.status_code == 200
+    body = r_approve.json()
+    assert body["actor"] == "pwl"
+    assert body["approval_mode"] == "gitlab-ce-note-approval"
+    assert len(notes_posted) == 1 and "FDE 审核批准" in notes_posted[0]
+    assert len(audit_recorded) == 1
+
+    # 6. Disconnect revokes session
+    assert client.post("/api/product/gitlab/oauth/logout").status_code == 200
+    assert client.get("/api/product/gitlab/oauth/status").json()["connected"] is False
+
+
+def test_product_runtime_supervisor_bridge_key_not_shadowed_by_feishu_bridge(tmp_path, monkeypatch):
+    import json
+    from app import product_runtime
+
+    monkeypatch.setattr(product_runtime, "ROOT", tmp_path)
+    (tmp_path / "db").mkdir(parents=True)
+    for role in ("worker", "supervisor", "broker"):
+        (tmp_path / role).mkdir(parents=True, exist_ok=True)
+        (tmp_path / role / f"{role}_git_identity").write_text("dummy-private-key\n", encoding="utf-8")
+        (tmp_path / role / f"{role}_git_identity.pub").write_text(f"ssh-ed25519 AAAA dummy-{role}\n", encoding="utf-8")
+    product_runtime.initialize()
+    product_runtime.save_settings({
+        "gitlab_read_token": "glpat-test-token",
+        "feishu_app_id": "cli_testapp123",
+        "feishu_app_secret": "feishu-secret-do-not-leak",
+        "feishu_allowed_chats": "oc_chat123",
+        "feishu_allowed_users": "ou_user123",
+        "feishu_runtime_json": json.dumps({"feishu_intake_enabled": True}),
+    })
+    sup = product_runtime.read_role("supervisor")
+    fb = product_runtime.read_role("feishu-bridge")
+    assert isinstance(sup["bridge_key"], str)
+    assert sup["bridge_key"].endswith("bridge_key")
+    assert "feishu-secret-do-not-leak" not in json.dumps(sup)
+    assert fb["enabled"] is True
+    assert fb["app_id"] == "cli_testapp123"

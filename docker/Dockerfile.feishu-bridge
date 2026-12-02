@@ -1,0 +1,22 @@
+# syntax=docker/dockerfile:1
+ARG FDE_GO_IMAGE=golang:1.25.5-bookworm
+FROM ${FDE_GO_IMAGE} AS builder
+WORKDIR /src
+COPY services/feishu-bridge/go.mod services/feishu-bridge/go.sum ./
+COPY services/feishu-bridge/core ./core
+COPY services/feishu-bridge/platform/feishu ./platform/feishu
+COPY services/feishu-bridge/cmd/fde-feishu ./cmd/fde-feishu
+
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go test -p=2 ./cmd/fde-feishu ./platform/feishu -run 'Test(ProductRelayEndpoint|BridgeOptions)' \
+    && CGO_ENABLED=0 go build -p=2 -trimpath -o /fde-feishu ./cmd/fde-feishu
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 0700 -o 10002 -g 10002 /var/lib/fde-feishu-bridge \
+    && install -m 0600 -o 10002 -g 10002 /dev/null /var/lib/fde-feishu-bridge/.volume
+COPY --from=builder /fde-feishu /usr/local/bin/fde-feishu
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fde-feishu"]

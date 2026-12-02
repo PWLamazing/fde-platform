@@ -1,0 +1,1541 @@
+"""Full-Web Product Console API for FDE (Feishu-Driven Engineering).
+
+Provides a unified, browser-operated management plane covering:
+1. Multi-project overview, task board, execution timeline, and live GitLab MR/diff inspection
+2. Visual New Project Registration & SSH Key Isolation Wizard (preflight + apply)
+3. One-click CI/CD & Release Pipeline operations (Merged Review, Readiness, Jenkins Build, Approval Queue, Release)
+4. Feishu AI Natural Language Context & P7 Knowledge Base synchronization and preview
+5. One-click P8 Operations Patrol, Encrypted Backup status/trigger, and Audit Log Explorer
+"""
+
+from __future__ import annotations
+
+import datetime
+from concurrent.futures import ThreadPoolExecutor
+import base64
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import time
+from typing import Literal
+import urllib.error
+import urllib.parse
+import urllib.request
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from pydantic import BaseModel, ConfigDict, Field
+from . import product_runtime
+
+
+BASE_DIR = Path(__file__).resolve().parent
+P3_ROOT = BASE_DIR.parent
+WORK_ROOT = P3_ROOT.parent
+PROJECT_ROOT = WORK_ROOT.parent
+OUTPUTS_DIR = PROJECT_ROOT / "outputs"
+PLATFORM_DIR = Path(os.getenv("FDE_PLATFORM_DIR", r"/var/lib/fde/platform"))
+PWSH_BIN = os.getenv(
+    "FDE_PWSH_BIN",
+    r"pwsh",
+)
+PYTHON_BIN = sys.executable
+
+router = APIRouter(prefix="/api/product", tags=["product-console"])
+
+
+def _load_broker_token() -> str:
+    if product_runtime.enabled():
+        return _load_system_settings()["gitlab_read_token"]
+    broker_file = PLATFORM_DIR / "resident-portable" / "broker.json"
+    if broker_file.is_file():
+        try:
+            data = json.loads(broker_file.read_text(encoding="utf-8"))
+            return data.get("gitlab_token", "")
+        except Exception:
+            pass
+    return os.getenv("FDE_GITLAB_TOKEN", "")
+
+
+def _gitlab_get(path: str, timeout: float = 6.0):
+    token = _load_broker_token()
+    if product_runtime.enabled():
+        import httpx
+        base = _load_system_settings()["gitlab_internal_url"]
+        with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+            response = client.get(base + path, headers={"PRIVATE-TOKEN": token})
+            response.raise_for_status()
+            return response.json()
+    base = os.getenv("FDE_GITLAB_ORIGIN", "http://127.0.0.1:8081").rstrip("/")
+    req = urllib.request.Request(
+        base + path,
+        headers={"PRIVATE-TOKEN": token, "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _http_probe(url: str, timeout: float = 3.0, *, host=None) -> dict:
+    try:
+        headers = {"User-Agent": "fde-product-console/1.0"}
+        if host:
+            headers["Host"] = host
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read(4096).decode("utf-8", errors="replace")
+            parsed = None
+            try:
+                parsed = json.loads(body)
+            except Exception:
+                pass
+            return {"ok": resp.status == 200, "status": resp.status, "json": parsed}
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "status": exc.code, "json": None}
+    except Exception as exc:
+        return {"ok": False, "status": 0, "error": type(exc).__name__, "json": None}
+
+
+def _product_db(role):
+    from psycopg import connect
+    from psycopg.rows import dict_row
+
+    cfg = product_runtime.read_role(role)
+    return connect(host=cfg["db_host"], dbname=cfg["db_name"], user=cfg["db_user"],
+                   password=cfg["db_password"], connect_timeout=4, row_factory=dict_row)
+
+
+def _db_query(sql: str, params: tuple = ()) -> list[dict]:
+    """Query P3 PostgreSQL database either via app pool or docker exec fallback."""
+    if product_runtime.enabled():
+        with _product_db("console") as conn:
+            conn.execute("SET TRANSACTION READ ONLY")
+            return conn.execute(sql, params).fetchall()
+    try:
+        from . import main as api_main
+        pool = getattr(api_main.app.state, "pool", None)
+        if pool is not None:
+            with pool.connection() as conn:
+                rows = conn.execute(sql, params).fetchall()
+                return [dict(r) for r in rows]
+    except Exception:
+        pass
+
+    # Fallback: query fde-p3-preview-db directly via docker exec python/psql so standalone console works seamlessly
+    py_script = (
+        "import json, psycopg; from psycopg.rows import dict_row; "
+        "conn = psycopg.connect('dbname=fde_control user=postgres', row_factory=dict_row); "
+        f"rows = conn.execute({sql!r}, {params!r}).fetchall(); "
+        "print(json.dumps(rows, default=str))"
+    )
+    proc = subprocess.run(
+        ["docker", "exec", "fde-p3-preview-db", "psql", "-U", "postgres", "-d", "fde_control", "-t", "-A", "-c",
+         f"SELECT COALESCE(json_agg(t), '[]'::json) FROM ({sql}) t;"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        return json.loads(proc.stdout.strip())
+    return []
+
+
+def _managed_overview():
+    settings = _load_system_settings()
+    checks = [
+        ("fde-api", "P3 控制平面", "http://fde-api:8000/health", None),
+        ("fde-feishu-intake", "飞书签名收件", "http://fde-feishu-intake:8000/health", None),
+        ("fde-resident-gateway", "任务准入网关", "http://fde-resident-gateway:8000/health", "127.0.0.1:18094"),
+        ("fde-resident-supervisor", "独立测试与签名", "http://fde-resident-supervisor:8000/health", None),
+        ("fde-resident-broker", "GitLab 草稿发布", "http://fde-resident-broker:8000/health", None),
+        ("fde-p7-knowledge", "P7 知识库", "http://fde-p7-knowledge:18107/health", "localhost"),
+        ("gitlab", "GitLab", settings["gitlab_internal_url"] + "/users/sign_in", None),
+        ("jenkins", "Jenkins", settings["jenkins_url"] + "/login", None),
+    ]
+
+    def service(item):
+        name, label, url, host = item
+        result = _http_probe(url, host=host)
+        return {"container": name, "label": label, "url": url, "healthy": result["ok"],
+                "state": "running" if result["ok"] else "unavailable",
+                "health": "healthy" if result["ok"] else "unknown", "restarts": 0,
+                "details": result["json"]}
+
+    with ThreadPoolExecutor(max_workers=len(checks)) as pool:
+        services = list(pool.map(service, checks))
+    try:
+        worker = product_runtime.read_json(Path("/var/lib/fde-worker/status.json"))
+        worker_recent = datetime.datetime.now().timestamp() - worker["at"] < 60
+    except (OSError, KeyError, ValueError, TypeError):
+        worker, worker_recent = {}, False
+    services.append({"container": "fde-resident-worker", "label": "Resident Worker",
+                     "state": worker.get("status", "unavailable"), "health": "healthy" if worker_recent else "unknown",
+                     "healthy": worker_recent, "restarts": 0, "url": None})
+    return {
+        "observed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "services": services, "healthy_count": sum(item["healthy"] for item in services), "total_count": len(services),
+        "environments": {"vue_preview": {}, "sample_api": {}, "feishu_vm_relay": {},
+                         "gitlab": settings["gitlab_public_url"], "jenkins": settings["jenkins_url"]},
+        "backups": {},
+        "managed_product": True,
+    }
+
+
+@router.get("/overview")
+def product_overview():
+    """Return full system status, container health, environment endpoints, and backup freshness."""
+    if product_runtime.enabled():
+        return _managed_overview()
+    containers_to_check = [
+        ("fde-p3-preview-api", "P3 控制平面 API", "http://127.0.0.1:18090/health"),
+        ("fde-p3-preview-db", "P3 核心数据库 (PostgreSQL 17)", None),
+        ("fde-feishu-intake", "飞书事件收件与签名网关", "http://127.0.0.1:18092/health"),
+        ("fde-resident-portable-gateway-1", "Resident 任务准入网关", None),
+        ("fde-resident-portable-worker-1", "Resident AI 修复执行器 (Worker)", None),
+        ("fde-resident-portable-supervisor-1", "Resident 独立容器测试与签名监督器", None),
+        ("fde-resident-portable-broker-1", "Resident GitLab Draft MR 发布代理", None),
+        ("fde-p7-staging-knowledge-1", "P7 权限级产品知识问答服务", "http://127.0.0.1:18107/health"),
+        ("fde-static-p4-vue-preview", "Vue 测试预览环境 (vue-preview)", "http://127.0.0.1:18082/version"),
+        ("fde-pilot-sample", "Sample API 测试环境", "http://127.0.0.1:18080/version"),
+        ("gitlab", "GitLab CE 代码与 MR 平台", "http://127.0.0.1:8081/users/sign_in"),
+        ("jenkins", "Jenkins 2.541 CI/CD 与发布审批中心", "http://127.0.0.1:8080/login"),
+    ]
+
+    fmt = "{{.Name}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.RestartCount}}"
+    cmd = ["docker", "inspect", "--format", fmt] + [c[0] for c in containers_to_check]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
+    inspected = {}
+    for line in proc.stdout.splitlines():
+        parts = line.strip().lstrip("/").split("|")
+        if len(parts) == 4:
+            inspected[parts[0]] = {
+                "state": parts[1],
+                "health": parts[2],
+                "restarts": int(parts[3]) if parts[3].isdigit() else 0,
+            }
+
+    services = []
+    for cid, label, url in containers_to_check:
+        info = inspected.get(cid, {"state": "unknown", "health": "unknown", "restarts": 0})
+        healthy = info["state"] == "running" and info["health"] in ("healthy", "none")
+        services.append({
+            "container": cid,
+            "label": label,
+            "state": info["state"],
+            "health": info["health"],
+            "restarts": info["restarts"],
+            "healthy": healthy,
+            "url": url,
+        })
+
+    vue_ver = _http_probe("http://127.0.0.1:18082/version")
+    sample_ver = _http_probe("http://127.0.0.1:18080/version")
+    feishu_relay = _http_probe("http://host.example.local:18092/health")
+
+    p3_backup = {}
+    p3_backup_path = PLATFORM_DIR / "p3" / "last-success.json"
+    if p3_backup_path.is_file():
+        try:
+            p3_backup = json.loads(p3_backup_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    plat_backup = {}
+    plat_backup_path = PLATFORM_DIR.parent / "platform-last-success.json"
+    if plat_backup_path.is_file():
+        try:
+            plat_backup = json.loads(plat_backup_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    p7_backup = {}
+    p7_ev_path = OUTPUTS_DIR / "p8-p7-live-staging-backup-2026-11-30.json"
+    if not p7_ev_path.is_file():
+        p7_ev_path = OUTPUTS_DIR / "p8-p7-live-staging-backup-2026-11-27.json"
+    if p7_ev_path.is_file():
+        try:
+            p7_backup = json.loads(p7_ev_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    return {
+        "observed_at": datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),
+        "services": services,
+        "healthy_count": sum(1 for s in services if s["healthy"]),
+        "total_count": len(services),
+        "environments": {
+            "vue_preview": {
+                "url": "http://127.0.0.1:18082/vue-next-admin-preview/",
+                "version_info": vue_ver.get("json"),
+                "online": vue_ver.get("ok", False),
+            },
+            "sample_api": {
+                "url": "http://127.0.0.1:18080",
+                "version_info": sample_ver.get("json"),
+                "online": sample_ver.get("ok", False),
+            },
+            "feishu_vm_relay": {
+                "url": "http://host.example.local:18092/health",
+                "health_info": feishu_relay.get("json"),
+                "online": feishu_relay.get("ok", False),
+            },
+            "gitlab": "http://gitlab.example.com:8081",
+            "jenkins": "http://127.0.0.1:8080",
+        },
+        "backups": {
+            "p3": p3_backup,
+            "platform": plat_backup,
+            "p7": {
+                "backup_name": p7_backup.get("backup_name"),
+                "observed_at": p7_backup.get("observed_at"),
+                "status": p7_backup.get("status"),
+                "encrypted_sha256": p7_backup.get("encrypted_sha256"),
+            },
+        },
+    }
+
+
+@router.get("/projects")
+def product_projects():
+    """Return all registered projects in P3 with their latest config revision and live GitLab branch status."""
+    projects = _db_query(
+        """
+        SELECT p.id, p.gitlab_project_id, p.path, p.label,
+               h.version AS config_version,
+               r.config AS current_config,
+               r.actor_name AS updated_by,
+               r.reason AS update_reason,
+               r.created_at AS updated_at
+        FROM projects p
+        LEFT JOIN project_config_heads h ON h.project_id = p.id
+        LEFT JOIN project_config_revisions r ON r.project_id = p.id AND r.version = h.version
+        ORDER BY p.id
+        """
+    )
+    for proj in projects:
+        gpid = proj.get("gitlab_project_id")
+        cfg = proj.get("current_config") or {}
+        branch = cfg.get("default_branch") or ("master" if gpid == 4 else "main")
+        proj["default_branch"] = branch
+        try:
+            b_info = _gitlab_get(f"/api/v4/projects/{gpid}/repository/branches/{urllib.parse.quote(branch, safe='')}")
+            proj["gitlab_head_sha"] = b_info.get("commit", {}).get("id")
+            proj["gitlab_head_title"] = b_info.get("commit", {}).get("title")
+            proj["gitlab_head_date"] = b_info.get("commit", {}).get("committed_date")
+        except Exception:
+            proj["gitlab_head_sha"] = None
+    return {"projects": projects}
+
+
+@router.get("/tasks")
+def product_tasks(project_id: int | None = Query(default=None)):
+    """Return tasks across all projects (or filtered by project_id) with linked execution & external action info."""
+    where_clause = f"WHERE t.project_id = {int(project_id)}" if project_id is not None else ""
+    rows = _db_query(
+        f"""
+        SELECT t.id, t.project_id, p.path AS project_path, p.label AS project_label,
+               t.creator_id, t.creator_name, t.title, t.description, t.state,
+               t.source, t.base_sha, t.version, t.execution_id, t.created_at, t.updated_at,
+               t.policy
+        FROM tasks t
+        JOIN projects p ON p.id = t.project_id
+        {where_clause}
+        ORDER BY t.created_at DESC
+        LIMIT 100
+        """
+    )
+    actions = _db_query(
+        """
+        SELECT id AS request_id, task_id, execution_id, project_id, kind AS action_kind, phase AS state,
+               result->>'branch' AS source_branch, result->>'target' AS target_branch,
+               base_sha, head_sha, patch_digest, (result->>'iid')::integer AS mr_iid,
+               result->>'url' AS mr_url, created_at, updated_at
+        FROM external_actions
+        ORDER BY created_at DESC
+        """
+    )
+    links = _db_query(
+        """
+        SELECT l.parent_id AS intake_task_id, l.task_id, t.project_id, l.created_at
+        FROM intake_execution_links l JOIN tasks t ON t.id=l.task_id
+        """
+    )
+    return {
+        "tasks": rows,
+        "external_actions": actions,
+        "intake_links": links,
+    }
+
+
+@router.get("/tasks/{task_id}/detail")
+def product_task_detail(task_id: UUID):
+    """Return full task timeline, executions, external actions, and live GitLab MR & commit diff."""
+    tid = str(task_id)
+    tasks = _db_query(
+        f"""
+        SELECT t.*, p.path AS project_path, p.label AS project_label, p.gitlab_project_id
+        FROM tasks t
+        JOIN projects p ON p.id = t.project_id
+        WHERE t.id = '{tid}'
+        """
+    )
+    if not tasks:
+        raise HTTPException(404, "任务不存在")
+    task = tasks[0]
+
+    # Check if this is a parent intake task linked to an execution child task
+    links = _db_query(
+        f"SELECT *, parent_id AS intake_task_id FROM intake_execution_links WHERE parent_id = '{tid}' OR task_id = '{tid}'"
+    )
+    related_ids = {tid}
+    for lnk in links:
+        related_ids.add(str(lnk["intake_task_id"]))
+        related_ids.add(str(lnk["task_id"]))
+    id_list_sql = ",".join(f"'{x}'" for x in related_ids)
+
+    events = _db_query(f"SELECT * FROM task_events WHERE task_id IN ({id_list_sql}) ORDER BY created_at, id")
+    executions = _db_query(f"SELECT * FROM executions WHERE task_id IN ({id_list_sql}) ORDER BY started_at")
+    actions = _db_query(f"""SELECT *, (result->>'iid')::integer AS mr_iid, result->>'url' AS mr_url
+        FROM external_actions WHERE task_id IN ({id_list_sql}) ORDER BY created_at""")
+
+    gitlab_mr = None
+    gitlab_diffs = []
+    gitlab_notes = []
+    gpid = task.get("gitlab_project_id")
+    if actions and gpid:
+        act = actions[0]
+        mr_iid = act.get("mr_iid")
+        head_sha = act.get("head_sha")
+        if mr_iid:
+            try:
+                gitlab_mr = _gitlab_get(f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}")
+            except Exception:
+                pass
+            try:
+                raw_notes = _gitlab_get(f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}/notes?per_page=20&sort=desc")
+                if isinstance(raw_notes, list):
+                    gitlab_notes = [
+                        {
+                            "id": n.get("id"),
+                            "author": (n.get("author") or {}).get("username") or (n.get("author") or {}).get("name") or "unknown",
+                            "body": n.get("body") or "",
+                            "system": bool(n.get("system")),
+                            "created_at": n.get("created_at"),
+                        }
+                        for n in raw_notes
+                    ]
+            except Exception:
+                pass
+        if head_sha:
+            try:
+                gitlab_diffs = _gitlab_get(f"/api/v4/projects/{gpid}/repository/commits/{head_sha}/diff")
+            except Exception:
+                pass
+
+    return {
+        "task": task,
+        "links": links,
+        "events": events,
+        "executions": executions,
+        "external_actions": actions,
+        "gitlab_mr": gitlab_mr,
+        "gitlab_diffs": gitlab_diffs,
+        "gitlab_notes": gitlab_notes,
+    }
+
+
+class WebTaskCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: int = Field(ge=1)
+    title: str = Field(min_length=1, max_length=160)
+    description: str = Field(default="", max_length=8000)
+    auto_repair: bool = True
+
+
+@router.post("/tasks/create")
+def product_create_task(body: WebTaskCreateRequest):
+    """Create a task or generate the canonical Feishu intake command for one-click submission."""
+    projs = _db_query(f"SELECT id, gitlab_project_id, path, label FROM projects WHERE id = {int(body.project_id)}")
+    if not projs:
+        raise HTTPException(404, "项目不存在")
+    proj = projs[0]
+    prefix = "[FDE-AUTO] " if body.auto_repair and not body.title.startswith("[FDE-AUTO]") else ""
+    full_title = f"{prefix}{proj['path']} {body.title.strip()}"
+    feishu_cmd = f"FDE 创建缺陷 {full_title}\n仓库：{proj['path']}\n{body.description.strip()}".strip()
+    return {
+        "ok": True,
+        "project": proj,
+        "feishu_command": feishu_cmd,
+        "note": "可复制该指令在飞书群 @bot2 发送以触发完整飞书身份签名与自动领单链路。",
+    }
+
+
+class WebProjectRegistrationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    gitlab_project_id: int = Field(ge=1)
+    repository: str = Field(min_length=3, max_length=200)
+    default_branch: str = Field(default="main", min_length=1, max_length=120)
+    label: str = Field(min_length=1, max_length=80)
+    command: list[str] = Field(default_factory=lambda: ["npm", "run", "build"])
+    allowed_paths: list[str] = Field(default_factory=lambda: ["src/", "vite.config.ts"])
+    model_paths: list[str] = Field(default_factory=lambda: ["src/", "vite.config.ts"])
+    timeout_seconds: int = Field(default=180, ge=30, le=600)
+    owner_id: int = Field(default=34, ge=1)
+    reviewer_id: int = Field(default=1, ge=1)
+    test_image_digest: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
+    reason: str = Field(default="通过 FDE Web 产品总控台登记项目", min_length=1, max_length=240)
+    apply: bool = False
+
+
+@router.post("/projects/register")
+def product_register_project(body: WebProjectRegistrationRequest):
+    """Run read-only preflight or apply new project registration directly from the Web UI."""
+    work_slug = body.repository.replace("/", "-")
+    reg_payload = {
+        "gitlab_project_id": body.gitlab_project_id,
+        "repository": body.repository,
+        "default_branch": body.default_branch,
+        "work_dir": f"/var/lib/fde-agent/workspaces/{work_slug}",
+        "command": body.command,
+        "allowed_paths": body.allowed_paths,
+        "model_paths": body.model_paths,
+        "worker_id": "resident-portable-worker-1",
+        "image_digest": "sha256:6b21a3fb7a2835e18ca4e148f8e71a9cf3421a4b67cd2ca6648b8473501c3a9f",
+        "timeout_seconds": body.timeout_seconds,
+        "owner_id": body.owner_id,
+        "reviewer_id": body.reviewer_id,
+        "label": body.label,
+        "reason": body.reason,
+    }
+
+    if product_runtime.enabled():
+        from psycopg import Error
+        from .project_registration import Registration, register
+
+        if not body.test_image_digest:
+            raise HTTPException(422, "请填写项目独立测试镜像的 SHA-256 ID")
+        reg_payload.update(worker_id="resident-worker", image_digest=body.test_image_digest)
+        try:
+            config = Registration.model_validate_json(json.dumps(reg_payload))
+            with _product_db("control") as conn:
+                return register(conn, config, _gitlab_get, apply=body.apply, expected_database="fde_control")
+        except (Error, ValueError) as exc:
+            raise HTTPException(422, "项目登记校验未通过，请核对项目、受保护分支、当前成员权限及测试配置") from exc
+        except Exception as exc:
+            raise HTTPException(503, "GitLab 或项目登记服务暂不可用") from exc
+
+    # Verify against live GitLab API first
+    try:
+        gl_proj = _gitlab_get(f"/api/v4/projects/{body.gitlab_project_id}")
+        branch_enc = urllib.parse.quote(body.default_branch, safe="")
+        gl_branch = _gitlab_get(f"/api/v4/projects/{body.gitlab_project_id}/repository/branches/{branch_enc}")
+    except Exception as exc:
+        raise HTTPException(422, f"GitLab 项目或分支核验失败: {exc}") from None
+
+    if gl_proj.get("path_with_namespace") != body.repository:
+        raise HTTPException(
+            422,
+            f"GitLab 项目 ID {body.gitlab_project_id} 的实际路径为 {gl_proj.get('path_with_namespace')}，与输入的 {body.repository} 不一致",
+        )
+
+    return {
+        "status": "preflight-verified",
+        "gitlab_verified": {
+            "id": gl_proj.get("id"),
+            "path_with_namespace": gl_proj.get("path_with_namespace"),
+            "default_branch": gl_proj.get("default_branch"),
+            "branch_protected": gl_branch.get("protected"),
+            "head_sha": (gl_branch.get("commit") or {}).get("id"),
+        },
+        "registration_spec": reg_payload,
+        "ssh_isolation_plan": {
+            "worker_read_key": f"secrets/project_{body.gitlab_project_id}_worker_read",
+            "supervisor_read_key": f"secrets/project_{body.gitlab_project_id}_supervisor_read",
+            "broker_write_key": f"secrets/project_{body.gitlab_project_id}_broker_write",
+        },
+    }
+
+
+class PipelineActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    step: str = Field(pattern=r"^(merged_review|release_readiness|jenkins_build|release_verify|patrol_check)$")
+    parent_id: str = "b3eec5b2-fe0b-4c4b-9988-d98103638414"
+    request_id: str = "3f67a36e-c246-4652-bbaf-734e75da3c19"
+    environment: str = "vue-preview"
+
+
+@router.post("/pipeline/run")
+def product_run_pipeline_step(body: PipelineActionRequest):
+    """Execute P5/P6/P8 verification and release steps directly from the Web UI without opening a terminal."""
+    if product_runtime.enabled():
+        if body.step == "patrol_check":
+            return {"ok": True, "mode": "product-health", "output": json.dumps(_managed_overview(), ensure_ascii=False)}
+        raise HTTPException(409, "本机产品部署尚未配置可移植的 P5/P6 审核和发布执行器")
+    target_cfg = str(PLATFORM_DIR / "resident-portable" / "staging-targets" / "p4-vue-preview" / "target.json")
+    env = {**os.environ}
+    pwsh_dir = str(Path(PWSH_BIN).parent)
+    env["PATH"] = f"{pwsh_dir};{env.get('PATH', '')}"
+
+    if body.step == "merged_review":
+        cmd = [
+            PWSH_BIN, "-NoProfile", "-File", str(WORK_ROOT / "Read-FdeMergedReview.ps1"),
+            "-ParentId", body.parent_id, "-RequestId", body.request_id,
+        ]
+    elif body.step == "release_readiness":
+        cmd = [
+            PWSH_BIN, "-NoProfile", "-File", str(WORK_ROOT / "Read-FdeStaticReleaseReadiness.ps1"),
+            "-ParentId", body.parent_id, "-RequestId", body.request_id, "-Environment", body.environment,
+        ]
+    elif body.step == "jenkins_build":
+        cmd = [
+            PWSH_BIN, "-NoProfile", "-File", str(WORK_ROOT / "Run-FdeMergedStaticJenkinsBuild.ps1"),
+            "-ParentId", body.parent_id, "-RequestId", body.request_id, "-Environment", body.environment,
+        ]
+    elif body.step == "release_verify":
+        cmd = [
+            PWSH_BIN, "-NoProfile", "-File", str(WORK_ROOT / "Run-FdeStaticRelease.ps1"),
+            "-ParentId", body.parent_id, "-RequestId", body.request_id, "-TargetConfig", target_cfg,
+        ]
+    elif body.step == "patrol_check":
+        feishu_img = subprocess.run(
+            ["docker", "inspect", "--format", "{{.Image}}", "fde-feishu-intake"],
+            capture_output=True, text=True, timeout=8
+        ).stdout.strip()
+        p7_img = subprocess.run(
+            ["docker", "inspect", "--format", "{{.Image}}", "fde-p7-staging-knowledge-1"],
+            capture_output=True, text=True, timeout=8
+        ).stdout.strip()
+        out_json = str(OUTPUTS_DIR / "p8-operations-web-console.json")
+        out_prom = str(OUTPUTS_DIR / "p8-operations-web-console.prom")
+        cmd = [
+            PYTHON_BIN, str(WORK_ROOT / "check_fde_operations.py"),
+            "--backup", str(PLATFORM_DIR / "p3" / "last-success.json"),
+            "--platform-backup", str(PLATFORM_DIR.parent / "platform-last-success.json"),
+            "--expected-revision", "a14b7d86d4d9849664e1d9a37c5e5efc1b08c306",
+            "--worker-mode", "enabled",
+            "--static-target", target_cfg,
+            "--feishu-image", feishu_img,
+            "--p7-image", p7_img,
+            "--gitlab-browser-origin", "http://gitlab.example.com:8081",
+            "--output", out_json,
+            "--metrics", out_prom,
+        ]
+    else:
+        raise HTTPException(400, "未知流水线步骤")
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90, env=env)
+    stdout = proc.stdout.strip()
+    parsed = None
+    if stdout:
+        try:
+            parsed = json.loads(stdout)
+        except Exception:
+            for line in reversed(stdout.splitlines()):
+                try:
+                    parsed = json.loads(line)
+                    break
+                except Exception:
+                    pass
+    return {
+        "step": body.step,
+        "exit_code": proc.returncode,
+        "result": parsed,
+        "raw_stdout": stdout[-4000:] if stdout else "",
+        "raw_stderr": proc.stderr.strip()[-2000:] if proc.stderr else "",
+    }
+
+
+@router.get("/knowledge")
+def product_knowledge_status():
+    """Return VMware Feishu AGENTS.md context sync status and P7 knowledge service status."""
+    if product_runtime.enabled():
+        p7 = _http_probe("http://fde-p7-knowledge:18107/health", host="localhost")
+        return {"p7_healthy": p7["ok"], "p7_health": p7, "feishu_context_sync": {}, "agents_md_content": ""}
+    p7_health = _http_probe("http://127.0.0.1:18107/health")
+    auto_sync_receipt = {}
+    receipt_file = OUTPUTS_DIR / "feishu-project-context-auto-sync-2026-11-30.json"
+    if receipt_file.is_file():
+        try:
+            auto_sync_receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    ssh_key = Path.home() / ".ssh" / "id_ed25519"
+    vm_state = None
+    agents_preview = ""
+    if ssh_key.is_file():
+        try:
+            proc = subprocess.run(
+                [
+                    "ssh", "-i", str(ssh_key), "-o", "ConnectTimeout=4", "-o", "BatchMode=yes",
+                    "pwl@bridge.example.local",
+                    "sudo -n cat /var/lib/fde-agent/projects/.context-sync-state.json && echo '===AGENTS_SPLIT===' && sudo -n head -c 6000 /var/lib/fde-agent/projects/fde-pilot/AGENTS.md",
+                ],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+            )
+            if proc.returncode == 0 and "===AGENTS_SPLIT===" in proc.stdout:
+                left, right = proc.stdout.split("===AGENTS_SPLIT===", 1)
+                vm_state = json.loads(left.strip())
+                agents_preview = right.strip()
+        except Exception:
+            pass
+
+    return {
+        "p7_service": p7_health,
+        "feishu_context_sync": vm_state or auto_sync_receipt,
+        "agents_md_preview": agents_preview,
+    }
+
+
+@router.post("/knowledge/sync")
+def product_trigger_knowledge_sync():
+    if product_runtime.enabled():
+        raise HTTPException(409, "当前部署未登记飞书项目上下文同步器")
+    """Trigger immediate GitLab -> VMware Feishu AGENTS.md synchronization from the Web UI."""
+    ssh_key = Path.home() / ".ssh" / "id_ed25519"
+    proc = subprocess.run(
+        [
+            "ssh", "-i", str(ssh_key), "-o", "ConnectTimeout=5", "-o", "BatchMode=yes",
+            "pwl@bridge.example.local",
+            "sudo -n /usr/local/libexec/fde-project-context-sync --force",
+        ],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+    )
+    if proc.returncode != 0:
+        raise HTTPException(503, f"同步执行失败: {proc.stderr.strip() or proc.stdout.strip()}")
+    try:
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+    except Exception:
+        data = {"raw": proc.stdout.strip()}
+    return {"ok": True, "sync_result": data}
+
+
+@router.get("/audit")
+def product_audit_logs(
+    project_id: int | None = Query(default=None),
+    result: str | None = Query(default=None),
+    limit: int = Query(default=60, ge=1, le=200),
+):
+    """Return audit logs across all projects for the Product Console Audit Ledger."""
+    clauses = []
+    if project_id is not None:
+        clauses.append(f"COALESCE(t.project_id, a.project_id) = {int(project_id)}")
+    if result in ("ok", "denied"):
+        clauses.append(f"a.result = '{result}'")
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = _db_query(
+        f"""
+        SELECT a.id, a.actor_id, a.actor_name, COALESCE(t.project_id, a.project_id) AS project_id,
+               a.task_id, a.action, a.result, a.data, a.created_at
+        FROM audit_logs a
+        LEFT JOIN tasks t ON t.id = a.task_id
+        {where_sql}
+        ORDER BY a.id DESC
+        LIMIT {int(limit)}
+        """
+    )
+    return {"items": rows}
+
+
+SETTINGS_FILE = Path(os.getenv("FDE_SYSTEM_SETTINGS_FILE", str(PROJECT_ROOT / "deploy-product" / "secrets" / "system-settings.json")))
+
+
+class SystemSettingsModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    gitlab_public_url: str = Field(default="http://gitlab.example.com:8081", min_length=5, max_length=240)
+    gitlab_internal_url: str = Field(default="http://127.0.0.1:8081", min_length=5, max_length=240)
+    gitlab_read_token: str = Field(default="", max_length=240)
+    gitlab_oauth_client_id: str = Field(default="", max_length=240)
+    gitlab_oauth_client_secret: str = Field(default="", max_length=240)
+    jenkins_url: str = Field(default="http://127.0.0.1:8080", min_length=5, max_length=240)
+    jenkins_user: str = Field(default="", max_length=120)
+    jenkins_api_token: str = Field(default="", max_length=240)
+    feishu_app_id: str = Field(default="cli_your_app_id", max_length=120)
+    feishu_app_secret: str = Field(default="", max_length=240)
+    feishu_allowed_chats: str = Field(default="oc_your_group_chat_id", max_length=500)
+    feishu_allowed_users: str = Field(default="ou_your_user_open_id", max_length=500)
+    model_base_url: str = Field(default="https://api.openai.com/v1", min_length=5, max_length=240)
+    model_name: str = Field(default="gpt-6.1-sol", min_length=1, max_length=120)
+    model_reasoning_effort: str = Field(default="xhigh", max_length=40)
+    model_api_key: str = Field(default="", max_length=240)
+    context_sync_interval_seconds: int = Field(default=60, ge=15, le=3600)
+    feishu_runtime_json: str = Field(default="", max_length=32768)
+    resident_runtime_json: str = Field(default="", max_length=65536)
+    knowledge_projects_json: str = Field(default="", max_length=65536)
+    feishu_intake_enabled: bool | None = None
+    resident_enabled: bool | None = None
+    resident_creator_id: int | None = Field(default=None, ge=0)
+    resident_creator_name: str | None = Field(default=None, max_length=120)
+    knowledge_projects: dict | None = None
+
+
+SECRET_SETTINGS = (
+    "gitlab_read_token", "gitlab_oauth_client_secret", "jenkins_api_token",
+    "feishu_app_secret", "model_api_key", "feishu_runtime_json", "resident_runtime_json",
+)
+
+
+def _load_system_settings() -> dict:
+    defaults = SystemSettingsModel().model_dump()
+    if product_runtime.enabled():
+        defaults.update(product_runtime.defaults())
+        return {**defaults, **product_runtime.read_json(product_runtime.settings_path())}
+    if SETTINGS_FILE.is_file():
+        try:
+            saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            defaults.update({k: v for k, v in saved.items() if k in defaults})
+        except Exception:
+            pass
+    return defaults
+
+
+@router.get("/settings")
+def product_get_settings():
+    """Return environment-specific settings with secrets masked for the Web Configuration Center."""
+    raw = _load_system_settings()
+    masked = dict(raw)
+    for helper_key in ("feishu_intake_enabled", "resident_enabled", "resident_creator_id", "resident_creator_name", "knowledge_projects"):
+        masked.pop(helper_key, None)
+    configured_secrets = {}
+    for sf in SECRET_SETTINGS:
+        has_val = bool(raw.get(sf)) or (sf == "gitlab_read_token" and bool(_load_broker_token()))
+        configured_secrets[sf] = has_val
+        masked[sf] = "********" if has_val else ""
+
+    # Read generated public SSH keys so the user can copy them directly from the Web UI
+    secret_dir = SETTINGS_FILE.parent
+    if product_runtime.enabled():
+        ssh_public_keys = product_runtime.public_keys()
+    else:
+        ssh_public_keys = {}
+        for role in ("worker_git_identity", "supervisor_git_identity", "broker_git_identity"):
+            pub_file = secret_dir / f"{role}.pub"
+            if pub_file.is_file():
+                ssh_public_keys[role] = pub_file.read_text(encoding="utf-8").strip()
+
+    return {
+        "settings": masked,
+        "configured_secrets": configured_secrets,
+        "ssh_public_keys": ssh_public_keys,
+        "storage_path": str(product_runtime.settings_path() if product_runtime.enabled() else SETTINGS_FILE),
+        "managed_product": product_runtime.enabled(),
+        "structured_runtime": _extract_structured_runtime(raw),
+    }
+
+
+def _extract_structured_runtime(raw: dict) -> dict:
+    """Expose safe, non-secret structured fields so the UI never requires raw JSON editing."""
+    def _safe_obj(text: str) -> dict:
+        try:
+            obj = json.loads(text or "{}")
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            return {}
+
+    feishu_obj = _safe_obj(raw.get("feishu_runtime_json", ""))
+    resident_obj = _safe_obj(raw.get("resident_runtime_json", ""))
+    knowledge_obj = _safe_obj(raw.get("knowledge_projects_json", ""))
+    gateway_resident = resident_obj.get("gateway", {}).get("resident", {}) if isinstance(resident_obj.get("gateway"), dict) else {}
+    if not isinstance(gateway_resident, dict):
+        gateway_resident = {}
+    return {
+        "feishu_intake_enabled": bool(feishu_obj.get("feishu_intake_enabled", False)),
+        "resident_enabled": bool(gateway_resident.get("enabled", False)),
+        "resident_creator_id": gateway_resident.get("creator_id") or "",
+        "resident_creator_name": gateway_resident.get("creator_name") or "",
+        "knowledge_projects": knowledge_obj,
+    }
+
+
+@router.get("/onboarding")
+def product_onboarding():
+    """Return real-time setup checklist status for the Feishu-style onboarding card."""
+    raw = _load_system_settings()
+    structured = _extract_structured_runtime(raw)
+    projects = _db_query("SELECT id, path, label FROM projects ORDER BY id")
+    has_gitlab = bool(raw.get("gitlab_read_token") or _load_broker_token())
+    has_model = bool(raw.get("model_base_url") and raw.get("model_api_key"))
+    has_feishu = bool(raw.get("feishu_app_id") and raw.get("feishu_allowed_chats"))
+    has_project = len(projects) > 0
+    steps = [
+        {
+            "key": "gitlab",
+            "title": "连接 GitLab 代码平台",
+            "desc": "配置 GitLab 地址与只读 API Token，用于读取仓库分支与 MR",
+            "done": has_gitlab,
+            "target_tab": "tab-settings",
+            "action_label": "前往配置" if not has_gitlab else "已连接",
+        },
+        {
+            "key": "model",
+            "title": "配置 AI 大模型接口",
+            "desc": "填写兼容 OpenAI 的模型地址、模型名称与 API Key",
+            "done": has_model or not product_runtime.enabled(),
+            "target_tab": "tab-settings",
+            "action_label": "前往配置" if (not has_model and product_runtime.enabled()) else "已就绪",
+        },
+        {
+            "key": "feishu",
+            "title": "接入飞书机器人与白名单",
+            "desc": "填写飞书 App ID / Secret 及授权群与成员白名单",
+            "done": has_feishu,
+            "target_tab": "tab-settings",
+            "action_label": "前往配置" if not has_feishu else "已配置",
+        },
+        {
+            "key": "project",
+            "title": "登记首个代码仓库与 SSH 公钥",
+            "desc": "核验受保护分支、配置目录白名单并挂载三角色隔离 SSH 公钥",
+            "done": has_project,
+            "target_tab": "tab-register",
+            "action_label": "去接入项目" if not has_project else f"已接入 {len(projects)} 个项目",
+        },
+        {
+            "key": "feishu_intake",
+            "title": "启用飞书收件与群身份绑定",
+            "desc": "在飞书协同中心绑定群聊、成员与目标仓库，即可 @机器人派单",
+            "done": structured["feishu_intake_enabled"] or not product_runtime.enabled(),
+            "target_tab": "tab-knowledge",
+            "action_label": "去绑定群聊" if (not structured["feishu_intake_enabled"] and product_runtime.enabled()) else "已就绪",
+        },
+    ]
+    completed = sum(1 for item in steps if item["done"])
+    return {
+        "completed": completed,
+        "total": len(steps),
+        "all_done": completed == len(steps),
+        "managed_product": product_runtime.enabled(),
+        "steps": steps,
+    }
+
+
+@router.get("/feishu-bindings")
+def product_list_feishu_bindings():
+    """List Feishu group/user/project bindings for visual management."""
+    rows = _db_query(
+        """
+        SELECT b.binding_key, b.version, b.enabled, b.relay_id, b.expected_bot_open_id,
+               b.project_id, p.path AS project_path, p.label AS project_label,
+               b.module_key, b.gitlab_user_id, b.gitlab_username, b.reason,
+               b.created_at, b.updated_at
+        FROM feishu_bindings b
+        LEFT JOIN projects p ON p.id = b.project_id
+        ORDER BY b.updated_at DESC, b.project_id
+        LIMIT 100
+        """
+    )
+    return {"bindings": rows, "managed_product": product_runtime.enabled()}
+
+
+@router.post("/settings")
+def product_save_settings(body: SystemSettingsModel):
+    """Save environment-specific settings from the Web UI into the persistent Docker volume."""
+    current = _load_system_settings()
+    payload = body.model_dump(exclude_unset=True)
+    feishu_intake_enabled = payload.pop("feishu_intake_enabled", None)
+    resident_enabled = payload.pop("resident_enabled", None)
+    resident_creator_id = payload.pop("resident_creator_id", None)
+    resident_creator_name = payload.pop("resident_creator_name", None)
+    knowledge_projects = payload.pop("knowledge_projects", None)
+
+    incoming = {**current, **payload}
+    for sf in SECRET_SETTINGS:
+        val = str(incoming.get(sf, "") or "").strip()
+        # Keep existing secret if user left the masked placeholder or empty string
+        if not val or "****" in val:
+            incoming[sf] = current.get(sf, "")
+
+    if feishu_intake_enabled is not None:
+        try:
+            f_obj = json.loads(incoming.get("feishu_runtime_json") or "{}")
+            if not isinstance(f_obj, dict):
+                f_obj = {}
+        except Exception:
+            f_obj = {}
+        f_obj["feishu_intake_enabled"] = bool(feishu_intake_enabled)
+        incoming["feishu_runtime_json"] = json.dumps(f_obj, ensure_ascii=False)
+
+    if any(v is not None for v in (resident_enabled, resident_creator_id, resident_creator_name)):
+        try:
+            r_obj = json.loads(incoming.get("resident_runtime_json") or "{}")
+            if not isinstance(r_obj, dict):
+                r_obj = {}
+        except Exception:
+            r_obj = {}
+        gw = r_obj.setdefault("gateway", {})
+        if not isinstance(gw, dict):
+            gw = {}
+            r_obj["gateway"] = gw
+        res_cfg = gw.setdefault("resident", {})
+        if not isinstance(res_cfg, dict):
+            res_cfg = {}
+            gw["resident"] = res_cfg
+        if resident_enabled is not None:
+            res_cfg["enabled"] = bool(resident_enabled)
+        if resident_creator_id is not None and resident_creator_id > 0:
+            res_cfg["creator_id"] = int(resident_creator_id)
+        if resident_creator_name is not None and resident_creator_name.strip():
+            res_cfg["creator_name"] = resident_creator_name.strip()
+        incoming["resident_runtime_json"] = json.dumps(r_obj, ensure_ascii=False)
+
+    if knowledge_projects is not None:
+        incoming["knowledge_projects_json"] = json.dumps(knowledge_projects, ensure_ascii=False)
+
+    for helper_key in ("feishu_intake_enabled", "resident_enabled", "resident_creator_id", "resident_creator_name", "knowledge_projects"):
+        incoming.pop(helper_key, None)
+
+    if product_runtime.enabled():
+        try:
+            product_runtime.save_settings(incoming)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        return {"ok": True, "message": "设置已保存并写入各服务运行配置"}
+
+    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SETTINGS_FILE.write_text(json.dumps(incoming, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    # Auto-generate isolated SSH keypairs if not yet generated
+    secret_dir = SETTINGS_FILE.parent
+    for role in ("worker_git_identity", "supervisor_git_identity", "broker_git_identity"):
+        key_file = secret_dir / role
+        if not key_file.is_file():
+            try:
+                subprocess.run(
+                    ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"fde-{role}", "-f", str(key_file)],
+                    check=False, timeout=10,
+                )
+            except Exception:
+                pass
+
+    return {
+        "ok": True,
+        "saved_at": datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),
+        "message": "系统全局配置已保存至持久化配置卷，差异化参数已更新。",
+    }
+
+
+@router.post("/settings/check")
+def product_check_settings():
+    if not product_runtime.enabled():
+        raise HTTPException(409, "此功能用于单机产品部署")
+    import httpx
+
+    settings = _load_system_settings()
+    gitlab_token = settings["gitlab_read_token"]
+    jenkins_user, jenkins_token = settings["jenkins_user"], settings["jenkins_api_token"]
+    with httpx.Client(timeout=5, trust_env=False, follow_redirects=False) as client:
+        targets = {
+            "gitlab": (settings["gitlab_internal_url"] + ("/api/v4/user" if gitlab_token else "/users/sign_in"),
+                       {"headers": {"PRIVATE-TOKEN": gitlab_token}} if gitlab_token else {}),
+            "jenkins": (settings["jenkins_url"] + "/api/json",
+                        {"auth": (jenkins_user, jenkins_token)} if jenkins_user and jenkins_token else {}),
+        }
+        statuses = {}
+        for name, (url, options) in targets.items():
+            try:
+                statuses[name] = client.get(url, **options).status_code
+            except httpx.HTTPError:
+                statuses[name] = 0
+    return statuses
+
+
+class FeishuBindingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    chat_id: str = Field(pattern=r"^oc_[a-zA-Z0-9]+$", max_length=128)
+    sender_open_id: str = Field(pattern=r"^ou_[a-zA-Z0-9]+$", max_length=128)
+    bot_open_id: str = Field(pattern=r"^ou_[a-zA-Z0-9]+$", max_length=128)
+    project_id: int = Field(ge=1)
+    gitlab_user_id: int = Field(ge=1)
+    enabled: bool = True
+    reason: str = Field(min_length=1, max_length=240)
+
+
+@router.post("/settings/feishu-binding")
+def product_feishu_binding(body: FeishuBindingRequest):
+    if not product_runtime.enabled():
+        raise HTTPException(409, "此功能用于单机产品部署")
+    from .feishu_intake import canonical
+    from .project_registration import human
+
+    settings = _load_system_settings()
+    relay = product_runtime.read_role("feishu")
+    if not relay["feishu_intake_enabled"]:
+        raise HTTPException(409, "请先保存并启用飞书签名收件")
+    if (body.chat_id not in {v.strip() for v in settings["feishu_allowed_chats"].split(",")}
+            or body.sender_open_id not in {v.strip() for v in settings["feishu_allowed_users"].split(",")}):
+        raise HTTPException(422, "项目身份绑定必须在已保存的群和用户白名单内")
+    with _product_db("console") as conn:
+        project = conn.execute("SELECT * FROM projects WHERE id=%s", (body.project_id,)).fetchone()
+        if not project:
+            raise HTTPException(404, "项目尚未登记")
+        prefix = f"/api/v4/projects/{project['gitlab_project_id']}"
+        try:
+            upstream = _gitlab_get(prefix)
+            member = _gitlab_get(prefix + f"/members/all/{body.gitlab_user_id}")
+            name = human(member, body.gitlab_user_id)
+            if (upstream.get("path_with_namespace") != project["path"] or upstream.get("archived") is not False
+                    or member.get("access_level", 0) < 30):
+                raise ValueError
+        except Exception:
+            raise HTTPException(422, "无法核实项目和 GitLab 人员身份") from None
+        key = hmac.new(base64.b64decode(relay["feishu_identity_key"]),
+                       canonical([settings["feishu_app_id"], body.chat_id, body.sender_open_id]), hashlib.sha256)
+        result = conn.execute("""
+            INSERT INTO feishu_bindings AS old
+                (binding_key, version, enabled, relay_id, expected_bot_open_id, project_id,
+                 module_key, gitlab_user_id, gitlab_username, reason)
+            VALUES (%s,1,%s,'fde-pilot',%s,%s,'default',%s,%s,%s)
+            ON CONFLICT (binding_key) DO UPDATE
+            SET version=old.version+1, enabled=excluded.enabled, expected_bot_open_id=excluded.expected_bot_open_id,
+                project_id=excluded.project_id, gitlab_user_id=excluded.gitlab_user_id,
+                gitlab_username=excluded.gitlab_username, reason=excluded.reason, updated_at=now()
+            WHERE (old.enabled,old.expected_bot_open_id,old.project_id,old.gitlab_user_id,old.gitlab_username,old.reason)
+               IS DISTINCT FROM (excluded.enabled,excluded.expected_bot_open_id,excluded.project_id,
+                                 excluded.gitlab_user_id,excluded.gitlab_username,excluded.reason)
+            RETURNING version
+        """, (key.hexdigest(), body.enabled, body.bot_open_id, body.project_id,
+              body.gitlab_user_id, name, body.reason)).fetchone()
+    return {"ok": True, "changed": result is not None, "project_id": body.project_id}
+
+
+GL_STATE_COOKIE = "fde_gl_oauth_state"
+GL_SESSION_COOKIE = "fde_gl_session"
+_GL_OAUTH_STATES: dict[str, dict] = {}
+_GL_OAUTH_SESSIONS: dict[str, dict] = {}
+
+
+def _prune_oauth_stores() -> None:
+    now = time.time()
+    for store in (_GL_OAUTH_STATES, _GL_OAUTH_SESSIONS):
+        expired = [k for k, v in store.items() if v.get("exp", 0) <= now]
+        for k in expired:
+            store.pop(k, None)
+
+
+def _console_origin(request: Request) -> str:
+    configured = os.getenv("FDE_CONSOLE_PUBLIC_ORIGIN", "").strip().rstrip("/")
+    if configured:
+        return configured
+    host = request.headers.get("host", "127.0.0.1:18095")
+    scheme = request.url.scheme or "http"
+    return f"{scheme}://{host}".rstrip("/")
+
+
+def _gitlab_user_api(
+    method: str,
+    path: str,
+    token: str | None = None,
+    *,
+    payload: dict | None = None,
+    form: dict | None = None,
+    timeout: float = 10.0,
+) -> tuple[int, dict | list | str]:
+    settings = _load_system_settings()
+    base = settings["gitlab_internal_url"].rstrip("/")
+    url = base + path
+    headers = {"Accept": "application/json", "User-Agent": "fde-product-console/1.0"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    body_bytes = None
+    if payload is not None:
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif form is not None:
+        body_bytes = urllib.parse.urlencode(form).encode("utf-8")
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method.upper())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return resp.status, json.loads(raw) if raw.strip() else {}
+            except ValueError:
+                return resp.status, raw
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            return exc.code, json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            return exc.code, raw
+    except Exception as exc:
+        raise HTTPException(503, f"GitLab 通信失败: {type(exc).__name__}") from None
+
+
+def _current_gitlab_session(request: Request) -> dict | None:
+    _prune_oauth_stores()
+    sid = request.cookies.get(GL_SESSION_COOKIE, "")
+    if not sid:
+        return None
+    key = hashlib.sha256(sid.encode("utf-8")).hexdigest()
+    sess = _GL_OAUTH_SESSIONS.get(key)
+    if not sess or sess.get("exp", 0) <= time.time():
+        _GL_OAUTH_SESSIONS.pop(key, None)
+        return None
+    return sess
+
+
+def _record_review_audit(
+    actor_id: int,
+    actor_name: str,
+    project_id: int,
+    task_id: str,
+    action: str,
+    result: str,
+    data: dict,
+) -> None:
+    """Write reviewer action into PostgreSQL audit_logs in both managed and local modes."""
+    if product_runtime.enabled():
+        try:
+            from psycopg.types.json import Jsonb
+            with _product_db("control") as conn:
+                conn.execute(
+                    "INSERT INTO audit_logs(actor_id,actor_name,project_id,task_id,action,result,data) "
+                    "VALUES(%s,%s,%s,%s,%s,%s,%s)",
+                    (int(actor_id), actor_name, int(project_id), task_id, action, result, Jsonb(data)),
+                )
+        except Exception:
+            pass
+        return
+
+    tag = f"fde_{secrets.token_hex(8)}"
+    sql_text = (
+        "INSERT INTO audit_logs(actor_id,actor_name,project_id,task_id,action,result,data) VALUES ("
+        f"{int(actor_id)}, "
+        f"${tag}${actor_name}${tag}$, "
+        f"{int(project_id)}, "
+        f"'{UUID(str(task_id))}'::uuid, "
+        f"${tag}${action}${tag}$, "
+        f"${tag}${result}${tag}$, "
+        f"${tag}${json.dumps(data, ensure_ascii=False)}${tag}$::jsonb);\n"
+    )
+    try:
+        subprocess.run(
+            ["docker", "exec", "-i", "fde-p3-preview-db", "psql", "-U", "postgres", "-d", "fde_control"],
+            input=sql_text,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=8,
+        )
+    except Exception:
+        pass
+
+
+@router.get("/gitlab/oauth/status")
+def gitlab_oauth_status(request: Request):
+    settings = _load_system_settings()
+    origin = _console_origin(request)
+    sess = _current_gitlab_session(request)
+    return {
+        "oauth_configured": bool(settings.get("gitlab_oauth_client_id") and settings.get("gitlab_oauth_client_secret")),
+        "callback_url": f"{origin}/api/product/gitlab/oauth/callback",
+        "gitlab_public_url": settings.get("gitlab_public_url", ""),
+        "connected": bool(sess),
+        "user": sess.get("user") if sess else None,
+    }
+
+
+@router.get("/gitlab/oauth/login")
+def gitlab_oauth_login(request: Request):
+    _prune_oauth_stores()
+    settings = _load_system_settings()
+    client_id = (settings.get("gitlab_oauth_client_id") or "").strip()
+    client_secret = (settings.get("gitlab_oauth_client_secret") or "").strip()
+    if not client_id or not client_secret:
+        raise HTTPException(503, "尚未配置 GitLab OAuth Client ID 与 Secret，请先在「系统与集成设置」完成配置")
+    origin = _console_origin(request)
+    callback_url = f"{origin}/api/product/gitlab/oauth/callback"
+    state_val = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("utf-8")).digest()).rstrip(b"=").decode("ascii")
+    _GL_OAUTH_STATES[hashlib.sha256(state_val.encode("utf-8")).hexdigest()] = {
+        "verifier": verifier,
+        "callback_url": callback_url,
+        "exp": time.time() + 600,
+    }
+    auth_url = settings["gitlab_public_url"].rstrip("/") + "/oauth/authorize?" + urllib.parse.urlencode({
+        "client_id": client_id,
+        "redirect_uri": callback_url,
+        "response_type": "code",
+        "state": state_val,
+        "scope": "api read_user",
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    })
+    resp = RedirectResponse(auth_url, status_code=302)
+    resp.set_cookie(
+        GL_STATE_COOKIE,
+        state_val,
+        max_age=600,
+        httponly=True,
+        samesite="lax",
+        secure=origin.startswith("https://"),
+        path="/api/product/gitlab/oauth",
+    )
+    return resp
+
+
+@router.get("/gitlab/oauth/callback")
+def gitlab_oauth_callback(request: Request, state: str = "", code: str = "", error: str = ""):
+    _prune_oauth_stores()
+    if error:
+        return RedirectResponse(f"/?gitlab_error={urllib.parse.quote(error)}#tab-tasks", status_code=303)
+    cookie_state = request.cookies.get(GL_STATE_COOKIE, "")
+    if not state or not code or not cookie_state or not hmac.compare_digest(cookie_state, state):
+        raise HTTPException(400, "GitLab OAuth 状态校验失败，请重新发起关联")
+    flow = _GL_OAUTH_STATES.pop(hashlib.sha256(state.encode("utf-8")).hexdigest(), None)
+    if not flow or flow.get("exp", 0) <= time.time():
+        raise HTTPException(400, "GitLab OAuth 授权已过期，请重试")
+
+    settings = _load_system_settings()
+    status, tokens = _gitlab_user_api(
+        "POST",
+        "/oauth/token",
+        form={
+            "client_id": settings["gitlab_oauth_client_id"],
+            "client_secret": settings["gitlab_oauth_client_secret"],
+            "code": code,
+            "grant_type": "authorization_code",
+            "redirect_uri": flow["callback_url"],
+            "code_verifier": flow["verifier"],
+        },
+    )
+    if status != 200 or not isinstance(tokens, dict) or not tokens.get("access_token"):
+        detail = tokens.get("error_description") if isinstance(tokens, dict) else str(tokens)
+        raise HTTPException(403, f"GitLab 换取授权令牌失败: {detail or status}")
+
+    access_token = str(tokens["access_token"])
+    u_status, user = _gitlab_user_api("GET", "/api/v4/user", access_token)
+    if u_status != 200 or not isinstance(user, dict):
+        raise HTTPException(403, "无法读取 GitLab 用户身份")
+    if (user.get("state", "active") != "active"
+            or user.get("bot", False)
+            or user.get("username") in ("fde-bot", "fde-ci")):
+        raise HTTPException(403, "自动化账号或停用账号不可用于人工代码审核")
+
+    ttl = max(300, min(3600, int(tokens.get("expires_in") or 3600) - 60))
+    sid = secrets.token_urlsafe(48)
+    _GL_OAUTH_SESSIONS[hashlib.sha256(sid.encode("utf-8")).hexdigest()] = {
+        "access_token": access_token,
+        "user": {
+            "id": user["id"],
+            "username": user["username"],
+            "name": user.get("name") or user["username"],
+            "avatar_url": user.get("avatar_url") or "",
+            "is_admin": bool(user.get("is_admin", False)),
+        },
+        "exp": time.time() + ttl,
+    }
+    origin = _console_origin(request)
+    resp = RedirectResponse("/?gitlab_connected=1#tab-tasks", status_code=303)
+    resp.delete_cookie(GL_STATE_COOKIE, path="/api/product/gitlab/oauth")
+    resp.set_cookie(
+        GL_SESSION_COOKIE,
+        sid,
+        max_age=ttl,
+        httponly=True,
+        samesite="lax",
+        secure=origin.startswith("https://"),
+        path="/",
+    )
+    return resp
+
+
+@router.post("/gitlab/oauth/logout")
+def gitlab_oauth_logout(request: Request, response: Response):
+    sid = request.cookies.get(GL_SESSION_COOKIE, "")
+    if sid:
+        _GL_OAUTH_SESSIONS.pop(hashlib.sha256(sid.encode("utf-8")).hexdigest(), None)
+    response.delete_cookie(GL_SESSION_COOKIE, path="/")
+    return {"ok": True}
+
+
+class TaskReviewActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["comment", "approve", "merge", "close"]
+    comment: str = Field(default="", max_length=4000)
+    remove_draft: bool = True
+
+
+@router.post("/tasks/{task_id}/review-action")
+def product_task_review_action(task_id: UUID, body: TaskReviewActionRequest, request: Request):
+    """Execute MR review/approve/merge/reject directly on GitLab using the reviewer's own OAuth identity."""
+    sess = _current_gitlab_session(request)
+    if not sess:
+        raise HTTPException(401, "请先点击「关联我的 GitLab 账号」完成本人身份授权后再执行审核")
+
+    token = sess["access_token"]
+    u_status, live_user = _gitlab_user_api("GET", "/api/v4/user", token)
+    if u_status != 200 or not isinstance(live_user, dict):
+        raise HTTPException(401, "GitLab 授权已失效，请重新关联 GitLab 账号")
+    if (live_user.get("state", "active") != "active"
+            or live_user.get("bot", False)
+            or live_user.get("username") in ("fde-bot", "fde-ci")):
+        raise HTTPException(403, "当前 GitLab 账号无人工审核资格")
+
+    tid = str(task_id)
+    tasks = _db_query(
+        f"SELECT t.*, p.gitlab_project_id, p.path AS project_path FROM tasks t "
+        f"JOIN projects p ON p.id = t.project_id WHERE t.id = '{tid}'"
+    )
+    if not tasks:
+        raise HTTPException(404, "任务不存在")
+    task = tasks[0]
+    gpid = task.get("gitlab_project_id")
+
+    links = _db_query(f"SELECT parent_id, task_id FROM intake_execution_links WHERE parent_id = '{tid}' OR task_id = '{tid}'")
+    related_ids = {tid}
+    for lnk in links:
+        related_ids.add(str(lnk["parent_id"]))
+        related_ids.add(str(lnk["task_id"]))
+    id_list_sql = ",".join(f"'{x}'" for x in related_ids)
+    actions = _db_query(
+        f"SELECT id, head_sha, (result->>'iid')::integer AS mr_iid "
+        f"FROM external_actions WHERE task_id IN ({id_list_sql}) ORDER BY created_at DESC LIMIT 1"
+    )
+    if not actions or not actions[0].get("mr_iid") or not gpid:
+        raise HTTPException(409, "该任务尚未生成关联的 GitLab MR，暂不可执行代码审核")
+    mr_iid = int(actions[0]["mr_iid"])
+
+    # Verify project permission under the reviewer's real GitLab identity
+    min_level = 30 if body.action == "comment" else 40
+    if not live_user.get("is_admin", False):
+        m_status, member = _gitlab_user_api("GET", f"/api/v4/projects/{gpid}/members/all/{live_user['id']}", token)
+        if m_status != 200 or not isinstance(member, dict) or int(member.get("access_level") or 0) < min_level:
+            need = "开发者 (Developer)" if min_level == 30 else "维护者 (Maintainer)"
+            raise HTTPException(403, f"您的 GitLab 账号 ({live_user['username']}) 在该项目缺少 {need} 及以上权限")
+
+    # Fetch live MR state via reviewer's token
+    mr_status, mr = _gitlab_user_api("GET", f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}", token)
+    if mr_status != 200 or not isinstance(mr, dict):
+        raise HTTPException(403, "当前账号无权读取该 GitLab MR 或 MR 不存在")
+
+    mr_sha = mr.get("sha") or actions[0].get("head_sha") or ""
+    comment_text = body.comment.strip()
+    approval_mode = None
+
+    if body.action == "comment":
+        if not comment_text:
+            raise HTTPException(422, "发表评审意见时请填写评论内容")
+        n_status, n_resp = _gitlab_user_api("POST", f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}/notes", token, payload={"body": comment_text})
+        if n_status not in (200, 201):
+            raise HTTPException(409, f"发表评论失败 (HTTP {n_status}): {n_resp}")
+
+    elif body.action == "approve":
+        if mr.get("state") != "opened":
+            raise HTTPException(409, f"当前 MR 状态为 {mr.get('state')}，仅可对开启中 (opened) 的 MR 执行批准")
+        a_status, a_resp = _gitlab_user_api(
+            "POST",
+            f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}/approve",
+            token,
+            payload={"sha": mr_sha} if mr_sha else {},
+        )
+        if a_status in (200, 201):
+            approval_mode = "gitlab-native-approval"
+            if comment_text:
+                _gitlab_user_api("POST", f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}/notes", token, payload={"body": f"✅ [FDE 审核批准] {comment_text}"})
+        elif a_status == 404:
+            # GitLab CE free tier does not expose EE /approve endpoint; record verifiable reviewer note + thumbsup
+            approval_mode = "gitlab-ce-note-approval"
+            note_body = f"✅ **[FDE 审核批准]** 审核人：`@{live_user['username']}` · Commit：`{mr_sha[:12]}`"
+            if comment_text:
+                note_body += f"\n\n{comment_text}"
+            n_status, n_resp = _gitlab_user_api("POST", f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}/notes", token, payload={"body": note_body})
+            if n_status not in (200, 201):
+                raise HTTPException(409, f"记录审核批准评论失败 (HTTP {n_status}): {n_resp}")
+            _gitlab_user_api("POST", f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}/award_emoji", token, payload={"name": "thumbsup"})
+        else:
+            msg = a_resp.get("message") if isinstance(a_resp, dict) else str(a_resp)
+            raise HTTPException(409, f"GitLab 批准 MR 失败 (HTTP {a_status}): {msg}")
+
+    elif body.action == "merge":
+        if mr.get("state") != "opened":
+            raise HTTPException(409, f"当前 MR 状态为 {mr.get('state')}，不可重复合入")
+        title = str(mr.get("title") or "")
+        is_draft = bool(mr.get("draft") or mr.get("work_in_progress") or re.match(r"^(Draft|WIP):\s*", title, re.I))
+        if is_draft:
+            if not body.remove_draft:
+                raise HTTPException(409, "该 MR 仍为草稿状态 (Draft)，请勾选「自动解除草稿标记」后再合入")
+            clean_title = re.sub(r"^(Draft|WIP):\s*", "", title, flags=re.I).strip()
+            u_st, u_resp = _gitlab_user_api(
+                "PUT", f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}", token, payload={"title": clean_title}
+            )
+            if u_st != 200:
+                raise HTTPException(409, f"解除 Draft 标记失败 (HTTP {u_st}): {u_resp}")
+        if comment_text:
+            _gitlab_user_api(
+                "POST", f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}/notes", token,
+                payload={"body": f"🚀 [FDE 审核并合入] {comment_text}"},
+            )
+        m_status, m_resp = _gitlab_user_api(
+            "PUT",
+            f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}/merge",
+            token,
+            payload={"sha": mr_sha} if mr_sha else {},
+        )
+        if m_status not in (200, 201):
+            msg = m_resp.get("message") if isinstance(m_resp, dict) else str(m_resp)
+            raise HTTPException(409, f"GitLab 合入 MR 失败 (HTTP {m_status}): {msg}")
+
+    elif body.action == "close":
+        if not comment_text:
+            raise HTTPException(422, "驳回并关闭 MR 时请填写驳回原因")
+        if mr.get("state") != "opened":
+            raise HTTPException(409, f"当前 MR 状态为 {mr.get('state')}，不可关闭")
+        note_body = f"❌ **[FDE 审核驳回]** 审核人：`@{live_user['username']}`\n\n原因：{comment_text}"
+        _gitlab_user_api("POST", f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}/notes", token, payload={"body": note_body})
+        c_status, c_resp = _gitlab_user_api(
+            "PUT", f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}", token, payload={"state_event": "close"}
+        )
+        if c_status != 200:
+            raise HTTPException(409, f"关闭 MR 失败 (HTTP {c_status}): {c_resp}")
+
+    # Reload latest MR & write immutable audit entry under real reviewer identity
+    _, updated_mr = _gitlab_user_api("GET", f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}", token)
+    _record_review_audit(
+        actor_id=int(live_user["id"]),
+        actor_name=str(live_user["username"]),
+        project_id=int(task["project_id"]),
+        task_id=tid,
+        action=f"console.mr.{body.action}",
+        result="ok",
+        data={
+            "mr_iid": mr_iid,
+            "sha": mr_sha,
+            "approval_mode": approval_mode,
+            "comment": comment_text[:300],
+            "mr_state": updated_mr.get("state") if isinstance(updated_mr, dict) else None,
+        },
+    )
+    action_labels = {
+        "comment": "评审意见已提交至 GitLab MR",
+        "approve": "已以您的真实 GitLab 身份批准该 MR",
+        "merge": "已以您的真实 GitLab 身份合入该 MR",
+        "close": "已驳回并关闭该 GitLab MR",
+    }
+    return {
+        "ok": True,
+        "action": body.action,
+        "message": action_labels[body.action],
+        "actor": live_user["username"],
+        "mr_iid": mr_iid,
+        "approval_mode": approval_mode,
+        "gitlab_mr": updated_mr if isinstance(updated_mr, dict) else None,
+    }
+
+
+def mount_product_console(application: FastAPI) -> None:
+    """Mount Product Console API and `/console` web UI onto a FastAPI instance."""
+    application.include_router(router)
+
+    @application.get("/console")
+    def product_console_page():
+        return FileResponse(BASE_DIR / "static" / "console.html")

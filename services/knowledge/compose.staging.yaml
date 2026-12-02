@@ -1,0 +1,32 @@
+name: fde-p7-staging
+services:
+  knowledge:
+    image: ${FDE_P7_IMAGE:?set the verified P7 image}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ['/tmp:rw,nosuid,nodev,size=16m,mode=1777']
+    ports:
+      - '127.0.0.1:18107:18107'
+    volumes:
+      - state:/var/lib/fde-p7
+      - type: bind
+        source: ${FDE_P7_CONFIG:?set the P7 config file}
+        target: /etc/fde-p7/config.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FDE_P7_DOCUMENTS:?set the approved document directory}
+        target: /etc/fde-p7/docs
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18107/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+volumes:
+  state:

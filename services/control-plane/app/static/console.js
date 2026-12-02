@@ -1,0 +1,1290 @@
+'use strict';
+
+const $ = id => document.getElementById(id);
+
+function esc(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function showToast(msg, isError = false) {
+  const wrap = $('toast-container');
+  const el = document.createElement('div');
+  el.className = isError ? 'toast error' : 'toast';
+  el.textContent = msg;
+  wrap.appendChild(el);
+  setTimeout(() => { el.remove(); }, 4500);
+}
+
+async function copyText(text, successMsg = '已复制到剪贴板') {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(successMsg);
+  } catch (_) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    showToast(successMsg);
+  }
+}
+
+async function apiGet(path) {
+  const r = await fetch(path, { credentials: 'same-origin' });
+  if (r.status === 401) {
+    window.location.replace('/login');
+    throw new Error('会话已过期，请重新登录');
+  }
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.detail || '请求失败');
+  return d;
+}
+
+async function apiPost(path, body) {
+  const r = await fetch(path, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (r.status === 401 && path !== '/api/product/auth/login') {
+    window.location.replace('/login');
+    throw new Error('会话已过期，请重新登录');
+  }
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.detail || '操作失败');
+  return d;
+}
+
+// ---------------- App State ----------------
+const state = {
+  managedProduct: false,
+  projects: [],
+  tasksData: null,
+  taskView: 'split',
+  selectedTaskId: null,
+  auditItems: [],
+  onboardingCollapsed: false,
+  chipEditors: {},
+  gitlabOAuth: { oauth_configured: false, connected: false, user: null, callback_url: '' },
+};
+
+// ---------------- Reusable Tag Chip Editor ----------------
+function createChipEditor(containerId, hiddenInput, placeholder) {
+  const container = $(containerId);
+  let tags = [];
+
+  function syncHidden() {
+    if (hiddenInput) hiddenInput.value = tags.join(', ');
+  }
+
+  function render() {
+    container.innerHTML = '';
+    for (const tag of tags) {
+      const span = document.createElement('span');
+      span.className = 'chip-tag';
+      span.innerHTML = `<span>${esc(tag)}</span><button type="button" aria-label="移除">×</button>`;
+      span.querySelector('button').onclick = () => {
+        tags = tags.filter(x => x !== tag);
+        syncHidden();
+        render();
+      };
+      container.appendChild(span);
+    }
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'chip-input';
+    input.placeholder = tags.length ? '继续添加...' : placeholder;
+    input.addEventListener('keydown', e => {
+      if (e.key === 'Enter' || e.key === ',') {
+        e.preventDefault();
+        addValues(input.value);
+        input.value = '';
+      } else if (e.key === 'Backspace' && !input.value && tags.length) {
+        tags.pop();
+        syncHidden();
+        render();
+      }
+    });
+    input.addEventListener('blur', () => {
+      if (input.value.trim()) {
+        addValues(input.value);
+        input.value = '';
+      }
+    });
+    container.appendChild(input);
+    container.onclick = e => { if (e.target === container) input.focus(); };
+  }
+
+  function addValues(raw) {
+    const items = String(raw || '').split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
+    let changed = false;
+    for (const item of items) {
+      if (!tags.includes(item)) {
+        tags.push(item);
+        changed = true;
+      }
+    }
+    if (changed) {
+      syncHidden();
+      render();
+    }
+  }
+
+  function setValues(raw) {
+    tags = [];
+    addValues(raw);
+    if (!tags.length) {
+      syncHidden();
+      render();
+    }
+  }
+
+  render();
+  return { setValues, getValues: () => [...tags] };
+}
+
+// ---------------- Navigation & Sidebar ----------------
+function switchTab(tabId) {
+  document.querySelectorAll('.nav-item').forEach(btn => {
+    const active = btn.dataset.tab === tabId;
+    btn.classList.toggle('active', active);
+    if (active) {
+      $('topbar-page-title').textContent = btn.dataset.title || btn.textContent.trim();
+    }
+  });
+  document.querySelectorAll('.tab-panel').forEach(panel => {
+    const show = panel.id === tabId;
+    panel.hidden = !show;
+    panel.classList.toggle('active', show);
+  });
+  if (tabId === 'tab-overview') loadOverview();
+  if (tabId === 'tab-tasks') loadTasks();
+  if (tabId === 'tab-pipeline') populatePipelineTaskPicker();
+  if (tabId === 'tab-knowledge') loadKnowledgeAndBindings();
+  if (tabId === 'tab-audit') loadAudit();
+  if (tabId === 'tab-settings') loadSettings();
+}
+
+document.querySelectorAll('.nav-item').forEach(btn => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+});
+
+$('btn-sidebar-toggle').addEventListener('click', () => {
+  $('app-shell').classList.toggle('sidebar-collapsed');
+});
+
+$('btn-jump-register').addEventListener('click', () => switchTab('tab-register'));
+
+// User menu dropdown
+$('btn-user-menu').addEventListener('click', e => {
+  e.stopPropagation();
+  const dd = $('user-dropdown');
+  dd.hidden = !dd.hidden;
+  $('btn-user-menu').setAttribute('aria-expanded', String(!dd.hidden));
+});
+document.addEventListener('click', () => {
+  $('user-dropdown').hidden = true;
+  $('btn-user-menu').setAttribute('aria-expanded', 'false');
+});
+
+async function loadGitlabOAuthStatus() {
+  try {
+    const gl = await apiGet('/api/product/gitlab/oauth/status');
+    state.gitlabOAuth = gl;
+    const hint = $('gitlab-oauth-callback-hint');
+    if (hint && gl.callback_url) hint.textContent = gl.callback_url;
+    const btn = $('btn-gitlab-identity');
+    if (btn) {
+      if (gl.connected && gl.user) {
+        btn.className = 'btn btn-secondary btn-sm';
+        btn.textContent = `GitLab: @${gl.user.username}`;
+        btn.title = `已绑定真实审核身份 ${gl.user.name} (@${gl.user.username})，点击可解除关联`;
+      } else {
+        btn.className = 'btn btn-outline btn-sm';
+        btn.textContent = '关联 GitLab 身份';
+        btn.title = gl.oauth_configured
+          ? '通过 GitLab OAuth 关联本人账号，用于在页面内直接批准/合入 MR'
+          : '请先在「系统与集成设置」配置 GitLab OAuth Client ID 与 Secret';
+      }
+    }
+  } catch (_) {}
+}
+
+function startGitlabOAuthFlow() {
+  if (!state.gitlabOAuth.oauth_configured) {
+    showToast('尚未配置 GitLab OAuth Client ID 与 Secret，已为你跳转到系统设置', true);
+    switchTab('tab-settings');
+    return;
+  }
+  window.location.href = '/api/product/gitlab/oauth/login';
+}
+
+$('btn-gitlab-identity').addEventListener('click', async () => {
+  if (state.gitlabOAuth.connected && state.gitlabOAuth.user) {
+    if (!window.confirm(`当前已关联 GitLab 审核身份 @${state.gitlabOAuth.user.username}，确认解除关联吗？`)) return;
+    try {
+      await apiPost('/api/product/gitlab/oauth/logout', {});
+      showToast('已解除 GitLab 审核身份关联');
+      await loadGitlabOAuthStatus();
+      if (state.selectedTaskId && !$('tab-tasks').hidden) {
+        selectProductTask(state.selectedTaskId);
+      }
+    } catch (e) {
+      showToast(e.message, true);
+    }
+    return;
+  }
+  startGitlabOAuthFlow();
+});
+
+// ---------------- Auth Status, Change Password & Logout ----------------
+async function loadAuthStatus() {
+  try {
+    const auth = await apiGet('/api/product/auth/status');
+    $('user-display-name').textContent = auth.username || 'admin';
+    $('user-auth-mode-label').textContent = auth.managed_product
+      ? (auth.auth_mode === 'cookie' ? '独立产品模式 · 会话已验证' : '独立产品模式 · 凭据已验证')
+      : '本地联调模式';
+    $('runtime-mode-chip').textContent = auth.managed_product ? 'Docker 独立产品模式' : '本地联调模式';
+    $('btn-logout').hidden = !auth.managed_product;
+  } catch (_) {}
+}
+
+$('btn-logout').addEventListener('click', async () => {
+  try {
+    await apiPost('/api/product/auth/logout', {});
+    window.location.replace('/login');
+  } catch (e) {
+    showToast('退出失败: ' + e.message, true);
+  }
+});
+
+$('btn-open-change-pw').addEventListener('click', () => {
+  $('user-dropdown').hidden = true;
+  $('form-change-pw').reset();
+  $('modal-change-pw').showModal();
+});
+$('btn-close-pw').addEventListener('click', () => $('modal-change-pw').close());
+$('btn-cancel-pw').addEventListener('click', () => $('modal-change-pw').close());
+$('form-change-pw').addEventListener('submit', async e => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const newPw = String(fd.get('new_password') || '');
+  const confirmPw = String(fd.get('confirm_password') || '');
+  if (newPw !== confirmPw) {
+    showToast('两次输入的新密码不一致', true);
+    return;
+  }
+  try {
+    const res = await apiPost('/api/product/auth/change-password', {
+      current_password: String(fd.get('current_password') || ''),
+      new_password: newPw,
+    });
+    showToast(res.message || '管理员密码已修改');
+    $('modal-change-pw').close();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+// ---------------- Dynamic Project Dropdowns ----------------
+function populateProjectSelects(projects) {
+  state.projects = projects || [];
+  const filterSelects = [$('task-project-filter'), $('audit-project-filter')];
+  for (const sel of filterSelects) {
+    if (!sel) continue;
+    const prev = sel.value;
+    sel.innerHTML = '<option value="">全部项目</option>';
+    for (const p of state.projects) {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = `${p.path} (ID: ${p.id})`;
+      sel.appendChild(opt);
+    }
+    sel.value = prev;
+  }
+  const requiredSelects = [$('modal-task-project'), $('binding-project-select')];
+  for (const sel of requiredSelects) {
+    if (!sel) continue;
+    sel.innerHTML = '';
+    if (!state.projects.length) {
+      sel.innerHTML = '<option value="">请先在「项目接入向导」登记项目</option>';
+      continue;
+    }
+    for (const p of state.projects) {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = `${p.label} (${p.path})`;
+      sel.appendChild(opt);
+    }
+  }
+}
+
+// ---------------- Tab 1: Overview & Onboarding ----------------
+async function loadOnboarding() {
+  try {
+    const ob = await apiGet('/api/product/onboarding');
+    const card = $('onboarding-card');
+    card.hidden = false;
+    $('onboarding-badge').textContent = `${ob.completed} / ${ob.total} 已完成`;
+    $('onboarding-badge').className = ob.all_done ? 'pill pill-ok pill-nodot num' : 'pill pill-info pill-nodot num';
+    $('onboarding-fill').style.width = `${Math.round((ob.completed / Math.max(ob.total, 1)) * 100)}%`;
+
+    const wrap = $('onboarding-steps');
+    wrap.innerHTML = '';
+    ob.steps.forEach((step, idx) => {
+      const div = document.createElement('div');
+      div.className = step.done ? 'onboard-step done' : 'onboard-step';
+      div.innerHTML = `
+        <div class="onboard-step-head">
+          <span class="step-check">${step.done ? '✓' : idx + 1}</span>
+          <div>
+            <h4>${esc(step.title)}</h4>
+            <p>${esc(step.desc)}</p>
+          </div>
+        </div>
+        <div>
+          <button type="button" class="btn ${step.done ? 'btn-ghost' : 'btn-secondary'} btn-sm" style="width:100%;">${esc(step.action_label)}</button>
+        </div>
+      `;
+      div.querySelector('button').onclick = () => switchTab(step.target_tab);
+      wrap.appendChild(div);
+    });
+    if (ob.all_done && !state.onboardingCollapsed) {
+      wrap.hidden = true;
+      $('btn-toggle-onboarding').textContent = '展开清单';
+    }
+  } catch (_) {}
+}
+
+$('btn-toggle-onboarding').addEventListener('click', () => {
+  const wrap = $('onboarding-steps');
+  wrap.hidden = !wrap.hidden;
+  state.onboardingCollapsed = wrap.hidden;
+  $('btn-toggle-onboarding').textContent = wrap.hidden ? '展开清单' : '收起';
+});
+
+async function loadOverview() {
+  try {
+    const [ov, projs, tasks] = await Promise.all([
+      apiGet('/api/product/overview'),
+      apiGet('/api/product/projects'),
+      apiGet('/api/product/tasks'),
+    ]);
+    state.managedProduct = Boolean(ov.managed_product);
+    state.tasksData = tasks;
+    populateProjectSelects(projs.projects || []);
+    $('nav-tasks-count').textContent = String((tasks.tasks || []).length);
+
+    $('register-image-label').hidden = !state.managedProduct;
+    $('register-apply').hidden = !state.managedProduct;
+
+    if (ov.environments?.gitlab) $('ext-link-gitlab').href = ov.environments.gitlab;
+    if (ov.environments?.jenkins) $('ext-link-jenkins').href = ov.environments.jenkins;
+
+    $('kpi-containers').textContent = `${ov.healthy_count} / ${ov.total_count}`;
+    const pill = $('health-pill');
+    if (ov.healthy_count === ov.total_count) {
+      pill.textContent = `全部 ${ov.total_count} 项服务在线`;
+      pill.className = 'pill pill-ok';
+    } else {
+      pill.textContent = `${ov.healthy_count} / ${ov.total_count} 服务在线`;
+      pill.className = 'pill pill-warn';
+    }
+
+    const plist = projs.projects || [];
+    $('kpi-projects-count').textContent = `${plist.length} 个`;
+    $('kpi-projects-desc').textContent = plist.length
+      ? plist.map(p => p.path).slice(0, 2).join(' · ')
+      : '尚未登记项目，点击右侧接入';
+
+    const tlist = tasks.tasks || [];
+    const reviewCnt = tlist.filter(t => t.state === 'review').length;
+    $('kpi-tasks-summary').textContent = `${reviewCnt} / ${tlist.length}`;
+    $('kpi-tasks-desc').textContent = `待审核 ${reviewCnt} 项 · 累计处理 ${tlist.length} 项`;
+
+    if (ov.managed_product) {
+      $('kpi-env-summary').textContent = '独立容器栈';
+      $('kpi-env-desc').textContent = `GitLab: ${ov.environments.gitlab || '未配置'}`;
+    } else {
+      const vueEnv = ov.environments.vue_preview || {};
+      $('kpi-env-summary').textContent = vueEnv.version_info?.revision ? vueEnv.version_info.revision.slice(0, 10) : (vueEnv.online ? '在线' : '离线');
+      $('kpi-env-desc').textContent = vueEnv.online ? 'Vue 预览环境在线 (HTTP 200)' : '本地预览环境未启动';
+    }
+
+    // Services table
+    let html = '<table><thead><tr><th>服务名称</th><th>容器标识</th><th>状态</th><th>健康度</th><th>入口</th></tr></thead><tbody>';
+    for (const s of ov.services || []) {
+      const badge = s.healthy ? '<span class="pill pill-ok">正常</span>' : '<span class="pill pill-err">异常</span>';
+      const link = s.url && s.url.startsWith('http') && !s.url.includes('://fde-')
+        ? `<a href="${esc(s.url)}" target="_blank" style="color:var(--lark-blue);text-decoration:none;">打开 ↗</a>`
+        : '<span style="color:var(--ink-muted);">内网隔离</span>';
+      html += `<tr><td><strong>${esc(s.label)}</strong></td><td class="mono">${esc(s.container)}</td><td>${badge}</td><td>${esc(s.health)}</td><td>${link}</td></tr>`;
+    }
+    html += '</tbody></table>';
+    $('services-table-wrap').innerHTML = html;
+
+    // Projects list
+    const pWrap = $('projects-overview-list');
+    pWrap.innerHTML = '';
+    if (!plist.length) {
+      pWrap.innerHTML = '<div class="empty-state" style="padding:36px 12px;"><h4>暂无已登记项目</h4><p>请先在「系统与集成设置」配置 GitLab Token，再通过「项目接入向导」添加代码仓库。</p></div>';
+    } else {
+      for (const p of plist) {
+        const cfg = p.current_config || {};
+        const div = document.createElement('div');
+        div.className = 'proj-item';
+        div.innerHTML = `
+          <h4>
+            <span>${esc(p.label)}</span>
+            <code class="mono" style="background:#fff;padding:2px 6px;border-radius:4px;border:1px solid var(--border-card);">${esc(p.path)}</code>
+            <span class="pill ${cfg.enabled ? 'pill-ok' : 'pill-warn'}">${cfg.enabled ? '已启用' : '只读/禁用'} · v${esc(p.config_version)}</span>
+          </h4>
+          <div class="proj-meta">
+            <div>控制面 ID: <strong>${esc(p.id)}</strong> · GitLab ID: <strong>${esc(p.gitlab_project_id)}</strong> · 默认分支: <code>${esc(p.default_branch)}</code></div>
+            <div>最新提交: <code class="mono">${esc((p.gitlab_head_sha || '—').slice(0, 12))}</code> ${esc(p.gitlab_head_title || '')}</div>
+            <div>变更说明: ${esc(p.update_reason || '初始配置')}</div>
+          </div>
+        `;
+        pWrap.appendChild(div);
+      }
+    }
+
+    // Backups summary on Tab 6
+    $('backup-p3-name').textContent = ov.backups?.p3?.archive || '暂无备份记录';
+    $('backup-p3-time').textContent = ov.backups?.p3?.status ? `状态: ${ov.backups.p3.status}` : '未检测到本地备份回执';
+    $('backup-plat-name').textContent = ov.backups?.platform?.gitlab_archive || '暂无备份记录';
+    $('backup-plat-time').textContent = ov.backups?.platform?.created_utc ? `时间: ${ov.backups.platform.created_utc}` : '未检测到平台备份回执';
+    $('backup-p7-name').textContent = ov.backups?.p7?.backup_name || '暂无备份记录';
+    $('backup-p7-time').textContent = ov.backups?.p7?.observed_at ? `时间: ${ov.backups.p7.observed_at}` : '未检测到知识库备份回执';
+
+    loadOnboarding();
+  } catch (e) {
+    showToast('加载工作台状态失败: ' + e.message, true);
+  }
+}
+
+$('btn-run-patrol').addEventListener('click', async () => {
+  const btn = $('btn-run-patrol');
+  const wrap = $('patrol-result-wrap');
+  btn.disabled = true;
+  wrap.hidden = false;
+  wrap.innerHTML = '<div class="pill pill-info">正在执行全量健康巡检...</div>';
+  try {
+    const res = await apiPost('/api/product/pipeline/run', { step: 'patrol_check' });
+    const parsed = res.result || (res.output ? JSON.parse(res.output) : res);
+    const ok = res.ok !== false && (res.exit_code === undefined || res.exit_code === 0);
+    wrap.innerHTML = `
+      <div class="summary-grid">
+        <div class="summary-cell"><div class="k">巡检结论</div><div class="v">${ok ? '<span class="pill pill-ok">巡检通过</span>' : '<span class="pill pill-err">发现异常</span>'}</div></div>
+        <div class="summary-cell"><div class="k">服务健康数</div><div class="v num">${esc(parsed.healthy_count ?? '—')} / ${esc(parsed.total_count ?? '—')}</div></div>
+        <div class="summary-cell"><div class="k">观测时间</div><div class="v mono">${esc((parsed.observed_at || '').slice(0, 19).replace('T', ' ') || '刚刚')}</div></div>
+      </div>
+      <details class="dev-drawer">
+        <summary>查看巡检完整 JSON 证据</summary>
+        <pre class="code-box" style="margin-top:8px;">${esc(JSON.stringify(parsed, null, 2))}</pre>
+      </details>
+    `;
+    showToast('全量健康巡检完成');
+    await loadOverview();
+  } catch (e) {
+    wrap.innerHTML = `<div class="pill pill-err">巡检异常: ${esc(e.message)}</div>`;
+    showToast(e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// ---------------- Tab 2: Tasks, Kanban & Colored Git Diff ----------------
+function statePill(st) {
+  const map = {
+    new: ['pill-info', '待受理'],
+    ready: ['pill-info', '已就绪'],
+    simulating: ['pill-warn', '执行中'],
+    review: ['pill-ok', '待审核'],
+    completed: ['pill-ok', '已完成'],
+    merged: ['pill-ok', '已合入'],
+    cancelled: ['pill-neutral', '已取消'],
+    failed: ['pill-err', '失败'],
+  };
+  const [cls, label] = map[st] || ['', st || '未知'];
+  return `<span class="pill ${cls}">${esc(label)}</span>`;
+}
+
+function renderColoredDiff(diffs) {
+  if (!diffs || !diffs.length) return '';
+  let html = '<div style="margin-top:16px;"><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;"><h4 style="margin:0;font-size:14px;">在线代码变更对比 (Git Diff · ' + diffs.length + ' 个文件)</h4><button type="button" id="btn-copy-all-diff" class="btn btn-outline btn-sm">复制完整 Diff</button></div>';
+  for (const f of diffs) {
+    const lines = String(f.diff || '').split('\n');
+    let addCnt = 0;
+    let delCnt = 0;
+    const rows = [];
+    for (const line of lines) {
+      if (line.startsWith('@@')) {
+        rows.push(`<div class="diff-line hunk"><span class="diff-gutter">@@</span><span>${esc(line)}</span></div>`);
+      } else if (line.startsWith('+') && !line.startsWith('+++')) {
+        addCnt++;
+        rows.push(`<div class="diff-line add"><span class="diff-gutter">+</span><span>${esc(line.slice(1))}</span></div>`);
+      } else if (line.startsWith('-') && !line.startsWith('---')) {
+        delCnt++;
+        rows.push(`<div class="diff-line del"><span class="diff-gutter">-</span><span>${esc(line.slice(1))}</span></div>`);
+      } else {
+        rows.push(`<div class="diff-line ctx"><span class="diff-gutter"> </span><span>${esc(line.startsWith(' ') ? line.slice(1) : line)}</span></div>`);
+      }
+    }
+    html += `
+      <div class="diff-file">
+        <div class="diff-file-head">
+          <span class="diff-file-path mono">${esc(f.new_path || f.old_path)}</span>
+          <span class="diff-stats mono"><span class="diff-add-stat">+${addCnt}</span><span class="diff-del-stat">-${delCnt}</span></span>
+        </div>
+        <div class="diff-body">${rows.join('')}</div>
+      </div>
+    `;
+  }
+  html += '</div>';
+  return html;
+}
+
+function getFilteredTasks() {
+  const raw = state.tasksData?.tasks || [];
+  const st = $('task-state-filter').value;
+  return st ? raw.filter(t => t.state === st) : raw;
+}
+
+function renderTaskViews() {
+  const tasks = getFilteredTasks();
+  $('tasks-total-badge').textContent = `${tasks.length} 项任务`;
+
+  const isKanban = state.taskView === 'kanban';
+  $('tasks-kanban-wrap').hidden = !isKanban;
+  $('tasks-split-wrap').style.gridTemplateColumns = isKanban ? '1fr' : '';
+  $('product-task-list').closest('.card').hidden = isKanban;
+
+  if (isKanban) {
+    const columns = [
+      { key: 'todo', title: '待受理 / 排队中', match: s => ['new', 'ready'].includes(s) },
+      { key: 'doing', title: 'AI 沙箱执行中', match: s => s === 'simulating' },
+      { key: 'review', title: '待审核 MR / 验证', match: s => s === 'review' },
+      { key: 'done', title: '已结束 / 已取消', match: s => !['new', 'ready', 'simulating', 'review'].includes(s) },
+    ];
+    const kWrap = $('tasks-kanban-wrap');
+    kWrap.innerHTML = '';
+    for (const col of columns) {
+      const colTasks = tasks.filter(t => col.match(t.state));
+      const colEl = document.createElement('div');
+      colEl.className = 'kanban-col';
+      colEl.innerHTML = `<div class="kanban-col-head"><span>${col.title}</span><span class="pill pill-nodot num">${colTasks.length}</span></div>`;
+      if (!colTasks.length) {
+        colEl.innerHTML += '<div style="font-size:12px;color:var(--ink-muted);text-align:center;padding:24px 8px;">暂无任务</div>';
+      } else {
+        for (const t of colTasks) {
+          const card = document.createElement('div');
+          card.className = 'kanban-card' + (state.selectedTaskId === t.id ? ' active' : '');
+          card.innerHTML = `
+            <div class="kanban-card-title">${esc(t.title)}</div>
+            <div class="kanban-card-meta">
+              <span class="mono">${esc(t.project_path)}</span>
+              ${statePill(t.state)}
+            </div>
+          `;
+          card.onclick = () => selectProductTask(t.id);
+          colEl.appendChild(card);
+        }
+      }
+      kWrap.appendChild(colEl);
+    }
+  } else {
+    const list = $('product-task-list');
+    list.innerHTML = '';
+    if (!tasks.length) {
+      list.innerHTML = '<div class="empty-state" style="padding:36px 12px;"><h4>当前筛选下暂无任务</h4><p>可点击右上角「发起任务」或在飞书群 @机器人派单。</p></div>';
+      return;
+    }
+    for (const t of tasks) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'task-item' + (state.selectedTaskId === t.id ? ' active' : '');
+      btn.innerHTML = `
+        <h4>${esc(t.title)}</h4>
+        <div class="task-item-sub">
+          <span><code class="mono">${esc(t.project_path)}</code> · ${statePill(t.state)}</span>
+          <span class="mono">${esc(t.id.slice(0, 8))}</span>
+        </div>
+      `;
+      btn.onclick = () => selectProductTask(t.id);
+      list.appendChild(btn);
+    }
+  }
+}
+
+async function loadTasks() {
+  try {
+    const pid = $('task-project-filter').value;
+    const url = pid ? `/api/product/tasks?project_id=${encodeURIComponent(pid)}` : '/api/product/tasks';
+    state.tasksData = await apiGet(url);
+    $('nav-tasks-count').textContent = String((state.tasksData.tasks || []).length);
+    const filtered = getFilteredTasks();
+    if (filtered.length && !filtered.some(t => t.id === state.selectedTaskId)) {
+      state.selectedTaskId = filtered[0].id;
+    }
+    renderTaskViews();
+    if (state.selectedTaskId && filtered.length) {
+      selectProductTask(state.selectedTaskId);
+    }
+  } catch (e) {
+    showToast('加载任务列表失败: ' + e.message, true);
+  }
+}
+
+async function selectProductTask(taskId) {
+  state.selectedTaskId = taskId;
+  renderTaskViews();
+  const detailBox = $('product-task-detail');
+  detailBox.innerHTML = '<div class="empty-state"><p>正在加载任务详情、事件流与 GitLab 实时 Diff...</p></div>';
+  try {
+    const d = await apiGet(`/api/product/tasks/${encodeURIComponent(taskId)}/detail`);
+    const t = d.task;
+
+    let mrHtml = '';
+    if (d.gitlab_mr) {
+      const mr = d.gitlab_mr;
+      mrHtml = `
+        <div class="proj-item" style="margin:14px 0;background:var(--lark-blue-tint);border-color:#d6e4ff;">
+          <h4>
+            <span>关联 GitLab MR !${esc(mr.iid)}: ${esc(mr.title)}</span>
+            <span class="pill ${mr.state === 'merged' ? 'pill-ok' : 'pill-info'}">${esc(mr.state)}</span>
+          </h4>
+          <div class="proj-meta">
+            <div>分支流向: <code class="mono">${esc(mr.source_branch)}</code> → <code class="mono">${esc(mr.target_branch)}</code></div>
+            <div>候选 SHA: <code class="mono">${esc((mr.sha || '').slice(0, 12))}</code> · 合入 SHA: <code class="mono">${esc((mr.merge_commit_sha || '待合入').slice(0, 12))}</code></div>
+            <div style="margin-top:8px;">
+              <a href="${esc(mr.web_url)}" target="_blank" class="btn btn-primary btn-sm">在 GitLab 查看 MR !${esc(mr.iid)} ↗</a>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    const timelineHtml = (d.events || []).length
+      ? '<div class="timeline">' + d.events.map(ev => `
+          <div class="tl-item">
+            <span class="tl-dot"></span>
+            <div class="tl-head">
+              <strong>${esc(ev.action)}</strong>
+              <span class="pill pill-nodot">${esc(ev.old_state || 'init')} → ${esc(ev.new_state)}</span>
+            </div>
+            <div class="tl-sub">操作者: ${esc(ev.actor_name)} · <span class="mono">${esc(ev.created_at)}</span></div>
+          </div>
+        `).join('') + '</div>'
+      : '<p class="card-sub">暂无事件流记录</p>';
+
+    let reviewHtml = '';
+    if (d.gitlab_mr) {
+      const mr = d.gitlab_mr;
+      const gl = state.gitlabOAuth;
+      const isOpen = mr.state === 'opened';
+      const notes = (d.gitlab_notes || []).filter(n => !n.system);
+      const notesHtml = notes.length
+        ? `<div class="review-notes-list">${notes.slice(0, 8).map(n => `
+            <div class="review-note-item">
+              <div class="review-note-meta">
+                <strong>@${esc(n.author)}</strong>
+                <span class="mono">${esc(String(n.created_at || '').slice(0, 19).replace('T', ' '))}</span>
+              </div>
+              <div style="white-space:pre-wrap;">${esc(n.body)}</div>
+            </div>
+          `).join('')}</div>`
+        : '<div class="card-sub" style="margin-top:8px;">暂无人工评审评论记录</div>';
+
+      if (gl.connected && gl.user) {
+        reviewHtml = `
+          <div class="review-box">
+            <div class="review-box-head">
+              <div>
+                <strong style="font-size:14px;">在线代码审核工作台</strong>
+                <span class="pill pill-ok" style="margin-left:8px;">当前审核人: @${esc(gl.user.username)} (${esc(gl.user.name)})</span>
+              </div>
+              <span class="card-sub">所有批准、评论与合入均以您的真实 GitLab 账号直接提交并写入审计账本</span>
+            </div>
+            <textarea id="review-comment-input" rows="3" placeholder="填写代码评审意见、验证结论或驳回原因（发表评论和驳回时必填，批准/合入时选填）..."></textarea>
+            <div class="review-actions-bar">
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--ink-secondary);cursor:pointer;">
+                <input id="review-remove-draft" type="checkbox" checked style="width:auto;">
+                <span>合入时自动解除 Draft / WIP 草稿标记</span>
+              </label>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-outline btn-sm" data-review-action="comment">仅发表评审评论</button>
+                ${isOpen ? `
+                  <button type="button" class="btn btn-success btn-sm" data-review-action="approve">✓ 批准 MR</button>
+                  <button type="button" class="btn btn-primary btn-sm" data-review-action="merge">批准并合入 MR</button>
+                  <button type="button" class="btn btn-danger-outline btn-sm" data-review-action="close">驳回并关闭 MR</button>
+                ` : `<span class="pill pill-nodot">MR 当前状态：${esc(mr.state)}</span>`}
+              </div>
+            </div>
+            <div style="margin-top:12px;">
+              <div style="font-size:12.5px;font-weight:600;color:var(--ink-secondary);">GitLab MR 评审与批准记录 (${notes.length})</div>
+              ${notesHtml}
+            </div>
+          </div>
+        `;
+      } else {
+        reviewHtml = `
+          <div class="review-box">
+            <div class="review-box-head" style="margin-bottom:6px;">
+              <div>
+                <strong style="font-size:14px;">在线代码审核工作台（GitLab OAuth 真实身份直连）</strong>
+                <p class="card-sub">为确保审计追责真实有效，请先关联您本人的 GitLab 账号，关联后即可直接在当前页面批准、评论、驳回或合入该 MR。</p>
+              </div>
+              <button type="button" id="btn-inline-connect-gitlab" class="btn btn-primary btn-sm">关联我的 GitLab 账号开始审核</button>
+            </div>
+            <div style="margin-top:10px;">
+              <div style="font-size:12.5px;font-weight:600;color:var(--ink-secondary);">GitLab MR 评审与批准记录 (${notes.length})</div>
+              ${notesHtml}
+            </div>
+          </div>
+        `;
+      }
+    }
+
+    detailBox.innerHTML = `
+      <div class="card-header">
+        <div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px;">
+            <span class="pill pill-info pill-nodot mono">${esc(t.project_path)}</span>
+            ${statePill(t.state)}
+          </div>
+          <h3>${esc(t.title)}</h3>
+        </div>
+        <button type="button" id="btn-copy-task-uuid" class="btn btn-outline btn-sm mono">${esc(t.id.slice(0, 8))}… 复制</button>
+      </div>
+      <div class="summary-grid">
+        <div class="summary-cell"><div class="k">创建人</div><div class="v">${esc(t.creator_name)}</div></div>
+        <div class="summary-cell"><div class="k">任务来源</div><div class="v mono">${esc(t.source)}</div></div>
+        <div class="summary-cell"><div class="k">基线 Commit</div><div class="v mono">${esc((t.base_sha || '—').slice(0, 12))}</div></div>
+        <div class="summary-cell"><div class="k">更新时间</div><div class="v mono">${esc(String(t.updated_at || '').slice(0, 19))}</div></div>
+      </div>
+      <div class="proj-item" style="margin-bottom:12px;">
+        <div style="font-size:12px;color:var(--ink-muted);margin-bottom:4px;">需求与复现描述</div>
+        <div style="white-space:pre-wrap;line-height:1.7;">${esc(t.description || '无详细描述')}</div>
+      </div>
+      ${mrHtml}
+      ${reviewHtml}
+      ${renderColoredDiff(d.gitlab_diffs)}
+      <div style="margin-top:18px;">
+        <h4 style="margin:0 0 8px;font-size:14px;">全链路事件时间线 (${(d.events || []).length} 条)</h4>
+        ${timelineHtml}
+      </div>
+    `;
+    $('btn-copy-task-uuid').onclick = () => copyText(t.id, '任务 UUID 已复制');
+    const inlineConnect = $('btn-inline-connect-gitlab');
+    if (inlineConnect) inlineConnect.onclick = startGitlabOAuthFlow;
+    detailBox.querySelectorAll('[data-review-action]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const action = btn.dataset.reviewAction;
+        const comment = ($('review-comment-input')?.value || '').trim();
+        const removeDraft = Boolean($('review-remove-draft')?.checked);
+        if ((action === 'comment' || action === 'close') && !comment) {
+          showToast(action === 'close' ? '驳回并关闭 MR 时请先填写驳回原因' : '请先填写评审意见', true);
+          $('review-comment-input')?.focus();
+          return;
+        }
+        if (action === 'merge') {
+          const mr = d.gitlab_mr || {};
+          if (!window.confirm(`确认以 @${state.gitlabOAuth.user?.username} 身份将 MR !${mr.iid} (${mr.source_branch} → ${mr.target_branch}) 合入目标分支吗？`)) {
+            return;
+          }
+        }
+        if (action === 'close') {
+          const mr = d.gitlab_mr || {};
+          if (!window.confirm(`确认驳回并关闭 MR !${mr.iid} 吗？`)) return;
+        }
+        const allBtns = detailBox.querySelectorAll('[data-review-action]');
+        allBtns.forEach(b => { b.disabled = true; });
+        try {
+          const res = await apiPost(`/api/product/tasks/${encodeURIComponent(t.id)}/review-action`, {
+            action,
+            comment,
+            remove_draft: removeDraft,
+          });
+          showToast(res.message || '审核操作已完成');
+          await selectProductTask(t.id);
+        } catch (err) {
+          showToast(err.message, true);
+          allBtns.forEach(b => { b.disabled = false; });
+        }
+      });
+    });
+    const copyDiffBtn = $('btn-copy-all-diff');
+    if (copyDiffBtn) {
+      copyDiffBtn.onclick = () => {
+        const rawDiff = (d.gitlab_diffs || []).map(f => `--- a/${f.old_path}\n+++ b/${f.new_path}\n${f.diff}`).join('\n\n');
+        copyText(rawDiff, '完整 Git Diff 已复制');
+      };
+    }
+  } catch (e) {
+    detailBox.innerHTML = `<div class="empty-state"><h4>加载失败</h4><p>${esc(e.message)}</p></div>`;
+  }
+}
+
+$('task-project-filter').addEventListener('change', loadTasks);
+$('task-state-filter').addEventListener('change', renderTaskViews);
+document.querySelectorAll('[data-task-view]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('[data-task-view]').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    state.taskView = btn.dataset.taskView;
+    renderTaskViews();
+  });
+});
+
+// ---------------- Tab 3: Pipeline Center ----------------
+async function populatePipelineTaskPicker() {
+  if (!state.tasksData) {
+    try { state.tasksData = await apiGet('/api/product/tasks'); } catch (_) { return; }
+  }
+  const picker = $('pipe-task-picker');
+  picker.innerHTML = '<option value="">— 选择任务自动填充 —</option>';
+  const actions = state.tasksData.external_actions || [];
+  const links = state.tasksData.intake_links || [];
+  for (const act of actions) {
+    const link = links.find(l => l.task_id === act.task_id);
+    const parentId = link ? link.intake_task_id : act.task_id;
+    const opt = document.createElement('option');
+    opt.value = JSON.stringify({ parentId, requestId: act.request_id });
+    opt.textContent = `MR !${act.mr_iid || '?'} · ${act.source_branch || act.action_kind} (${act.state})`;
+    picker.appendChild(opt);
+  }
+  if (actions.length && !$('pipe-parent-id').value) {
+    picker.selectedIndex = 1;
+    picker.dispatchEvent(new Event('change'));
+  }
+  $('pipe-mode-hint').textContent = state.managedProduct ? '独立产品模式（请通过 GitLab/Jenkins 触发）' : '本地联调模式 · 支持网页直连';
+}
+
+$('pipe-task-picker').addEventListener('change', e => {
+  if (!e.target.value) return;
+  try {
+    const { parentId, requestId } = JSON.parse(e.target.value);
+    $('pipe-parent-id').value = parentId || '';
+    $('pipe-request-id').value = requestId || '';
+  } catch (_) {}
+});
+
+document.querySelectorAll('[data-pipe]').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    const step = btn.dataset.pipe;
+    const out = $('pipeline-output');
+    const sum = $('pipeline-summary-wrap');
+    btn.disabled = true;
+    sum.innerHTML = `<div class="pill pill-info">正在执行阶段 [${esc(step)}]，请稍候...</div>`;
+    try {
+      const res = await apiPost('/api/product/pipeline/run', {
+        step,
+        parent_id: $('pipe-parent-id').value.trim() || '00000000-0000-0000-0000-000000000000',
+        request_id: $('pipe-request-id').value.trim() || '00000000-0000-0000-0000-000000000000',
+        environment: $('pipe-env').value.trim() || 'vue-preview',
+      });
+      const payload = res.result || res;
+      out.textContent = JSON.stringify(payload, null, 2);
+      const ok = res.exit_code === undefined || res.exit_code === 0;
+      sum.innerHTML = `
+        <div class="summary-grid">
+          <div class="summary-cell"><div class="k">执行阶段</div><div class="v mono">${esc(step)}</div></div>
+          <div class="summary-cell"><div class="k">执行状态</div><div class="v">${ok ? '<span class="pill pill-ok">通过</span>' : '<span class="pill pill-err">失败 (exit ' + esc(res.exit_code) + ')</span>'}</div></div>
+          <div class="summary-cell"><div class="k">目标环境</div><div class="v mono">${esc($('pipe-env').value.trim())}</div></div>
+        </div>
+      `;
+      showToast(`阶段 [${step}] 执行完成`);
+    } catch (e) {
+      out.textContent = e.message;
+      sum.innerHTML = `<div class="pill pill-err">${esc(e.message)}</div>`;
+      showToast(e.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+});
+
+// ---------------- Tab 4: Project Registration Wizard ----------------
+document.querySelectorAll('[data-cmd-preset]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    $('register-form').elements.command.value = btn.dataset.cmdPreset;
+  });
+});
+
+$('register-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const paths = state.chipEditors.regPaths.getValues();
+  if (!paths.length) {
+    showToast('请至少添加一个允许 AI 修改的目录白名单', true);
+    return;
+  }
+  const sum = $('register-summary-wrap');
+  const out = $('register-output');
+  sum.innerHTML = '<div class="pill pill-info">正在连接 GitLab 核验仓库与受保护分支...</div>';
+  try {
+    const res = await apiPost('/api/product/projects/register', {
+      gitlab_project_id: Number(fd.get('gitlab_project_id')),
+      repository: String(fd.get('repository') || '').trim(),
+      default_branch: String(fd.get('default_branch') || '').trim(),
+      label: String(fd.get('label') || '').trim(),
+      allowed_paths: paths,
+      model_paths: paths,
+      command: String(fd.get('command') || '').trim().split(/\s+/),
+      owner_id: Number(fd.get('owner_id')),
+      reviewer_id: Number(fd.get('reviewer_id')),
+      reason: String(fd.get('reason') || '').trim(),
+      test_image_digest: String(fd.get('test_image_digest') || '').trim() || null,
+      apply: e.submitter?.value === 'apply',
+    });
+    out.textContent = JSON.stringify(res, null, 2);
+    const gl = res.gitlab_verified || {};
+    sum.innerHTML = `
+      <div class="summary-grid">
+        <div class="summary-cell"><div class="k">核验状态</div><div class="v"><span class="pill pill-ok">${esc(res.status || 'verified')}</span></div></div>
+        <div class="summary-cell"><div class="k">仓库路径</div><div class="v mono">${esc(gl.path_with_namespace || fd.get('repository'))}</div></div>
+        <div class="summary-cell"><div class="k">分支保护</div><div class="v">${gl.branch_protected === false ? '<span class="pill pill-err">未保护</span>' : '<span class="pill pill-ok">已受保护</span>'}</div></div>
+        <div class="summary-cell"><div class="k">分支基线 SHA</div><div class="v mono">${esc((gl.head_sha || '已校验').slice(0, 12))}</div></div>
+      </div>
+      <div class="proj-item">
+        <h4>三角色 SSH 隔离规划</h4>
+        <div class="proj-meta">
+          <div>• <strong>Worker 只读密钥</strong>：仅用于拉取源码与分析修改</div>
+          <div>• <strong>Supervisor 独立测试密钥</strong>：用于干净容器复测与加密签名</div>
+          <div>• <strong>Broker 发布密钥</strong>：仅限推送 Draft MR 草稿分支，无权直接推送受保护主分支</div>
+        </div>
+      </div>
+    `;
+    showToast(res.status === 'registered-disabled' ? '项目已登记（默认禁用自动执行）' : 'GitLab 项目连通性预检通过');
+    loadOverview();
+  } catch (err) {
+    out.textContent = err.message;
+    sum.innerHTML = `<div class="pill pill-err">预检未通过: ${esc(err.message)}</div>`;
+    showToast(err.message, true);
+  }
+});
+
+// ---------------- Tab 5: Feishu Bindings & Knowledge ----------------
+async function loadKnowledgeAndBindings() {
+  try {
+    const [kb, bd] = await Promise.all([
+      apiGet('/api/product/knowledge'),
+      apiGet('/api/product/feishu-bindings'),
+    ]);
+
+    // Feishu bindings table
+    const bindings = bd.bindings || [];
+    const bWrap = $('feishu-bindings-wrap');
+    if (!bindings.length) {
+      bWrap.innerHTML = '<div class="empty-state" style="padding:28px 12px;"><h4>尚未配置飞书群与成员绑定</h4><p>点击右上角「＋ 新增身份绑定」即可将授权飞书群成员映射至 GitLab 账号。</p></div>';
+    } else {
+      let html = '<table><thead><tr><th>状态</th><th>目标项目</th><th>GitLab 成员</th><th>绑定版本</th><th>说明</th><th>更新时间</th></tr></thead><tbody>';
+      for (const b of bindings) {
+        html += `<tr>
+          <td>${b.enabled ? '<span class="pill pill-ok">启用</span>' : '<span class="pill pill-warn">停用</span>'}</td>
+          <td><strong>${esc(b.project_label || '项目 #' + b.project_id)}</strong> <code class="mono">${esc(b.project_path || '')}</code></td>
+          <td>${esc(b.gitlab_username)} <span class="mono" style="color:var(--ink-muted);">(UID: ${esc(b.gitlab_user_id)})</span></td>
+          <td class="mono">v${esc(b.version)}</td>
+          <td>${esc(b.reason || '—')}</td>
+          <td class="mono">${esc(String(b.updated_at || '').slice(0, 19))}</td>
+        </tr>`;
+      }
+      html += '</tbody></table>';
+      bWrap.innerHTML = html;
+    }
+
+    // Knowledge summary
+    const sync = kb.feishu_context_sync || {};
+    const p7Ok = Boolean(kb.p7_healthy ?? kb.p7_service?.ok);
+    $('knowledge-sync-meta').innerHTML = `
+      <div class="summary-grid" style="margin-bottom:0;">
+        <div class="summary-cell"><div class="k">P7 知识检索服务</div><div class="v">${p7Ok ? '<span class="pill pill-ok">在线 (HTTP 200)</span>' : '<span class="pill pill-warn">未连接</span>'}</div></div>
+        <div class="summary-cell"><div class="k">上下文同步状态</div><div class="v"><span class="pill pill-info">${esc(sync.status || '待同步')}</span></div></div>
+        <div class="summary-cell"><div class="k">最近同步时间</div><div class="v mono">${esc(sync.synced_at || sync.observed_at || '—')}</div></div>
+      </div>
+    `;
+    $('agents-md-preview').textContent = kb.agents_md_preview || kb.agents_md_content || '当前部署尚未加载本地 AGENTS.md 预览；P7 知识库就绪后即可提供文档检索。';
+  } catch (e) {
+    showToast('加载飞书协同与知识库失败: ' + e.message, true);
+  }
+}
+
+$('btn-sync-knowledge').addEventListener('click', async () => {
+  const btn = $('btn-sync-knowledge');
+  btn.disabled = true;
+  try {
+    await apiPost('/api/product/knowledge/sync', {});
+    showToast('代码上下文已同步');
+    await loadKnowledgeAndBindings();
+  } catch (e) {
+    showToast(e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// Binding modal
+$('btn-open-binding-modal').addEventListener('click', () => {
+  $('form-feishu-binding').reset();
+  $('modal-feishu-binding').showModal();
+});
+$('btn-close-binding').addEventListener('click', () => $('modal-feishu-binding').close());
+$('btn-cancel-binding').addEventListener('click', () => $('modal-feishu-binding').close());
+$('form-feishu-binding').addEventListener('submit', async e => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  try {
+    await apiPost('/api/product/settings/feishu-binding', {
+      chat_id: String(fd.get('chat_id') || '').trim(),
+      sender_open_id: String(fd.get('sender_open_id') || '').trim(),
+      bot_open_id: String(fd.get('bot_open_id') || '').trim(),
+      project_id: Number(fd.get('project_id')),
+      gitlab_user_id: Number(fd.get('gitlab_user_id')),
+      enabled: true,
+      reason: String(fd.get('reason') || '').trim(),
+    });
+    showToast('飞书身份绑定已验证并保存');
+    $('modal-feishu-binding').close();
+    loadKnowledgeAndBindings();
+    loadOnboarding();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+// Copy command templates
+document.querySelectorAll('[data-copy-target]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const el = $(btn.dataset.copyTarget);
+    if (el) copyText(el.textContent.trim(), '飞书指令模板已复制');
+  });
+});
+
+// ---------------- Tab 6: Audit Ledger ----------------
+function renderAuditTable() {
+  const kw = ($('audit-keyword-filter').value || '').trim().toLowerCase();
+  const items = state.auditItems.filter(r => {
+    if (!kw) return true;
+    return `${r.actor_name} ${r.action} ${JSON.stringify(r.data)}`.toLowerCase().includes(kw);
+  });
+  const wrap = $('audit-table-wrap');
+  if (!items.length) {
+    wrap.innerHTML = '<div class="empty-state" style="padding:36px 12px;"><h4>暂无匹配的审计记录</h4></div>';
+    return;
+  }
+  let html = '<table><thead><tr><th>ID</th><th>时间</th><th>操作人</th><th>项目</th><th>动作</th><th>结果</th><th>摘要详情</th></tr></thead><tbody>';
+  for (const r of items) {
+    const badge = r.result === 'ok' ? '<span class="pill pill-ok">ok</span>' : '<span class="pill pill-err">denied</span>';
+    const dataObj = r.data && typeof r.data === 'object' ? r.data : {};
+    const chips = Object.entries(dataObj).slice(0, 4).map(([k, v]) => `<span class="kv-chip mono">${esc(k)}: ${esc(typeof v === 'object' ? JSON.stringify(v) : v)}</span>`).join('');
+    html += `<tr>
+      <td class="mono">#${esc(r.id)}</td>
+      <td class="mono">${esc(String(r.created_at || '').slice(0, 19))}</td>
+      <td><strong>${esc(r.actor_name)}</strong></td>
+      <td class="mono">#${esc(r.project_id)}</td>
+      <td class="mono">${esc(r.action)}</td>
+      <td>${badge}</td>
+      <td>${chips || '<span style="color:var(--ink-muted);">—</span>'}</td>
+    </tr>`;
+  }
+  html += '</tbody></table>';
+  wrap.innerHTML = html;
+}
+
+async function loadAudit() {
+  try {
+    const params = new URLSearchParams();
+    if ($('audit-project-filter').value) params.set('project_id', $('audit-project-filter').value);
+    if ($('audit-result-filter').value) params.set('result', $('audit-result-filter').value);
+    const d = await apiGet('/api/product/audit?' + params.toString());
+    state.auditItems = d.items || [];
+    renderAuditTable();
+  } catch (e) {
+    showToast('加载审计日志失败: ' + e.message, true);
+  }
+}
+
+$('btn-reload-audit').addEventListener('click', loadAudit);
+$('audit-keyword-filter').addEventListener('input', renderAuditTable);
+$('btn-export-audit').addEventListener('click', () => {
+  const blob = new Blob([JSON.stringify(state.auditItems, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `fde-audit-logs-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  showToast('审计日志 JSON 已导出');
+});
+
+// ---------------- Tab 7: Visual Settings Center ----------------
+function renderSshKeyCards(keys) {
+  const specs = [
+    { key: 'worker_git_identity', title: '1. Worker 只读部署公钥', badge: '只读', desc: '用于隔离执行容器拉取源码与分析修改，请勿勾选写权限。' },
+    { key: 'supervisor_git_identity', title: '2. Supervisor 独立测试公钥', badge: '只读', desc: '用于干净容器独立复测与加密签名，请勿勾选写权限。' },
+    { key: 'broker_git_identity', title: '3. Broker 草稿分支推送公钥', badge: '允许推送草稿分支', desc: '仅对允许自动提 Draft MR 的仓库勾选写权限，主分支仍受分支保护。' },
+  ];
+  const wrap = $('ssh-keys-cards');
+  wrap.innerHTML = '';
+  for (const s of specs) {
+    const val = keys?.[s.key] || '';
+    const card = document.createElement('div');
+    card.className = 'ssh-card';
+    card.innerHTML = `
+      <div class="ssh-card-head">
+        <div>
+          <strong style="font-size:13.5px;">${esc(s.title)}</strong>
+          <span class="pill ${s.badge === '只读' ? 'pill-info' : 'pill-warn'} pill-nodot" style="margin-left:6px;">${esc(s.badge)}</span>
+        </div>
+        <button type="button" class="btn btn-outline btn-sm" ${val ? '' : 'disabled'}>复制公钥</button>
+      </div>
+      <div class="card-sub" style="margin-bottom:8px;">${esc(s.desc)}</div>
+      <div class="ssh-key-val">${esc(val || '点击左侧「保存全部配置」后自动生成 Ed25519 公钥')}</div>
+    `;
+    const btn = card.querySelector('button');
+    if (val) btn.onclick = () => copyText(val, `${s.title} 已复制`);
+    wrap.appendChild(card);
+  }
+  $('settings-ssh-keys').textContent = specs.map(s => keys?.[s.key] || '').join('\n');
+}
+
+async function loadSettings() {
+  try {
+    const d = await apiGet('/api/product/settings');
+    state.managedProduct = Boolean(d.managed_product);
+    $('settings-managed-visual').hidden = !state.managedProduct;
+    $('managed-feishu-toggle-row').hidden = !state.managedProduct;
+    $('settings-check').hidden = !state.managedProduct;
+
+    const form = $('settings-form');
+    for (const [k, v] of Object.entries(d.settings || {})) {
+      if (form.elements[k]) form.elements[k].value = v ?? '';
+    }
+    state.chipEditors.chats.setValues(d.settings?.feishu_allowed_chats || '');
+    state.chipEditors.users.setValues(d.settings?.feishu_allowed_users || '');
+
+    const sr = d.structured_runtime || {};
+    $('toggle-feishu-intake').checked = Boolean(sr.feishu_intake_enabled);
+    $('toggle-resident-enabled').checked = Boolean(sr.resident_enabled);
+    $('input-resident-creator-id').value = sr.resident_creator_id || '';
+    $('input-resident-creator-name').value = sr.resident_creator_name || '';
+
+    renderSshKeyCards(d.ssh_public_keys || {});
+  } catch (e) {
+    showToast('加载系统配置失败: ' + e.message, true);
+  }
+}
+
+$('settings-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const payload = Object.fromEntries(fd.entries());
+  payload.context_sync_interval_seconds = Number(payload.context_sync_interval_seconds || 60);
+  payload.feishu_allowed_chats = state.chipEditors.chats.getValues().join(',');
+  payload.feishu_allowed_users = state.chipEditors.users.getValues().join(',');
+
+  if (state.managedProduct) {
+    payload.feishu_intake_enabled = $('toggle-feishu-intake').checked;
+    payload.resident_enabled = $('toggle-resident-enabled').checked;
+    const cid = Number($('input-resident-creator-id').value);
+    if (cid > 0) payload.resident_creator_id = cid;
+    const cname = $('input-resident-creator-name').value.trim();
+    if (cname) payload.resident_creator_name = cname;
+  }
+
+  try {
+    const res = await apiPost('/api/product/settings', payload);
+    showToast(res.message || '系统配置已保存并实时生效');
+    await loadSettings();
+    loadOnboarding();
+    loadGitlabOAuthStatus();
+  } catch (err) {
+    showToast('保存失败: ' + err.message, true);
+  }
+});
+
+$('settings-check').addEventListener('click', async () => {
+  const status = $('settings-check-status');
+  const banner = $('settings-check-banner');
+  status.textContent = '正在检测 GitLab 与 Jenkins 连通性...';
+  try {
+    const result = await apiPost('/api/product/settings/check', {});
+    const renderCode = code => {
+      if (code >= 200 && code < 400) return `<span class="pill pill-ok">连通正常 (HTTP ${code})</span>`;
+      if (code === 401 || code === 403) return `<span class="pill pill-warn">可达但鉴权失败 (HTTP ${code})</span>`;
+      return `<span class="pill pill-err">${code ? 'HTTP ' + code : '无法连接'}</span>`;
+    };
+    banner.hidden = false;
+    banner.innerHTML = `
+      <div class="summary-cell"><div class="k">GitLab 连通性</div><div class="v">${renderCode(result.gitlab)}</div></div>
+      <div class="summary-cell"><div class="k">Jenkins 连通性</div><div class="v">${renderCode(result.jenkins)}</div></div>
+    `;
+    status.textContent = '连通性检测已完成';
+  } catch (err) {
+    status.textContent = err.message;
+    showToast(err.message, true);
+  }
+});
+
+// ---------------- New Task Modal ----------------
+function openNewTaskModal() {
+  $('generated-cmd-box').hidden = true;
+  $('modal-new-task').showModal();
+}
+$('btn-open-new-task').addEventListener('click', openNewTaskModal);
+$('btn-topbar-new-task').addEventListener('click', openNewTaskModal);
+$('btn-close-modal').addEventListener('click', () => $('modal-new-task').close());
+$('btn-cancel-new-task').addEventListener('click', () => $('modal-new-task').close());
+$('btn-copy-gen-cmd').addEventListener('click', () => copyText($('generated-cmd-text').textContent, '派单指令已复制'));
+$('form-new-task').addEventListener('submit', async e => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  try {
+    const res = await apiPost('/api/product/tasks/create', {
+      project_id: Number(fd.get('project_id')),
+      title: String(fd.get('title') || ''),
+      description: String(fd.get('description') || ''),
+      auto_repair: true,
+    });
+    $('generated-cmd-box').hidden = false;
+    $('generated-cmd-text').textContent = res.feishu_command;
+    showToast('标准飞书派单指令已生成');
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+$('btn-refresh-all').addEventListener('click', loadOverview);
+
+// ---------------- Boot ----------------
+state.chipEditors.regPaths = createChipEditor('reg-paths-editor', $('register-form').elements.allowed_paths, '输入目录如 src/ 回车添加');
+state.chipEditors.regPaths.setValues('src/');
+state.chipEditors.chats = createChipEditor('chats-chip-editor', $('settings-form').elements.feishu_allowed_chats, '输入群 ID (oc_...) 回车添加');
+state.chipEditors.users = createChipEditor('users-chip-editor', $('settings-form').elements.feishu_allowed_users, '输入成员 Open ID (ou_...) 回车添加');
+
+(async function boot() {
+  await Promise.all([loadAuthStatus(), loadGitlabOAuthStatus()]);
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('gitlab_connected') === '1') {
+    showToast(state.gitlabOAuth.user ? `已关联 GitLab 真实审核身份：@${state.gitlabOAuth.user.username}` : 'GitLab 审核身份关联成功');
+    window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+  } else if (params.get('gitlab_error')) {
+    showToast('GitLab 授权已取消或失败: ' + params.get('gitlab_error'), true);
+    window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+  }
+  const hashTab = window.location.hash.replace(/^#/, '');
+  if (hashTab && $(hashTab)?.classList.contains('tab-panel')) {
+    await loadOverview();
+    switchTab(hashTab);
+  } else {
+    loadOverview();
+  }
+})();

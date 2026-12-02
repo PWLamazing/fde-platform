@@ -1,0 +1,811 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Feishu-Driven Engineering · 全网页化产品总控台</title>
+  <link rel="stylesheet" href="/static/console.css">
+  <script src="/static/console.js" defer></script>
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <!-- LEFT SIDEBAR -->
+    <aside class="sidebar" aria-label="主导航">
+      <div class="sidebar-brand">
+        <div class="brand-inner">
+          <div class="brand-emblem" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+              <path d="M4 7.5L12 3L20 7.5V16.5L12 21L4 16.5V7.5Z" stroke="white" stroke-width="2" stroke-linejoin="round"/>
+              <path d="M9 12L11.2 14.2L15.5 9.8" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <div class="brand-meta">
+            <div class="brand-title">FDE 管理后台</div>
+            <div class="brand-sub">Feishu-Driven Engineering · 全网页化产品总控台</div>
+          </div>
+        </div>
+        <button id="btn-sidebar-toggle" class="sidebar-toggle" type="button" title="折叠/展开侧边栏" aria-label="折叠侧边栏">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/>
+          </svg>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav">
+        <div class="nav-group">
+          <div class="nav-group-title">研发工作台</div>
+          <button class="nav-item active" data-tab="tab-overview" data-title="工作台概览">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+            <span class="nav-label">工作台概览</span>
+          </button>
+          <button class="nav-item" data-tab="tab-tasks" data-title="多项目任务与代码 Diff">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+            <span class="nav-label">任务与代码 Diff</span>
+            <span id="nav-tasks-count" class="nav-badge num">0</span>
+          </button>
+          <button class="nav-item" data-tab="tab-pipeline" data-title="构建与测试发布中心">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/></svg>
+            <span class="nav-label">构建与发布中心</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-title">接入与知识协同</div>
+          <button class="nav-item" data-tab="tab-register" data-title="项目接入与 SSH 隔离">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+            <span class="nav-label">项目接入向导</span>
+          </button>
+          <button class="nav-item" data-tab="tab-knowledge" data-title="飞书协同与知识库">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+            <span class="nav-label">飞书协同与知识库</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-title">安全与系统设置</div>
+          <button class="nav-item" data-tab="tab-audit" data-title="加密备份与安全审计账本">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span class="nav-label">备份与审计账本</span>
+          </button>
+          <button class="nav-item" data-tab="tab-settings" data-title="系统与集成配置中心">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+            <span class="nav-label">系统与集成设置</span>
+          </button>
+        </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <a id="ext-link-gitlab" href="#" target="_blank" class="sidebar-ext-link" title="打开 GitLab">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+          <span class="ext-label">GitLab 代码平台 ↗</span>
+        </a>
+        <a id="ext-link-jenkins" href="#" target="_blank" class="sidebar-ext-link" title="打开 Jenkins">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+          <span class="ext-label">Jenkins 构建中心 ↗</span>
+        </a>
+      </div>
+    </aside>
+
+    <!-- MAIN WORKSPACE -->
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="topbar-page-title" class="page-title">工作台概览</h1>
+          <span id="runtime-mode-chip" class="mode-chip">检测运行模式...</span>
+        </div>
+        <div class="topbar-right">
+          <span id="health-pill" class="pill pill-info">状态加载中...</span>
+          <button id="btn-gitlab-identity" class="btn btn-outline btn-sm" type="button" title="绑定本人的 GitLab OAuth 审核身份">关联 GitLab 身份</button>
+          <button id="btn-refresh-all" class="btn btn-outline btn-sm" type="button">刷新状态</button>
+          <button id="btn-topbar-new-task" class="btn btn-primary btn-sm" type="button">＋ 发起任务</button>
+          <div class="user-menu-wrap">
+            <button id="btn-user-menu" class="user-trigger" type="button" aria-haspopup="menu" aria-expanded="false">
+              <span class="user-avatar">A</span>
+              <span id="user-display-name">admin</span>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            <div id="user-dropdown" class="user-dropdown" hidden>
+              <div class="user-dropdown-head">
+                <div class="user-dropdown-name">管理员 (admin)</div>
+                <div id="user-auth-mode-label" class="user-dropdown-role">会话已验证</div>
+              </div>
+              <button id="btn-open-change-pw" class="dropdown-item" type="button">修改管理员密码</button>
+              <button id="btn-logout" class="dropdown-item danger" type="button">退出登录</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+      <main class="content-wrap">
+        <!-- TAB 1: WORKSPACE OVERVIEW -->
+        <section id="tab-overview" class="tab-panel active">
+          <!-- Onboarding Checklist -->
+          <div id="onboarding-card" class="onboarding-card" hidden>
+            <div class="onboarding-top">
+              <div>
+                <div class="onboarding-title">
+                  <span>新环境上线引导清单</span>
+                  <span id="onboarding-badge" class="pill pill-info pill-nodot num">0 / 5</span>
+                </div>
+                <p class="card-sub">按顺序完成以下核心集成配置，即可通过飞书对话驱动代码自动修复与受控发布。</p>
+              </div>
+              <div style="display:flex;align-items:center;gap:12px;">
+                <div class="progress-track"><div id="onboarding-fill" class="progress-fill" style="width:0%"></div></div>
+                <button id="btn-toggle-onboarding" class="btn btn-ghost btn-sm" type="button">收起</button>
+              </div>
+            </div>
+            <div id="onboarding-steps" class="onboarding-steps"></div>
+          </div>
+
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-head">
+                <span class="kpi-label">核心服务健康度</span>
+                <span class="kpi-icon green">✓</span>
+              </div>
+              <div id="kpi-containers" class="kpi-value num">— / —</div>
+              <div class="kpi-desc">控制平面 / 飞书网关 / Resident / 知识库</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-head">
+                <span class="kpi-label">已接入 GitLab 仓库</span>
+                <span class="kpi-icon">◫</span>
+              </div>
+              <div id="kpi-projects-count" class="kpi-value num">—</div>
+              <div id="kpi-projects-desc" class="kpi-desc">正在读取项目登记表...</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-head">
+                <span class="kpi-label">待审核 / 累计任务</span>
+                <span class="kpi-icon amber">⚡</span>
+              </div>
+              <div id="kpi-tasks-summary" class="kpi-value num">—</div>
+              <div id="kpi-tasks-desc" class="kpi-desc">飞书收件与隔离执行统计</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-head">
+                <span class="kpi-label">预览环境 / 集成状态</span>
+                <span class="kpi-icon">◎</span>
+              </div>
+              <div id="kpi-env-summary" class="kpi-value mono">—</div>
+              <div id="kpi-env-desc" class="kpi-desc">正在检查连接状态...</div>
+            </div>
+          </div>
+
+          <div class="panel-grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>核心服务与容器运行态</h3>
+                  <p class="card-sub">实时检测各隔离容器与外部平台的健康端点状态</p>
+                </div>
+                <button id="btn-run-patrol" class="btn btn-secondary btn-sm" type="button">执行健康巡检</button>
+              </div>
+              <div id="services-table-wrap" class="table-wrap"></div>
+              <div id="patrol-result-wrap" style="margin-top:14px;" hidden></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>已接入代码仓库与最新分支</h3>
+                  <p class="card-sub">来自控制平面数据库与 GitLab 实时分支状态</p>
+                </div>
+                <button id="btn-jump-register" class="btn btn-outline btn-sm" type="button">＋ 接入新项目</button>
+              </div>
+              <div id="projects-overview-list" class="stack-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: TASKS & COLORED GIT DIFF -->
+        <section id="tab-tasks" class="tab-panel" hidden>
+          <div class="toolbar">
+            <div class="toolbar-left">
+              <select id="task-project-filter" style="width:220px;">
+                <option value="">全部项目</option>
+              </select>
+              <select id="task-state-filter" style="width:150px;">
+                <option value="">全部状态</option>
+                <option value="new">待受理 (new)</option>
+                <option value="ready">已就绪 (ready)</option>
+                <option value="simulating">执行中 (simulating)</option>
+                <option value="review">待审核 (review)</option>
+                <option value="cancelled">已取消 (cancelled)</option>
+              </select>
+              <span id="tasks-total-badge" class="pill pill-info pill-nodot num">0 项任务</span>
+            </div>
+            <div class="toolbar-right">
+              <div class="segmented" role="tablist" aria-label="任务视图切换">
+                <button class="seg-btn active" data-task-view="split" type="button">分栏列表</button>
+                <button class="seg-btn" data-task-view="kanban" type="button">飞书看板</button>
+              </div>
+              <button id="btn-open-new-task" class="btn btn-primary btn-sm" type="button">＋ 发起任务 / 生成飞书指令</button>
+            </div>
+          </div>
+
+          <div id="tasks-kanban-wrap" class="kanban-grid" hidden></div>
+
+          <div id="tasks-split-wrap" class="master-detail">
+            <div class="card">
+              <div class="card-header">
+                <h3>任务队列</h3>
+              </div>
+              <div id="product-task-list" class="task-items"></div>
+            </div>
+
+            <div id="product-task-detail" class="card">
+              <div class="empty-state">
+                <h4>请从左侧或看板中点击任意任务</h4>
+                <p>查看完整任务说明、GitLab MR 状态、彩色语法高亮代码 Diff 与全链路事件时间线。</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: ONE-CLICK CI/CD & RELEASE PIPELINE -->
+        <section id="tab-pipeline" class="tab-panel" hidden>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>构建审核与测试发布中心</h3>
+                <p class="card-sub">从任务列表自动带入关联 ID，可视化执行合入核验、发布就绪检查、Jenkins 构建与版本核验。</p>
+              </div>
+            </div>
+
+            <div class="form-section">
+              <div class="form-row-3">
+                <label class="field-label">快速选择已有任务（自动填充下方 UUID）
+                  <select id="pipe-task-picker">
+                    <option value="">— 选择任务自动填充 —</option>
+                  </select>
+                </label>
+                <label class="field-label">目标发布环境
+                  <input id="pipe-env" type="text" value="vue-preview" placeholder="例如 vue-preview / staging">
+                </label>
+                <label class="field-label">快捷状态
+                  <div style="display:flex;align-items:center;height:36px;">
+                    <span id="pipe-mode-hint" class="pill pill-info">就绪</span>
+                  </div>
+                </label>
+              </div>
+              <div class="form-row-2">
+                <label class="field-label">父收件任务 UUID
+                  <input id="pipe-parent-id" type="text" class="mono" placeholder="选择上方任务或手动输入 UUID">
+                </label>
+                <label class="field-label">外部动作 Request UUID
+                  <input id="pipe-request-id" type="text" class="mono" placeholder="选择上方任务或手动输入外部动作 UUID">
+                </label>
+              </div>
+            </div>
+
+            <div class="pipeline-steps">
+              <div class="pipe-card">
+                <div>
+                  <div class="pipe-step-tag">STEP 01</div>
+                  <h4>GitLab MR 合入核验</h4>
+                  <p>校验 MR 合入状态、人工审批记录、合并提交树与独立监督签名。</p>
+                </div>
+                <button class="btn btn-primary btn-sm" data-pipe="merged_review" type="button">核验合入状态</button>
+              </div>
+              <div class="pipe-card">
+                <div>
+                  <div class="pipe-step-tag">STEP 02</div>
+                  <h4>发布就绪度检查</h4>
+                  <p>检查目标测试环境健康状态、回滚基线版本与构建镜像完整性。</p>
+                </div>
+                <button class="btn btn-primary btn-sm" data-pipe="release_readiness" type="button">检查发布就绪</button>
+              </div>
+              <div class="pipe-card">
+                <div>
+                  <div class="pipe-step-tag">STEP 03</div>
+                  <h4>Jenkins 制品构建</h4>
+                  <p>按实际合入 SHA 触发或回读 Jenkins 固定作业构建与验证制品。</p>
+                </div>
+                <button class="btn btn-primary btn-sm" data-pipe="jenkins_build" type="button">执行 / 回读构建</button>
+              </div>
+              <div class="pipe-card">
+                <div>
+                  <div class="pipe-step-tag">STEP 04</div>
+                  <h4>发布批准与版本回读</h4>
+                  <p>核验发布审批记录、线上预览版本与零副作用幂等回执。</p>
+                </div>
+                <button class="btn btn-primary btn-sm" data-pipe="release_verify" type="button">验证发布结果</button>
+              </div>
+            </div>
+
+            <div id="pipeline-summary-wrap"></div>
+            <details class="dev-drawer" style="margin-top:12px;">
+              <summary>展开原始执行回执 JSON</summary>
+              <pre id="pipeline-output" class="code-box" style="margin-top:10px;">点击上方任意阶段按钮即可实时执行。</pre>
+            </details>
+          </div>
+        </section>
+
+        <!-- TAB 4: PROJECT REGISTRATION & SSH ISOLATION -->
+        <section id="tab-register" class="tab-panel" hidden>
+          <div class="panel-grid-equal">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>新 GitLab 项目可视化接入向导</h3>
+                  <p class="card-sub">在线校验 GitLab 仓库与分支保护，配置 AI 可修改目录白名单并登记至控制平面。</p>
+                </div>
+              </div>
+              <form id="register-form" class="stack-form">
+                <div class="form-row-2">
+                  <label class="field-label">GitLab 项目数字 ID
+                    <input type="number" name="gitlab_project_id" min="1" required placeholder="例如 4">
+                  </label>
+                  <label class="field-label">GitLab 仓库完整路径
+                    <input type="text" name="repository" required placeholder="例如 group/repo-name">
+                  </label>
+                </div>
+                <div class="form-row-2">
+                  <label class="field-label">受保护默认分支
+                    <input type="text" name="default_branch" value="main" required placeholder="main 或 master">
+                  </label>
+                  <label class="field-label">项目显示名称
+                    <input type="text" name="label" required placeholder="例如 企业门户前端">
+                  </label>
+                </div>
+
+                <div class="field-label">
+                  <span>允许 AI 修改的目录白名单 <span class="hint">（输入路径后按回车添加标签）</span></span>
+                  <div id="reg-paths-editor" class="chip-editor"></div>
+                  <input type="hidden" name="allowed_paths" value="src/">
+                </div>
+
+                <div class="field-label">
+                  <span>独立容器测试 / 构建命令</span>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+                    <button type="button" class="btn btn-outline btn-sm" data-cmd-preset="npm run build">Vue / Node</button>
+                    <button type="button" class="btn btn-outline btn-sm" data-cmd-preset="pytest">Python</button>
+                    <button type="button" class="btn btn-outline btn-sm" data-cmd-preset="go test ./...">Go</button>
+                    <button type="button" class="btn btn-outline btn-sm" data-cmd-preset="mvn test">Java Maven</button>
+                  </div>
+                  <input type="text" name="command" value="npm run build" required>
+                </div>
+
+                <div class="form-row-2">
+                  <label class="field-label">项目负责人 GitLab 用户 ID (Owner)
+                    <input type="number" name="owner_id" min="1" required placeholder="例如 2">
+                  </label>
+                  <label class="field-label">代码审核人 GitLab 用户 ID (Reviewer)
+                    <input type="number" name="reviewer_id" min="1" required placeholder="例如 1">
+                  </label>
+                </div>
+
+                <label id="register-image-label" class="field-label" hidden>独立测试容器镜像摘要 (SHA-256)
+                  <input type="text" name="test_image_digest" class="mono" placeholder="sha256:64位十六进制镜像摘要">
+                </label>
+
+                <label class="field-label">登记说明
+                  <input type="text" name="reason" value="通过 FDE 管理后台接入项目并配置目录边界" required>
+                </label>
+
+                <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                  <button type="submit" class="btn btn-primary">执行 GitLab 连通性预检</button>
+                  <button type="submit" id="register-apply" value="apply" class="btn btn-secondary" hidden>正式登记项目（默认禁用自动执行）</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>预检核验报告与三角色 SSH 隔离方案</h3>
+                  <p class="card-sub">遵循最小权限原则：Worker / Supervisor 只读，Broker 仅负责推送草稿分支</p>
+                </div>
+              </div>
+              <div id="register-summary-wrap">
+                <div class="empty-state" style="padding:36px 16px;">
+                  <h4>等待执行项目预检</h4>
+                  <p>填写左侧项目信息并点击「执行 GitLab 连通性预检」，系统将实时校验仓库路径与分支保护状态。</p>
+                </div>
+              </div>
+              <details class="dev-drawer" style="margin-top:12px;">
+                <summary>查看预检原始 JSON</summary>
+                <pre id="register-output" class="code-box" style="margin-top:10px;">尚未执行预检。</pre>
+              </details>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: FEISHU COLLABORATION & KNOWLEDGE -->
+        <section id="tab-knowledge" class="tab-panel" hidden>
+          <div class="card" style="margin-bottom:18px;">
+            <div class="card-header">
+              <div>
+                <h3>飞书群聊、成员与项目身份绑定</h3>
+                <p class="card-sub">将飞书授权群聊和成员 Open ID 映射至真实 GitLab 账号与默认仓库，所有指令均带加密身份签发。</p>
+              </div>
+              <button id="btn-open-binding-modal" class="btn btn-primary btn-sm" type="button">＋ 新增身份绑定</button>
+            </div>
+            <div id="feishu-bindings-wrap" class="table-wrap"></div>
+          </div>
+
+          <div class="panel-grid-equal">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>P7 知识库与代码上下文地图 (AGENTS.md)</h3>
+                  <p class="card-sub">用于飞书机器人回答代码架构问题与定位文件</p>
+                </div>
+                <button id="btn-sync-knowledge" class="btn btn-secondary btn-sm" type="button">立即同步代码上下文</button>
+              </div>
+              <div id="knowledge-sync-meta" class="stack-list" style="margin-bottom:12px;"></div>
+              <pre id="agents-md-preview" class="code-box tall-box">正在加载知识库状态...</pre>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>飞书群自然语言与指令速查卡</h3>
+                  <p class="card-sub">点击右侧按钮一键复制，在已授权飞书群 @机器人 即可触发</p>
+                </div>
+              </div>
+              <div class="stack-list">
+                <div class="cmd-snippet">
+                  <div>
+                    <div style="font-size:12px;font-weight:600;margin-bottom:4px;">1. 发起自动修复并创建 GitLab Draft MR</div>
+                    <pre id="tpl-create-defect">FDE 创建缺陷 [FDE-AUTO] 仓库路径 简述问题
+仓库：group/repo-name
+复现：描述复现步骤或错误现象
+期望：描述期望修复结果并通过独立测试</pre>
+                  </div>
+                  <button class="btn btn-outline btn-sm" data-copy-target="tpl-create-defect" type="button">复制</button>
+                </div>
+                <div class="cmd-snippet">
+                  <div>
+                    <div style="font-size:12px;font-weight:600;margin-bottom:4px;">2. 查询任务执行进度</div>
+                    <pre id="tpl-query-task">FDE 查询任务 &lt;任务UUID&gt;</pre>
+                  </div>
+                  <button class="btn btn-outline btn-sm" data-copy-target="tpl-query-task" type="button">复制</button>
+                </div>
+                <div class="cmd-snippet">
+                  <div>
+                    <div style="font-size:12px;font-weight:600;margin-bottom:4px;">3. 查看脱敏执行结果摘要</div>
+                    <pre id="tpl-task-result">FDE 任务结果 &lt;任务UUID&gt;</pre>
+                  </div>
+                  <button class="btn btn-outline btn-sm" data-copy-target="tpl-task-result" type="button">复制</button>
+                </div>
+                <div class="cmd-snippet">
+                  <div>
+                    <div style="font-size:12px;font-weight:600;margin-bottom:4px;">4. 取消待执行或执行中的任务</div>
+                    <pre id="tpl-cancel-task">FDE 取消任务 &lt;任务UUID&gt;</pre>
+                  </div>
+                  <button class="btn btn-outline btn-sm" data-copy-target="tpl-cancel-task" type="button">复制</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 6: BACKUPS & AUDIT LEDGER -->
+        <section id="tab-audit" class="tab-panel" hidden>
+          <div class="kpi-grid-3">
+            <div class="kpi-card">
+              <div class="kpi-head"><span class="kpi-label">P3 核心数据库加密备份</span><span class="kpi-icon green">DB</span></div>
+              <div id="backup-p3-name" class="kpi-value mono" style="font-size:15px;">—</div>
+              <div id="backup-p3-time" class="kpi-desc">—</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-head"><span class="kpi-label">平台全量备份 (GitLab + Jenkins)</span><span class="kpi-icon">PL</span></div>
+              <div id="backup-plat-name" class="kpi-value mono" style="font-size:15px;">—</div>
+              <div id="backup-plat-time" class="kpi-desc">—</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-head"><span class="kpi-label">P7 产品知识库加密备份</span><span class="kpi-icon amber">KB</span></div>
+              <div id="backup-p7-name" class="kpi-value mono" style="font-size:15px;">—</div>
+              <div id="backup-p7-time" class="kpi-desc">—</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>不可篡改安全审计账本 (Audit Logs)</h3>
+                <p class="card-sub">完整记录飞书收件、权限拦截、项目变更与外部发布动作</p>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <select id="audit-project-filter" style="width:180px;">
+                  <option value="">全部项目</option>
+                </select>
+                <select id="audit-result-filter" style="width:140px;">
+                  <option value="">全部结果</option>
+                  <option value="ok">仅成功 (ok)</option>
+                  <option value="denied">仅拦截 (denied)</option>
+                </select>
+                <input id="audit-keyword-filter" type="text" placeholder="搜索动作或操作人..." style="width:180px;">
+                <button id="btn-reload-audit" class="btn btn-outline btn-sm" type="button">查询</button>
+                <button id="btn-export-audit" class="btn btn-secondary btn-sm" type="button">导出 JSON</button>
+              </div>
+            </div>
+            <div id="audit-table-wrap" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- TAB 7: VISUAL SYSTEM & INTEGRATION SETTINGS -->
+        <section id="tab-settings" class="tab-panel" hidden>
+          <div class="panel-grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>系统与集成配置中心</h3>
+                  <p class="card-sub">全程可视化表单配置，无需手写 JSON；已保存密钥以星号脱敏，留空则沿用原值。</p>
+                </div>
+                <button id="settings-check" type="button" class="btn btn-secondary btn-sm" hidden>测试平台连通性</button>
+              </div>
+
+              <div id="settings-check-banner" class="summary-grid" hidden></div>
+
+              <form id="settings-form" class="stack-form">
+                <!-- 1. GitLab -->
+                <div class="form-section">
+                  <h4 class="form-section-title">1. GitLab 代码平台连接</h4>
+                  <div class="form-row-2">
+                    <label class="field-label">外部浏览器访问地址
+                      <input type="url" name="gitlab_public_url" required placeholder="http://192.168.x.x:8081">
+                    </label>
+                    <label class="field-label">容器内部通信地址
+                      <input type="url" name="gitlab_internal_url" required placeholder="http://gitlab:8081">
+                    </label>
+                  </div>
+                  <div class="form-row-2">
+                    <label class="field-label">GitLab 只读 API Token
+                      <input type="password" name="gitlab_read_token" autocomplete="off" placeholder="glpat-...（保持 **** 不修改）">
+                    </label>
+                    <label class="field-label">OAuth Application ID（可选）
+                      <input type="text" name="gitlab_oauth_client_id" placeholder="OAuth Client ID">
+                    </label>
+                  </div>
+                  <label class="field-label">OAuth Application Secret（可选）
+                    <input type="password" name="gitlab_oauth_client_secret" autocomplete="off" placeholder="与 Client ID 成对填写">
+                  </label>
+                  <div class="cmd-snippet" style="margin:0;">
+                    <div>
+                      <div style="font-size:12px;font-weight:600;margin-bottom:2px;">GitLab OAuth 回调地址（用于页面内本人身份直接审核/合入 MR）</div>
+                      <pre id="gitlab-oauth-callback-hint">正在计算回调地址...</pre>
+                      <div class="card-sub">在 GitLab「管理中心 → 应用」创建 OAuth 应用时勾选权限：<code>api</code> 与 <code>read_user</code></div>
+                    </div>
+                    <button type="button" class="btn btn-outline btn-sm" data-copy-target="gitlab-oauth-callback-hint">复制</button>
+                  </div>
+                </div>
+
+                <!-- 2. Jenkins -->
+                <div class="form-section">
+                  <h4 class="form-section-title">2. Jenkins CI/CD 与发布审批</h4>
+                  <div class="form-row-2">
+                    <label class="field-label">Jenkins 服务地址
+                      <input type="url" name="jenkins_url" required placeholder="http://jenkins:8080">
+                    </label>
+                    <label class="field-label">Jenkins 审批账号
+                      <input type="text" name="jenkins_user" autocomplete="off" placeholder="例如 admin 或 pwl">
+                    </label>
+                  </div>
+                  <label class="field-label">Jenkins API Token
+                    <input type="password" name="jenkins_api_token" autocomplete="off" placeholder="保持 **** 不修改">
+                  </label>
+                </div>
+
+                <!-- 3. Feishu -->
+                <div class="form-section">
+                  <h4 class="form-section-title">3. 飞书机器人与白名单策略</h4>
+                  <div class="form-row-2">
+                    <label class="field-label">飞书应用 App ID
+                      <input type="text" name="feishu_app_id" placeholder="cli_...">
+                    </label>
+                    <label class="field-label">飞书应用 App Secret
+                      <input type="password" name="feishu_app_secret" autocomplete="off" placeholder="保持 **** 不修改">
+                    </label>
+                  </div>
+                  <div class="field-label">
+                    <span>授权飞书群 Chat ID 白名单 <span class="hint">（以 oc_ 开头，回车添加）</span></span>
+                    <div id="chats-chip-editor" class="chip-editor"></div>
+                    <input type="hidden" name="feishu_allowed_chats">
+                  </div>
+                  <div class="field-label">
+                    <span>授权飞书成员 Open ID 白名单 <span class="hint">（以 ou_ 开头，回车添加）</span></span>
+                    <div id="users-chip-editor" class="chip-editor"></div>
+                    <input type="hidden" name="feishu_allowed_users">
+                  </div>
+                  <div id="managed-feishu-toggle-row" class="toggle-row" hidden>
+                    <div class="toggle-info">
+                      <strong>启用飞书长连接与签名收件通道</strong>
+                      <span>开启后自动生成转发签名密钥并激活容器内飞书 WebSocket 桥接</span>
+                    </div>
+                    <label class="switch">
+                      <input id="toggle-feishu-intake" type="checkbox">
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+
+                <!-- 4. AI Model -->
+                <div class="form-section">
+                  <h4 class="form-section-title">4. AI 大模型接口</h4>
+                  <div class="form-row-2">
+                    <label class="field-label">模型 API Base URL
+                      <input type="url" name="model_base_url" required placeholder="https://api.openai.com/v1">
+                    </label>
+                    <label class="field-label">模型名称 (Model)
+                      <input type="text" name="model_name" required placeholder="gpt-6.1-sol">
+                    </label>
+                  </div>
+                  <div class="form-row-2">
+                    <label class="field-label">推理强度 (Reasoning Effort)
+                      <input type="text" name="model_reasoning_effort" required placeholder="xhigh">
+                    </label>
+                    <label class="field-label">模型 API Key
+                      <input type="password" name="model_api_key" autocomplete="off" placeholder="sk-...（保持 **** 不修改）">
+                    </label>
+                  </div>
+                  <label class="field-label">代码上下文同步周期（秒）
+                    <input type="number" name="context_sync_interval_seconds" value="60" min="15" max="3600" required>
+                  </label>
+                </div>
+
+                <!-- 5. Resident Visual Controls (Managed Mode) -->
+                <div id="settings-managed-visual" class="form-section" hidden>
+                  <h4 class="form-section-title">5. 自动修复执行器与安全边界</h4>
+                  <div class="toggle-row">
+                    <div class="toggle-info">
+                      <strong>启用 Resident 隔离自动修复引擎</strong>
+                      <span>开启前须完成 GitLab Token、HTTPS 模型接口及下方提报者账号配置</span>
+                    </div>
+                    <label class="switch">
+                      <input id="toggle-resident-enabled" type="checkbox">
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                  <div class="form-row-2">
+                    <label class="field-label">提报者 GitLab 用户 ID
+                      <input id="input-resident-creator-id" type="number" min="1" placeholder="例如 2">
+                    </label>
+                    <label class="field-label">提报者 GitLab 用户名
+                      <input id="input-resident-creator-name" type="text" placeholder="例如 pwl">
+                    </label>
+                  </div>
+                  <details id="settings-managed" class="dev-drawer">
+                    <summary>高级扩展：仅在需覆盖底层运行时策略时展开 JSON</summary>
+                    <div class="stack-form" style="margin-top:10px;">
+                      <label class="field-label">飞书签名收件扩展 JSON
+                        <textarea name="feishu_runtime_json" rows="3" spellcheck="false" placeholder="保持默认即可"></textarea>
+                      </label>
+                      <label class="field-label">Resident 运行时扩展 JSON
+                        <textarea name="resident_runtime_json" rows="4" spellcheck="false" placeholder="保持默认即可"></textarea>
+                      </label>
+                      <label class="field-label">P7 知识库项目根目录 JSON
+                        <textarea name="knowledge_projects_json" rows="3" spellcheck="false" placeholder="{}"></textarea>
+                      </label>
+                    </div>
+                  </details>
+                </div>
+
+                <div style="display:flex;gap:10px;align-items:center;">
+                  <button type="submit" class="btn btn-primary">保存全部配置并实时生效</button>
+                  <span id="settings-check-status" class="card-sub" role="status"></span>
+                </div>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>自动生成的三角色隔离 SSH 公钥</h3>
+                  <p class="card-sub">分别添加到 GitLab 项目的「设置 → 仓库 → 部署密钥」，实现读写职责严格分离。</p>
+                </div>
+              </div>
+              <div id="ssh-keys-cards"></div>
+              <pre id="settings-ssh-keys" hidden></pre>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- MODAL: CREATE TASK / GENERATE FEISHU COMMAND -->
+  <dialog id="modal-new-task" class="modal">
+    <form id="form-new-task" class="stack-form">
+      <div class="card-header" style="margin-bottom:4px;">
+        <div>
+          <h3>发起代码修改需求</h3>
+          <p class="card-sub">选择目标项目并描述需求，生成带标准格式的飞书派单指令</p>
+        </div>
+        <button type="button" id="btn-close-modal" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <label class="field-label">目标项目
+        <select id="modal-task-project" name="project_id" required></select>
+      </label>
+      <label class="field-label">需求或缺陷标题
+        <input type="text" name="title" required placeholder="例如：优化登录页错误提示样式">
+      </label>
+      <label class="field-label">复现步骤与期望结果
+        <textarea name="description" rows="4" placeholder="复现：...&#10;期望：..."></textarea>
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" id="btn-cancel-new-task" class="btn btn-outline">取消</button>
+        <button type="submit" class="btn btn-primary">生成飞书标准派单指令</button>
+      </div>
+      <div id="generated-cmd-box" hidden>
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+          <span class="card-sub">复制下方内容在飞书群 @机器人 发送即可触发：</span>
+          <button type="button" id="btn-copy-gen-cmd" class="btn btn-secondary btn-sm">复制指令</button>
+        </div>
+        <pre id="generated-cmd-text" class="code-box"></pre>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: ADD FEISHU BINDING -->
+  <dialog id="modal-feishu-binding" class="modal">
+    <form id="form-feishu-binding" class="stack-form">
+      <div class="card-header" style="margin-bottom:4px;">
+        <div>
+          <h3>新增飞书群与成员身份绑定</h3>
+          <p class="card-sub">确保填写的群 ID 与成员 Open ID 已加入系统白名单</p>
+        </div>
+        <button type="button" id="btn-close-binding" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <div class="form-row-2">
+        <label class="field-label">飞书群 Chat ID
+          <input type="text" name="chat_id" required pattern="^oc_[a-zA-Z0-9]+$" placeholder="oc_...">
+        </label>
+        <label class="field-label">发送者 Open ID
+          <input type="text" name="sender_open_id" required pattern="^ou_[a-zA-Z0-9]+$" placeholder="ou_...">
+        </label>
+      </div>
+      <div class="form-row-2">
+        <label class="field-label">机器人 Bot Open ID
+          <input type="text" name="bot_open_id" required pattern="^ou_[a-zA-Z0-9]+$" placeholder="ou_...">
+        </label>
+        <label class="field-label">目标默认项目
+          <select id="binding-project-select" name="project_id" required></select>
+        </label>
+      </div>
+      <div class="form-row-2">
+        <label class="field-label">映射的 GitLab 用户 ID
+          <input type="number" name="gitlab_user_id" min="1" required placeholder="例如 2">
+        </label>
+        <label class="field-label">绑定说明
+          <input type="text" name="reason" value="通过管理后台添加飞书成员身份绑定" required>
+        </label>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" id="btn-cancel-binding" class="btn btn-outline">取消</button>
+        <button type="submit" class="btn btn-primary">验证并保存绑定</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: CHANGE ADMIN PASSWORD -->
+  <dialog id="modal-change-pw" class="modal" style="width:440px;">
+    <form id="form-change-pw" class="stack-form">
+      <div class="card-header" style="margin-bottom:4px;">
+        <div>
+          <h3>修改管理员密码</h3>
+          <p class="card-sub">新密码须不少于 8 位；修改后其他已登录会话将自动失效</p>
+        </div>
+        <button type="button" id="btn-close-pw" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <label class="field-label">当前管理员密码
+        <input type="password" name="current_password" autocomplete="current-password" required>
+      </label>
+      <label class="field-label">新密码（8-128 位）
+        <input type="password" name="new_password" minlength="8" maxlength="128" autocomplete="new-password" required>
+      </label>
+      <label class="field-label">确认新密码
+        <input type="password" name="confirm_password" minlength="8" maxlength="128" autocomplete="new-password" required>
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" id="btn-cancel-pw" class="btn btn-outline">取消</button>
+        <button type="submit" class="btn btn-primary">确认修改密码</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

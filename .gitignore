@@ -1,0 +1,18 @@
+# FDE Release Package - .gitignore
+.env
+.env.local
+.env.*.local
+secrets/
+*.key
+*.pem
+*.dpapi
+*.tar
+*.tar.gz
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
+Thumbs.db
+*.log

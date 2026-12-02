@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1
+ARG FDE_PYTHON_IMAGE=python:3.12-slim
+FROM ${FDE_PYTHON_IMAGE}
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app:/app/work \
+    FDE_PRODUCT_MODE=1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git openssh-client \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY services/control-plane/requirements-lock.txt /app/requirements-lock.txt
+RUN pip install --no-cache-dir -r /app/requirements-lock.txt
+
+COPY services/control-plane/app /app/app
+COPY services/control-plane/resident_codegen_vm.py /app/resident_codegen_vm.py
+COPY services/control-plane/resident_stream_probe.py /app/resident_stream_probe.py
+COPY services/knowledge /app/p7_knowledge
+COPY --chmod=0555 services/control-plane/bin/docker-cli /usr/local/bin/docker
+
+RUN install -d -m 0700 -o 10002 -g 10002 \
+        /var/lib/fde-worker /var/lib/fde-p7 \
+    && install -d -m 0700 /var/lib/fde-supervisor /var/lib/fde-broker \
+    && install -d -m 0755 /var/lib/fde-p7/docs \
+    && touch /var/lib/fde-worker/.volume /var/lib/fde-broker/.volume /var/lib/fde-p7/.volume \
+    && chown 10002:10002 /var/lib/fde-worker/.volume /var/lib/fde-p7/.volume
+
+EXPOSE 18095
+CMD ["python", "-m", "uvicorn", "app.product_server:app", "--host", "0.0.0.0", "--port", "18095", "--no-proxy-headers"]

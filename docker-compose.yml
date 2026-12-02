@@ -1,0 +1,300 @@
+name: fde
+
+x-runtime: &runtime
+  image: ${FDE_PRODUCT_IMAGE:-fde-runtime:local}
+  build:
+    context: .
+    dockerfile: docker/Dockerfile.runtime
+    args:
+      FDE_PYTHON_IMAGE: ${FDE_PYTHON_IMAGE:-python:3.12-slim}
+  init: true
+
+x-daemon: &daemon
+  <<: *runtime
+  restart: unless-stopped
+  user: "10002:10002"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: ["/tmp:rw,nosuid,nodev,size=32m,mode=1777"]
+
+x-boot-environment: &boot-environment
+  FDE_P3_PUBLIC_ORIGIN: ${FDE_P3_PUBLIC_ORIGIN:-http://127.0.0.1:${FDE_API_PORT:-18090}}
+  FDE_CONSOLE_PUBLIC_ORIGIN: ${FDE_CONSOLE_PUBLIC_ORIGIN:-http://127.0.0.1:${FDE_CONSOLE_PORT:-18095}}
+  FDE_GITLAB_PUBLIC_URL: ${FDE_GITLAB_PUBLIC_URL:-http://127.0.0.1:${FDE_GITLAB_PORT:-18081}}
+  FDE_SUPERVISOR_VOLUME: ${COMPOSE_PROJECT_NAME:-fde}_supervisor-state
+
+x-http-health: &http-health
+  interval: 10s
+  timeout: 4s
+  retries: 6
+  start_period: 15s
+
+x-database-ready: &database-ready
+  fde-schema:
+    condition: service_completed_successfully
+
+services:
+  fde-setup:
+    <<: *runtime
+    command: ["python", "-m", "app.product_runtime", "init"]
+    environment: *boot-environment
+    network_mode: none
+    volumes:
+      - setup:/etc/fde/setup
+      - db-secrets:/etc/fde/db
+      - control-config:/etc/fde/control
+      - console-config:/etc/fde/console
+      - feishu-config:/etc/fde/feishu
+      - feishu-bridge-config:/etc/fde/feishu-bridge
+      - gateway-config:/etc/fde/gateway
+      - worker-config:/etc/fde/worker
+      - supervisor-config:/etc/fde/supervisor
+      - broker-config:/etc/fde/broker
+      - knowledge-config:/etc/fde/knowledge
+
+  fde-db:
+    image: ${FDE_DB_IMAGE:-postgres:17.7-bookworm}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: fde_control
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /etc/fde/db/postgres
+    volumes:
+      - db-secrets:/etc/fde/db:ro
+      - db-data:/var/lib/postgresql/data
+    networks: [database]
+    depends_on:
+      fde-setup:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "fde_control"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  fde-schema:
+    <<: *runtime
+    command: ["python", "-m", "app.product_runtime", "init-db"]
+    volumes:
+      - db-secrets:/etc/fde/db:ro
+    networks: [database]
+    depends_on:
+      fde-db:
+        condition: service_healthy
+
+  fde-product-console:
+    <<: *daemon
+    user: "0:0"
+    cap_add: [CHOWN, DAC_OVERRIDE]
+    environment: *boot-environment
+    ports:
+      - "${FDE_BIND_HOST:-127.0.0.1}:${FDE_CONSOLE_PORT:-18095}:18095"
+    volumes:
+      - setup:/etc/fde/setup
+      - control-config:/etc/fde/control
+      - console-config:/etc/fde/console
+      - feishu-config:/etc/fde/feishu
+      - feishu-bridge-config:/etc/fde/feishu-bridge
+      - gateway-config:/etc/fde/gateway
+      - worker-config:/etc/fde/worker
+      - supervisor-config:/etc/fde/supervisor
+      - broker-config:/etc/fde/broker
+      - knowledge-config:/etc/fde/knowledge
+      - worker-state:/var/lib/fde-worker:ro
+    networks: [database, runtime]
+    depends_on: *database-ready
+    healthcheck:
+      <<: *http-health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18095/health', timeout=2)"]
+
+  fde-api:
+    <<: *daemon
+    command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--no-proxy-headers"]
+    environment:
+      FDE_RUNTIME_FILE: /etc/fde/control/runtime.json
+    ports:
+      - "${FDE_BIND_HOST:-127.0.0.1}:${FDE_API_PORT:-18090}:8000"
+    volumes:
+      - control-config:/etc/fde/control:ro
+    networks: [database, runtime]
+    depends_on: *database-ready
+    healthcheck:
+      <<: *http-health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+
+  fde-feishu-intake:
+    <<: *daemon
+    command: ["python", "-m", "uvicorn", "app.feishu_service:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--no-proxy-headers"]
+    environment:
+      FDE_RUNTIME_FILE: /etc/fde/feishu/runtime.json
+      FDE_FEISHU_PORT: ${FDE_FEISHU_PORT:-18092}
+    ports:
+      - "127.0.0.1:${FDE_FEISHU_PORT:-18092}:8000"
+    volumes:
+      - feishu-config:/etc/fde/feishu:ro
+    networks: [database, runtime]
+    depends_on: *database-ready
+    healthcheck:
+      <<: *http-health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+
+  fde-resident-gateway:
+    <<: *daemon
+    command: ["python", "-m", "uvicorn", "app.resident_gateway:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--no-proxy-headers"]
+    environment:
+      FDE_RUNTIME_FILE: /etc/fde/gateway/runtime.json
+    volumes:
+      - gateway-config:/etc/fde/gateway:ro
+    networks: [database, runtime]
+    depends_on: *database-ready
+    healthcheck:
+      <<: *http-health
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8000/health', headers={'Host':'127.0.0.1:18094'}), timeout=2)"]
+
+  fde-resident-worker:
+    <<: *daemon
+    command: ["python", "-m", "app.container_worker"]
+    environment:
+      FDE_RUNTIME_FILE: /etc/fde/worker/runtime.json
+    volumes:
+      - worker-config:/etc/fde/worker:ro
+      - worker-state:/var/lib/fde-worker
+    networks: [runtime]
+    depends_on:
+      fde-resident-gateway:
+        condition: service_healthy
+      fde-resident-supervisor:
+        condition: service_healthy
+      fde-resident-broker:
+        condition: service_healthy
+    healthcheck:
+      <<: *http-health
+      test: ["CMD", "python", "-c", "import json,time; s=json.load(open('/var/lib/fde-worker/status.json')); assert time.time()-s['at']<60"]
+
+  fde-resident-supervisor:
+    <<: *daemon
+    user: "0:0"
+    command: ["python", "-m", "uvicorn", "app.container_supervisor:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--no-proxy-headers"]
+    environment:
+      FDE_RUNTIME_FILE: /etc/fde/supervisor/runtime.json
+    volumes:
+      - supervisor-config:/etc/fde/supervisor:ro
+      - supervisor-state:/var/lib/fde-supervisor
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: [runtime]
+    depends_on: *database-ready
+    healthcheck:
+      <<: *http-health
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8000/health', headers={'Host':'fde-resident-supervisor:8000'}), timeout=2)"]
+
+  fde-resident-broker:
+    <<: *daemon
+    user: "0:0"
+    command: ["python", "-m", "uvicorn", "app.container_broker:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--no-proxy-headers"]
+    environment:
+      FDE_RUNTIME_FILE: /etc/fde/broker/runtime.json
+    volumes:
+      - broker-config:/etc/fde/broker:ro
+      - broker-state:/var/lib/fde-broker
+      - supervisor-state:/var/lib/fde-supervisor:ro
+    networks: [database, runtime]
+    depends_on: *database-ready
+    healthcheck:
+      <<: *http-health
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8000/health', headers={'Host':'fde-resident-broker:8000'}), timeout=2)"]
+
+  fde-p7-knowledge:
+    <<: *daemon
+    command: ["python", "-m", "p7_knowledge.api", "--container-loopback", "--config", "/etc/fde/knowledge/runtime.json"]
+    ports:
+      - "127.0.0.1:${FDE_P7_PORT:-18107}:18107"
+    volumes:
+      - knowledge-config:/etc/fde/knowledge:ro
+      - knowledge-state:/var/lib/fde-p7
+      - knowledge-docs:/var/lib/fde-p7/docs:ro
+    networks: [runtime]
+    depends_on:
+      fde-setup:
+        condition: service_completed_successfully
+    healthcheck:
+      <<: *http-health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18107/health', timeout=2)"]
+
+  fde-feishu-bridge:
+    image: ${FDE_FEISHU_BRIDGE_IMAGE:-fde-feishu-bridge:local}
+    profiles: [feishu]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.feishu-bridge
+      args:
+        FDE_GO_IMAGE: ${FDE_GO_IMAGE:-golang:1.25.5-bookworm}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - feishu-bridge-config:/etc/fde/feishu-bridge:ro
+      - feishu-bridge-state:/var/lib/fde-feishu-bridge
+    networks: [runtime]
+    depends_on:
+      fde-feishu-intake:
+        condition: service_healthy
+
+  gitlab:
+    image: ${FDE_GITLAB_IMAGE:-gitlab/gitlab-ce:latest}
+    profiles: [platform]
+    restart: unless-stopped
+    shm_size: 256m
+    environment:
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url '${FDE_GITLAB_PUBLIC_URL:-http://127.0.0.1:${FDE_GITLAB_PORT:-18081}}'
+        nginx['listen_port'] = 8081
+        gitlab_rails['gitlab_shell_ssh_port'] = ${FDE_GITLAB_SSH_PORT:-12222}
+    ports:
+      - "${FDE_BIND_HOST:-127.0.0.1}:${FDE_GITLAB_PORT:-18081}:8081"
+      - "${FDE_BIND_HOST:-127.0.0.1}:${FDE_GITLAB_SSH_PORT:-12222}:22"
+    volumes:
+      - gitlab-config:/etc/gitlab
+      - gitlab-data:/var/opt/gitlab
+      - gitlab-logs:/var/log/gitlab
+    networks: [runtime]
+
+  jenkins:
+    image: ${FDE_JENKINS_IMAGE:-jenkins/jenkins:lts-jdk17}
+    profiles: [platform]
+    restart: unless-stopped
+    ports:
+      - "${FDE_BIND_HOST:-127.0.0.1}:${FDE_JENKINS_PORT:-18088}:8080"
+    volumes:
+      - jenkins-data:/var/jenkins_home
+    networks: [runtime]
+
+volumes:
+  setup:
+  db-secrets:
+  db-data:
+  control-config:
+  console-config:
+  feishu-config:
+  feishu-bridge-config:
+  gateway-config:
+  worker-config:
+  supervisor-config:
+  broker-config:
+  knowledge-config:
+  worker-state:
+  supervisor-state:
+  broker-state:
+  knowledge-state:
+  knowledge-docs:
+  feishu-bridge-state:
+  gitlab-config:
+  gitlab-data:
+  gitlab-logs:
+  jenkins-data:
+
+networks:
+  database:
+    internal: true
+  runtime:

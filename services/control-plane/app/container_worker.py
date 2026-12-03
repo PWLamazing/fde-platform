@@ -114,8 +114,9 @@ class Worker:
         deadline = self.cfg.get('model_deadline_seconds', 900)
         if self.cfg.get('model_http'):
             from resident_codegen_vm import generate
-            value = generate(json.loads(payload), deadline_seconds=deadline, connection=self.cfg['model_http'])
-            return self.validate_generation(value), files
+            conn = self.cfg['model_http']
+            value = generate(json.loads(payload), deadline_seconds=deadline, connection=conn)
+            return self.validate_generation(value, expected_model=conn.get('model')), files
         cfg = self.cfg['model_ssh']
         code, raw, _ = bounded_process([*ssh_command(cfg), cfg['target'],
             'sudo -n -u fde-agent python3 /opt/fde-resident-codegen.py --deadline-seconds '+str(deadline)],
@@ -124,10 +125,12 @@ class Worker:
         return self.validate_generation(json.loads(raw, object_pairs_hook=unique_keys)), files
 
     @staticmethod
-    def validate_generation(value):
-        if (value.get('model') != 'gpt-6.1-sol' or value.get('effort') != 'xhigh'
+    def validate_generation(value, *, expected_model=None):
+        model = value.get('model')
+        if (not isinstance(model, str) or not model.strip()
+                or (expected_model and model != expected_model)
                 or not isinstance(value.get('response_id'), str) or not value['response_id']):
-            raise ValueError('pinned model metadata required')
+            raise ValueError('valid model metadata required')
         return value
 
     @staticmethod

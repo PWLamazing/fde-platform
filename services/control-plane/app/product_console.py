@@ -439,6 +439,25 @@ def product_task_detail(task_id: UUID):
             except Exception:
                 pass
 
+    from .module_router import resolve_mr_assignment
+    proj_cfg_rows = _db_query(
+        f"SELECT r.config FROM project_config_heads h "
+        f"JOIN project_config_revisions r ON r.project_id = h.project_id AND r.version = h.version "
+        f"WHERE h.project_id = {int(task['project_id'])}"
+    )
+    live_modules = (proj_cfg_rows[0].get("config") or {}).get("modules") if proj_cfg_rows else (task.get("policy") or {}).get("modules", [])
+    diff_paths = [
+        f.get("new_path") or f.get("old_path")
+        for f in (gitlab_diffs or [])
+        if isinstance(f, dict) and (f.get("new_path") or f.get("old_path"))
+    ]
+    routing_preview = resolve_mr_assignment(
+        live_modules or [],
+        changed_paths=diff_paths,
+        title=task.get("title") or "",
+        description=task.get("description") or "",
+    )
+
     return {
         "task": task,
         "links": links,
@@ -448,6 +467,7 @@ def product_task_detail(task_id: UUID):
         "gitlab_mr": gitlab_mr,
         "gitlab_diffs": gitlab_diffs,
         "gitlab_notes": gitlab_notes,
+        "routing_preview": routing_preview,
     }
 
 
@@ -762,8 +782,9 @@ class SystemSettingsModel(BaseModel):
     feishu_allowed_chats: str = Field(default="oc_your_group_chat_id", max_length=500)
     feishu_allowed_users: str = Field(default="ou_your_user_open_id", max_length=500)
     model_base_url: str = Field(default="https://api.openai.com/v1", min_length=5, max_length=240)
-    model_name: str = Field(default="gpt-6.1-sol", min_length=1, max_length=120)
-    model_reasoning_effort: str = Field(default="xhigh", max_length=40)
+    model_name: str = Field(default="gpt-4o", min_length=1, max_length=120)
+    model_reasoning_effort: str = Field(default="", max_length=40)
+    model_api_style: str = Field(default="auto", max_length=32)
     model_api_key: str = Field(default="", max_length=240)
     context_sync_interval_seconds: int = Field(default=60, ge=15, le=3600)
     feishu_runtime_json: str = Field(default="", max_length=32768)
@@ -771,6 +792,7 @@ class SystemSettingsModel(BaseModel):
     knowledge_projects_json: str = Field(default="", max_length=65536)
     feishu_intake_enabled: bool | None = None
     resident_enabled: bool | None = None
+    resident_allow_any_bound_member: bool | None = None
     resident_creator_id: int | None = Field(default=None, ge=0)
     resident_creator_name: str | None = Field(default=None, max_length=120)
     knowledge_projects: dict | None = None
@@ -801,7 +823,7 @@ def product_get_settings():
     """Return environment-specific settings with secrets masked for the Web Configuration Center."""
     raw = _load_system_settings()
     masked = dict(raw)
-    for helper_key in ("feishu_intake_enabled", "resident_enabled", "resident_creator_id", "resident_creator_name", "knowledge_projects"):
+    for helper_key in ("feishu_intake_enabled", "resident_enabled", "resident_allow_any_bound_member", "resident_creator_id", "resident_creator_name", "knowledge_projects"):
         masked.pop(helper_key, None)
     configured_secrets = {}
     for sf in SECRET_SETTINGS:
@@ -848,6 +870,7 @@ def _extract_structured_runtime(raw: dict) -> dict:
     return {
         "feishu_intake_enabled": bool(feishu_obj.get("feishu_intake_enabled", False)),
         "resident_enabled": bool(gateway_resident.get("enabled", False)),
+        "resident_allow_any_bound_member": bool(gateway_resident.get("allow_any_bound_member", False)),
         "resident_creator_id": gateway_resident.get("creator_id") or "",
         "resident_creator_name": gateway_resident.get("creator_name") or "",
         "knowledge_projects": knowledge_obj,
@@ -941,6 +964,7 @@ def product_save_settings(body: SystemSettingsModel):
     payload = body.model_dump(exclude_unset=True)
     feishu_intake_enabled = payload.pop("feishu_intake_enabled", None)
     resident_enabled = payload.pop("resident_enabled", None)
+    resident_allow_any_bound_member = payload.pop("resident_allow_any_bound_member", None)
     resident_creator_id = payload.pop("resident_creator_id", None)
     resident_creator_name = payload.pop("resident_creator_name", None)
     knowledge_projects = payload.pop("knowledge_projects", None)
@@ -962,7 +986,7 @@ def product_save_settings(body: SystemSettingsModel):
         f_obj["feishu_intake_enabled"] = bool(feishu_intake_enabled)
         incoming["feishu_runtime_json"] = json.dumps(f_obj, ensure_ascii=False)
 
-    if any(v is not None for v in (resident_enabled, resident_creator_id, resident_creator_name)):
+    if any(v is not None for v in (resident_enabled, resident_allow_any_bound_member, resident_creator_id, resident_creator_name)):
         try:
             r_obj = json.loads(incoming.get("resident_runtime_json") or "{}")
             if not isinstance(r_obj, dict):
@@ -979,6 +1003,8 @@ def product_save_settings(body: SystemSettingsModel):
             gw["resident"] = res_cfg
         if resident_enabled is not None:
             res_cfg["enabled"] = bool(resident_enabled)
+        if resident_allow_any_bound_member is not None:
+            res_cfg["allow_any_bound_member"] = bool(resident_allow_any_bound_member)
         if resident_creator_id is not None and resident_creator_id > 0:
             res_cfg["creator_id"] = int(resident_creator_id)
         if resident_creator_name is not None and resident_creator_name.strip():
@@ -988,7 +1014,7 @@ def product_save_settings(body: SystemSettingsModel):
     if knowledge_projects is not None:
         incoming["knowledge_projects_json"] = json.dumps(knowledge_projects, ensure_ascii=False)
 
-    for helper_key in ("feishu_intake_enabled", "resident_enabled", "resident_creator_id", "resident_creator_name", "knowledge_projects"):
+    for helper_key in ("feishu_intake_enabled", "resident_enabled", "resident_allow_any_bound_member", "resident_creator_id", "resident_creator_name", "knowledge_projects"):
         incoming.pop(helper_key, None)
 
     if product_runtime.enabled():
@@ -1023,26 +1049,34 @@ def product_save_settings(body: SystemSettingsModel):
 
 @router.post("/settings/check")
 def product_check_settings():
-    if not product_runtime.enabled():
-        raise HTTPException(409, "此功能用于单机产品部署")
-    import httpx
-
     settings = _load_system_settings()
-    gitlab_token = settings["gitlab_read_token"]
-    jenkins_user, jenkins_token = settings["jenkins_user"], settings["jenkins_api_token"]
-    with httpx.Client(timeout=5, trust_env=False, follow_redirects=False) as client:
-        targets = {
-            "gitlab": (settings["gitlab_internal_url"] + ("/api/v4/user" if gitlab_token else "/users/sign_in"),
-                       {"headers": {"PRIVATE-TOKEN": gitlab_token}} if gitlab_token else {}),
-            "jenkins": (settings["jenkins_url"] + "/api/json",
-                        {"auth": (jenkins_user, jenkins_token)} if jenkins_user and jenkins_token else {}),
-        }
-        statuses = {}
-        for name, (url, options) in targets.items():
-            try:
-                statuses[name] = client.get(url, **options).status_code
-            except httpx.HTTPError:
-                statuses[name] = 0
+    gitlab_token = settings.get("gitlab_read_token", "") or _load_broker_token()
+    jenkins_user, jenkins_token = settings.get("jenkins_user", ""), settings.get("jenkins_api_token", "")
+    model_base = (settings.get("model_base_url") or "").rstrip("/")
+    model_key = settings.get("model_api_key", "")
+
+    def _probe_code(url: str, headers: dict | None = None, basic_auth: tuple[str, str] | None = None) -> int:
+        req_headers = {"User-Agent": "fde-product-console/1.0", **(headers or {})}
+        if basic_auth and basic_auth[0] and basic_auth[1]:
+            raw = base64.b64encode(f"{basic_auth[0]}:{basic_auth[1]}".encode("utf-8")).decode("ascii")
+            req_headers["Authorization"] = f"Basic {raw}"
+        req = urllib.request.Request(url, headers=req_headers, method="GET")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=6) as resp:
+                return int(resp.status)
+        except urllib.error.HTTPError as exc:
+            return int(exc.code)
+        except Exception:
+            return 0
+
+    gitlab_url = settings["gitlab_internal_url"].rstrip("/") + ("/api/v4/user" if gitlab_token else "/users/sign_in")
+    jenkins_url = settings["jenkins_url"].rstrip("/") + "/api/json"
+    statuses = {
+        "gitlab": _probe_code(gitlab_url, {"PRIVATE-TOKEN": gitlab_token} if gitlab_token else None),
+        "jenkins": _probe_code(jenkins_url, basic_auth=(jenkins_user, jenkins_token)),
+        "model": _probe_code(model_base + "/models", {"Authorization": f"Bearer {model_key}"} if model_key else None) if model_base else 0,
+    }
     return statuses
 
 
@@ -1360,7 +1394,7 @@ def gitlab_oauth_logout(request: Request, response: Response):
 
 class TaskReviewActionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["comment", "approve", "merge", "close"]
+    action: Literal["comment", "approve", "merge", "close", "assign_owners"]
     comment: str = Field(default="", max_length=4000)
     remove_draft: bool = True
 
@@ -1498,6 +1532,44 @@ def product_task_review_action(task_id: UUID, body: TaskReviewActionRequest, req
         if c_status != 200:
             raise HTTPException(409, f"关闭 MR 失败 (HTTP {c_status}): {c_resp}")
 
+    elif body.action == "assign_owners":
+        from .module_router import resolve_mr_assignment
+        proj_cfg_rows = _db_query(
+            f"SELECT r.config FROM project_config_heads h "
+            f"JOIN project_config_revisions r ON r.project_id = h.project_id AND r.version = h.version "
+            f"WHERE h.project_id = {int(task['project_id'])}"
+        )
+        live_modules = (proj_cfg_rows[0].get("config") or {}).get("modules") if proj_cfg_rows else (task.get("policy") or {}).get("modules", [])
+        changed_paths = []
+        if mr_sha:
+            d_st, d_list = _gitlab_user_api("GET", f"/api/v4/projects/{gpid}/repository/commits/{mr_sha}/diff", token)
+            if d_st == 200 and isinstance(d_list, list):
+                changed_paths = [f.get("new_path") or f.get("old_path") for f in d_list if isinstance(f, dict) and (f.get("new_path") or f.get("old_path"))]
+        assignment = resolve_mr_assignment(
+            live_modules or [],
+            changed_paths=changed_paths,
+            title=task.get("title") or "",
+            description=task.get("description") or "",
+        )
+        assign_body = {}
+        if assignment["assignee_ids"]:
+            assign_body["assignee_ids"] = assignment["assignee_ids"]
+        if assignment["reviewer_ids"]:
+            assign_body["reviewer_ids"] = assignment["reviewer_ids"]
+        if assign_body:
+            u_st, _ = _gitlab_user_api("PUT", f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}", token, payload=assign_body)
+            if u_st != 200:
+                fallback = {}
+                if assignment["assignee_ids"]:
+                    fallback["assignee_id"] = assignment["assignee_ids"][0]
+                if assignment["reviewer_ids"]:
+                    fallback["reviewer_ids"] = [assignment["reviewer_ids"][0]]
+                _gitlab_user_api("PUT", f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}", token, payload=fallback)
+        note_body = assignment["summary_markdown"]
+        if comment_text:
+            note_body += f"\n\n补充说明：{comment_text}"
+        _gitlab_user_api("POST", f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}/notes", token, payload={"body": note_body})
+
     # Reload latest MR & write immutable audit entry under real reviewer identity
     _, updated_mr = _gitlab_user_api("GET", f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}", token)
     _record_review_audit(
@@ -1520,6 +1592,7 @@ def product_task_review_action(task_id: UUID, body: TaskReviewActionRequest, req
         "approve": "已以您的真实 GitLab 身份批准该 MR",
         "merge": "已以您的真实 GitLab 身份合入该 MR",
         "close": "已驳回并关闭该 GitLab MR",
+        "assign_owners": "已按命中模块自动指派 GitLab MR 负责人与审核人",
     }
     return {
         "ok": True,
@@ -1530,6 +1603,202 @@ def product_task_review_action(task_id: UUID, body: TaskReviewActionRequest, req
         "approval_mode": approval_mode,
         "gitlab_mr": updated_mr if isinstance(updated_mr, dict) else None,
     }
+
+
+class ModulePersonPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: int | None = Field(default=None, ge=1)
+    username: str = Field(default="", max_length=120)
+    name: str = Field(default="", max_length=120)
+    feishu_open_id: str = Field(default="", max_length=128)
+
+
+class ModuleRulePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    key: str = Field(min_length=1, max_length=40, pattern=r"^[a-z][a-z0-9_-]*$")
+    name: str = Field(min_length=1, max_length=80)
+    path_prefixes: list[str] = Field(min_length=1, max_length=20)
+    keywords: list[str] = Field(default_factory=list, max_length=40)
+    owner: ModulePersonPayload | None = None
+    reviewer: ModulePersonPayload | None = None
+    is_default: bool = False
+
+
+class ProjectModulesUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    modules: list[ModuleRulePayload] = Field(min_length=1, max_length=20)
+    reason: str = Field(default="通过管理后台更新项目模块责任矩阵", min_length=1, max_length=240)
+
+
+class RoutePreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(default="", max_length=200)
+    description: str = Field(default="", max_length=4000)
+    changed_paths: list[str] = Field(default_factory=list, max_length=50)
+    modules_override: list[ModuleRulePayload] | None = None
+
+
+@router.get("/projects/{project_id}/modules")
+def product_get_project_modules(project_id: int):
+    """Return normalized module ownership matrix and live GitLab project members."""
+    from .module_router import normalize_modules
+
+    rows = _db_query(
+        f"""
+        SELECT p.id, p.gitlab_project_id, p.path, p.label,
+               h.version AS config_version, r.config AS current_config
+        FROM projects p
+        LEFT JOIN project_config_heads h ON h.project_id = p.id
+        LEFT JOIN project_config_revisions r ON r.project_id = p.id AND r.version = h.version
+        WHERE p.id = {int(project_id)}
+        """
+    )
+    if not rows:
+        raise HTTPException(404, "项目不存在")
+    proj = rows[0]
+    cfg = proj.get("current_config") or {}
+    modules = normalize_modules(cfg.get("modules") or [])
+
+    members = []
+    try:
+        raw_members = _gitlab_get(f"/api/v4/projects/{proj['gitlab_project_id']}/members/all?per_page=100")
+        if isinstance(raw_members, list):
+            for m in raw_members:
+                if (m.get("state") == "active" and not m.get("bot", False)
+                        and m.get("username") not in ("fde-bot", "fde-ci")
+                        and int(m.get("access_level") or 0) >= 30):
+                    members.append({
+                        "id": m.get("id"),
+                        "username": m.get("username"),
+                        "name": m.get("name") or m.get("username"),
+                        "access_level": m.get("access_level"),
+                    })
+    except Exception:
+        pass
+
+    return {
+        "project": {
+            "id": proj["id"],
+            "gitlab_project_id": proj["gitlab_project_id"],
+            "path": proj["path"],
+            "label": proj["label"],
+            "config_version": proj.get("config_version") or 1,
+        },
+        "modules": modules,
+        "gitlab_members": members,
+    }
+
+
+@router.post("/projects/{project_id}/modules")
+def product_save_project_modules(project_id: int, body: ProjectModulesUpdateRequest):
+    """Persist updated module ownership matrix as a new immutable config revision."""
+    from .module_router import normalize_module
+
+    keys = [m.key for m in body.modules]
+    if len(set(keys)) != len(keys):
+        raise HTTPException(422, "模块标识 (key) 不能重复")
+
+    normalized = []
+    for item in body.modules:
+        raw = item.model_dump()
+        raw["path_prefix"] = raw["path_prefixes"][0]
+        normalized.append(normalize_module(raw))
+
+    if not any(m["is_default"] for m in normalized):
+        normalized[0]["is_default"] = True
+
+    rows = _db_query(
+        f"""
+        SELECT p.id, h.version AS config_version, r.config AS current_config
+        FROM projects p
+        JOIN project_config_heads h ON h.project_id = p.id
+        JOIN project_config_revisions r ON r.project_id = p.id AND r.version = h.version
+        WHERE p.id = {int(project_id)}
+        """
+    )
+    if not rows:
+        raise HTTPException(404, "项目配置不存在，请先完成项目登记")
+    old_ver = int(rows[0]["config_version"])
+    new_ver = old_ver + 1
+    new_config = {**(rows[0]["current_config"] or {}), "modules": normalized}
+    reason = body.reason.strip()
+
+    if product_runtime.enabled():
+        from psycopg.types.json import Jsonb
+        with _product_db("control") as conn:
+            conn.execute(
+                "INSERT INTO project_config_revisions(project_id,version,config,actor_id,actor_name,reason) "
+                "VALUES(%s,%s,%s,0,'fde-console-admin',%s)",
+                (int(project_id), new_ver, Jsonb(new_config), reason),
+            )
+            conn.execute(
+                "UPDATE project_config_heads SET version=%s WHERE project_id=%s",
+                (new_ver, int(project_id)),
+            )
+            conn.execute(
+                "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) "
+                "VALUES(0,'fde-console-admin',%s,'console.modules.update','ok',%s)",
+                (int(project_id), Jsonb({"version": new_ver, "module_count": len(normalized), "reason": reason})),
+            )
+    else:
+        tag = f"fde_{secrets.token_hex(8)}"
+        audit_json = json.dumps({"version": new_ver, "module_count": len(normalized), "reason": reason}, ensure_ascii=False)
+        sql_text = (
+            "BEGIN;\n"
+            "INSERT INTO project_config_revisions(project_id,version,config,actor_id,actor_name,reason) VALUES ("
+            f"{int(project_id)}, {new_ver}, ${tag}${json.dumps(new_config, ensure_ascii=False)}${tag}$::jsonb, "
+            f"0, 'fde-console-admin', ${tag}${reason}${tag}$);\n"
+            f"UPDATE project_config_heads SET version={new_ver} WHERE project_id={int(project_id)};\n"
+            "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES ("
+            f"0, 'fde-console-admin', {int(project_id)}, 'console.modules.update', 'ok', "
+            f"${tag}${audit_json}${tag}$::jsonb);\n"
+            "COMMIT;\n"
+        )
+        proc = subprocess.run(
+            ["docker", "exec", "-i", "fde-p3-preview-db", "psql", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "fde_control"],
+            input=sql_text, capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        if proc.returncode != 0:
+            raise HTTPException(500, f"保存模块责任矩阵失败: {proc.stderr.strip()}")
+
+    return {
+        "ok": True,
+        "project_id": project_id,
+        "version": new_ver,
+        "modules": normalized,
+        "message": f"模块责任矩阵已保存（配置版本 v{new_ver}，共 {len(normalized)} 个模块）",
+    }
+
+
+@router.post("/projects/{project_id}/route-preview")
+def product_route_preview(project_id: int, body: RoutePreviewRequest):
+    """Simulate owner/reviewer routing for an issue description or modified file list."""
+    from .module_router import normalize_module, resolve_mr_assignment
+
+    if body.modules_override is not None:
+        modules = []
+        for item in body.modules_override:
+            raw = item.model_dump()
+            raw["path_prefix"] = raw["path_prefixes"][0]
+            modules.append(normalize_module(raw))
+    else:
+        rows = _db_query(
+            f"""
+            SELECT r.config FROM project_config_heads h
+            JOIN project_config_revisions r ON r.project_id = h.project_id AND r.version = h.version
+            WHERE h.project_id = {int(project_id)}
+            """
+        )
+        if not rows:
+            raise HTTPException(404, "项目配置不存在")
+        modules = (rows[0].get("config") or {}).get("modules") or []
+
+    return resolve_mr_assignment(
+        modules,
+        changed_paths=body.changed_paths,
+        title=body.title,
+        description=body.description,
+    )
 
 
 def mount_product_console(application: FastAPI) -> None:

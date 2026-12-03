@@ -59,11 +59,18 @@ def eligible(parent, cfg):
             or snapshot.get('gitlab_project_id', project_id if legacy_sample else None) != project_id
             or snapshot.get('default_branch', expected_branch if legacy_sample else None) != expected_branch):
         return False
+    creator_allowed = (
+        cfg.get('allow_any_bound_member') is True
+        and isinstance(parent.get('creator_id'), int) and parent['creator_id'] > 0
+        and bool(parent.get('creator_name'))
+    ) or (
+        parent['creator_id'] == cfg.get('creator_id')
+        and parent['creator_name'] == cfg.get('creator_name')
+    )
     return bool(cfg.get('enabled') is True
         and parent['source'] == 'feishu-intake' and parent['state'] == 'new'
         and parent['execution_id'] is None and parent['created_at'] >= cutoff
-        and parent['creator_id'] == cfg['creator_id']
-        and parent['creator_name'] == cfg['creator_name']
+        and creator_allowed
         and parent['title'].startswith(PREFIX) and len(parent['title']) > len(PREFIX)
         and repository == expected_repository)
 

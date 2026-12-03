@@ -324,8 +324,43 @@
           </div>
         </section>
 
-        <!-- TAB 4: PROJECT REGISTRATION & SSH ISOLATION -->
+        <!-- TAB 4: PROJECT REGISTRATION & MODULE OWNERSHIP MATRIX -->
         <section id="tab-register" class="tab-panel" hidden>
+          <!-- Module Ownership Matrix & Route Simulator -->
+          <div class="card" style="margin-bottom:18px;">
+            <div class="card-header">
+              <div>
+                <h3>模块与负责人责任矩阵（自动匹配负责人并指派 MR）</h3>
+                <p class="card-sub">按业务模块配置负责的代码目录、业务关键词、负责人（GitLab + 飞书 Open ID）与审核人。收到问题或 AI 修改代码后自动匹配对应负责人并指派 GitLab MR。</p>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <select id="matrix-project-select" style="width:220px;"></select>
+                <button id="btn-add-module" type="button" class="btn btn-outline btn-sm">＋ 新增模块</button>
+                <button id="btn-save-modules" type="button" class="btn btn-primary btn-sm">保存责任矩阵</button>
+              </div>
+            </div>
+
+            <div class="panel-grid-2">
+              <div>
+                <div id="module-matrix-list" class="stack-list"></div>
+              </div>
+              <div class="form-section" style="margin:0;">
+                <h4 class="form-section-title">在线路由模拟测试器</h4>
+                <p class="card-sub" style="margin-top:-4px;">输入一句问题描述或模拟 AI 改动的文件路径，立即验证会命中哪个模块与负责人（改动路径优先于关键词）。</p>
+                <label class="field-label">模拟问题标题 / 飞书描述
+                  <input id="sim-issue-title" type="text" placeholder="例如：订单页点击退款时报错 500">
+                </label>
+                <label class="field-label">模拟改动文件路径（可选，逗号或换行分隔）
+                  <textarea id="sim-changed-paths" rows="2" class="mono" placeholder="例如：src/views/order/refund.ts, src/router/index.ts"></textarea>
+                </label>
+                <div>
+                  <button id="btn-run-route-sim" type="button" class="btn btn-secondary btn-sm">模拟路由匹配</button>
+                </div>
+                <div id="route-sim-output" hidden></div>
+              </div>
+            </div>
+          </div>
+
           <div class="panel-grid-equal">
             <div class="card">
               <div class="card-header">
@@ -626,46 +661,69 @@
 
                 <!-- 4. AI Model -->
                 <div class="form-section">
-                  <h4 class="form-section-title">4. AI 大模型接口</h4>
+                  <h4 class="form-section-title">4. AI 大模型接口（支持任意 OpenAI 兼容模型）</h4>
                   <div class="form-row-2">
                     <label class="field-label">模型 API Base URL
-                      <input type="url" name="model_base_url" required placeholder="https://api.openai.com/v1">
+                      <input type="url" name="model_base_url" required placeholder="https://api.deepseek.com/v1 或内网 http://...">
                     </label>
-                    <label class="field-label">模型名称 (Model)
-                      <input type="text" name="model_name" required placeholder="gpt-6.1-sol">
-                    </label>
-                  </div>
-                  <div class="form-row-2">
-                    <label class="field-label">推理强度 (Reasoning Effort)
-                      <input type="text" name="model_reasoning_effort" required placeholder="xhigh">
-                    </label>
-                    <label class="field-label">模型 API Key
-                      <input type="password" name="model_api_key" autocomplete="off" placeholder="sk-...（保持 **** 不修改）">
+                    <label class="field-label">自定义模型名称 (Model)
+                      <input type="text" name="model_name" required placeholder="例如 deepseek-chat / qwen-coder-plus / claude-sonnet-4-5 / gpt-4o">
                     </label>
                   </div>
-                  <label class="field-label">代码上下文同步周期（秒）
-                    <input type="number" name="context_sync_interval_seconds" value="60" min="15" max="3600" required>
+                  <div class="form-row-3">
+                    <label class="field-label">接口协议类型
+                      <select name="model_api_style">
+                        <option value="auto">自动识别（推荐）</option>
+                        <option value="chat_completions">Chat Completions（DeepSeek / 通义 / Claude / Ollama）</option>
+                        <option value="responses">OpenAI Responses API</option>
+                      </select>
+                    </label>
+                    <label class="field-label">推理强度（仅推理模型可选）
+                      <select name="model_reasoning_effort">
+                        <option value="">不启用（常规模型默认）</option>
+                        <option value="low">low（轻量）</option>
+                        <option value="medium">medium（标准）</option>
+                        <option value="high">high（高强）</option>
+                        <option value="xhigh">xhigh（极致）</option>
+                      </select>
+                    </label>
+                    <label class="field-label">代码上下文同步周期（秒）
+                      <input type="number" name="context_sync_interval_seconds" value="60" min="15" max="3600" required>
+                    </label>
+                  </div>
+                  <label class="field-label">模型 API Key
+                    <input type="password" name="model_api_key" autocomplete="off" placeholder="sk-...（保持 **** 不修改）">
                   </label>
                 </div>
 
                 <!-- 5. Resident Visual Controls (Managed Mode) -->
                 <div id="settings-managed-visual" class="form-section" hidden>
-                  <h4 class="form-section-title">5. 自动修复执行器与安全边界</h4>
+                  <h4 class="form-section-title">5. 自动修复执行器与多负责人边界</h4>
                   <div class="toggle-row">
                     <div class="toggle-info">
                       <strong>启用 Resident 隔离自动修复引擎</strong>
-                      <span>开启前须完成 GitLab Token、HTTPS 模型接口及下方提报者账号配置</span>
+                      <span>开启前须完成 GitLab 只读凭据与任意自定义大模型接口配置</span>
                     </div>
                     <label class="switch">
                       <input id="toggle-resident-enabled" type="checkbox">
                       <span class="slider"></span>
                     </label>
                   </div>
-                  <div class="form-row-2">
-                    <label class="field-label">提报者 GitLab 用户 ID
-                      <input id="input-resident-creator-id" type="number" min="1" placeholder="例如 2">
+                  <div class="toggle-row">
+                    <div class="toggle-info">
+                      <strong>多成员协作模式：允许所有已绑定的飞书成员触发自动修复</strong>
+                      <span>开启后不再局限于单一提报人，系统自动按「模块责任矩阵」匹配对应负责人与 MR 审核人</span>
+                    </div>
+                    <label class="switch">
+                      <input id="toggle-resident-any-member" type="checkbox">
+                      <span class="slider"></span>
                     </label>
-                    <label class="field-label">提报者 GitLab 用户名
+                  </div>
+                  <div class="form-row-2">
+                    <label class="field-label">默认兜底负责人 GitLab 用户 ID
+                      <input id="input-resident-creator-id" type="number" min="1" placeholder="未命中细分模块时的兜底人 ID，如 2">
+                    </label>
+                    <label class="field-label">默认兜底负责人 GitLab 用户名
                       <input id="input-resident-creator-name" type="text" placeholder="例如 pwl">
                     </label>
                   </div>

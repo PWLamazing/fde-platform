@@ -250,3 +250,40 @@ class RestrictedGitLab:
             'title': f'Draft: FDE repair {request.task_id}', 'description': request.marker,
             'remove_source_branch': False, 'squash': False})
         return self._mr(request, value)
+
+    def assign_merge_request(self, iid: int, *, assignee_ids=None, reviewer_ids=None, routing_note=None):
+        """Best-effort assign matched module owners/reviewers and post routing note on a Draft MR."""
+        if self.writes_enabled is not True:
+            return {'assigned': False}
+        a_ids = [int(x) for x in (assignee_ids or []) if isinstance(x, int) and x > 0]
+        r_ids = [int(x) for x in (reviewer_ids or []) if isinstance(x, int) and x > 0]
+        updated = False
+        if a_ids or r_ids:
+            body = {}
+            if a_ids:
+                body['assignee_ids'] = a_ids
+            if r_ids:
+                body['reviewer_ids'] = r_ids
+            try:
+                self._request('PUT', f'/merge_requests/{int(iid)}', body=body)
+                updated = True
+            except Exception:
+                # GitLab CE free tier may restrict multiple assignees/reviewers; fall back to primary
+                fallback = {}
+                if a_ids:
+                    fallback['assignee_id'] = a_ids[0]
+                if r_ids:
+                    fallback['reviewer_ids'] = [r_ids[0]]
+                try:
+                    self._request('PUT', f'/merge_requests/{int(iid)}', body=fallback)
+                    updated = True
+                except Exception:
+                    pass
+        note_posted = False
+        if routing_note:
+            try:
+                self._request('POST', f'/merge_requests/{int(iid)}/notes', body={'body': str(routing_note)})
+                note_posted = True
+            except Exception:
+                pass
+        return {'assigned': updated, 'assignee_ids': a_ids, 'reviewer_ids': r_ids, 'note_posted': note_posted}

@@ -509,6 +509,30 @@ html, body {
   margin-bottom: 4px;
 }
 
+/* Module Ownership Matrix */
+.module-card {
+  border: 1px solid var(--border-card);
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.module-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.route-result-box {
+  border: 1px solid #b8ceff;
+  background: var(--lark-blue-tint);
+  border-radius: 10px;
+  padding: 14px;
+  margin-top: 12px;
+}
+
 .pill {
   display: inline-flex;
   align-items: center;

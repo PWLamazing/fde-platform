@@ -76,7 +76,7 @@ def test_product_console_session_login_change_password_and_structured_settings(t
     assert "structured_runtime" in r_set.json()
 
     r_save = client.post("/api/product/settings", json={
-        "gitlab_read_token": "glpat-visual-test",
+        "gitlab_read_token": "dummy-gitlab-token-1",
         "feishu_app_id": "cli_visual123",
         "feishu_app_secret": "sec-visual-123",
         "feishu_allowed_chats": "oc_chat1",
@@ -202,6 +202,105 @@ def test_gitlab_oauth_pkce_and_real_identity_review_action(monkeypatch):
     assert client.get("/api/product/gitlab/oauth/status").json()["connected"] is False
 
 
+def test_custom_model_and_multi_member_resident_settings(tmp_path, monkeypatch):
+    from app import product_runtime
+    from app.container_worker import Worker
+    import resident_codegen_vm
+
+    monkeypatch.setattr(product_runtime, "ROOT", tmp_path)
+    (tmp_path / "db").mkdir(parents=True)
+    for role in ("worker", "supervisor", "broker"):
+        (tmp_path / role).mkdir(parents=True, exist_ok=True)
+        (tmp_path / role / f"{role}_git_identity").write_text("dummy-private-key\n", encoding="utf-8")
+        (tmp_path / role / f"{role}_git_identity.pub").write_text(f"ssh-ed25519 AAAA dummy-{role}\n", encoding="utf-8")
+    product_runtime.initialize()
+
+    # Save an arbitrary custom OpenAI-compatible model (e.g. DeepSeek / private Ollama HTTP) + multi-member mode
+    product_runtime.save_settings({
+        "gitlab_read_token": "dummy-gitlab-token-3",
+        "model_base_url": "http://10.0.0.5:11434/v1",
+        "model_name": "deepseek-coder-v3",
+        "model_reasoning_effort": "",
+        "model_api_style": "chat_completions",
+        "model_api_key": "custom-api-key-123",
+        "resident_runtime_json": '{"gateway":{"resident":{"enabled":true,"allow_any_bound_member":true}}}',
+    })
+    wk = product_runtime.read_role("worker")
+    brk = product_runtime.read_role("broker")
+    assert wk["model_http"]["model"] == "deepseek-coder-v3"
+    assert wk["model_http"]["api_style"] == "chat_completions"
+    assert wk["model_http"]["reasoning_effort"] == ""
+    assert brk["allow_any_bound_member"] is True
+
+    # Worker metadata validation accepts custom model name
+    val = Worker.validate_generation(
+        {"model": "deepseek-coder-v3", "effort": "none", "response_id": "chat-abc123", "candidate": {}},
+        expected_model="deepseek-coder-v3",
+    )
+    assert val["model"] == "deepseek-coder-v3"
+    assert resident_codegen_vm._parse_json_candidate('```json\n{"summary":"ok","files":[]}\n```') == {"summary": "ok", "files": []}
+
+
+def test_module_ownership_matrix_and_route_preview():
+    from app.module_router import resolve_mr_assignment
+
+    modules = [
+        {
+            "key": "auth",
+            "name": "登录与权限",
+            "path_prefixes": ["src/views/login/", "src/router/"],
+            "keywords": ["登录", "Token", "权限"],
+            "owner": {"id": 12, "username": "zhangsan", "feishu_open_id": "ou_zs123"},
+            "reviewer": {"id": 1, "username": "lead_a"},
+        },
+        {
+            "key": "order",
+            "name": "订单与结算",
+            "path_prefixes": ["src/views/order/", "src/api/order/"],
+            "keywords": ["订单", "支付", "退款"],
+            "owner": {"id": 18, "username": "lisi", "feishu_open_id": "ou_ls456"},
+            "reviewer": {"id": 2, "username": "lead_b"},
+        },
+        {
+            "key": "default",
+            "name": "默认兜底",
+            "path_prefixes": ["."],
+            "keywords": [],
+            "owner": {"id": 34, "username": "pwl"},
+            "reviewer": {"id": 1, "username": "lead_a"},
+            "is_default": True,
+        },
+    ]
+
+    # Stage A: Issue text routing
+    r_issue = resolve_mr_assignment(modules, title="订单页点击退款报错 500", description="客户退款接口异常")
+    assert r_issue["stage"] == "issue_text"
+    assert r_issue["primary_module_key"] == "order"
+    assert r_issue["assignee_ids"] == [18]
+    assert r_issue["reviewer_ids"] == [2]
+    assert "ou_ls456" in r_issue["feishu_mentions"]
+
+    # Stage B: Multi-module changed paths routing (overrides issue text)
+    r_paths = resolve_mr_assignment(
+        modules,
+        changed_paths=["src/views/login/index.vue", "src/views/order/refund.ts"],
+        title="跨模块修复",
+    )
+    assert r_paths["stage"] == "changed_paths"
+    assert set(r_paths["assignee_ids"]) == {12, 18}
+    assert set(r_paths["reviewer_ids"]) == {1, 2}
+
+    # Route-preview HTTP endpoint
+    client = TestClient(app)
+    resp = client.post(
+        "/api/product/projects/1/route-preview",
+        json={"title": "登录 Token 过期", "changed_paths": [], "modules_override": modules},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["primary_module_key"] == "auth"
+    assert resp.json()["assignee_ids"] == [12]
+
+
 def test_product_runtime_supervisor_bridge_key_not_shadowed_by_feishu_bridge(tmp_path, monkeypatch):
     import json
     from app import product_runtime
@@ -214,7 +313,7 @@ def test_product_runtime_supervisor_bridge_key_not_shadowed_by_feishu_bridge(tmp
         (tmp_path / role / f"{role}_git_identity.pub").write_text(f"ssh-ed25519 AAAA dummy-{role}\n", encoding="utf-8")
     product_runtime.initialize()
     product_runtime.save_settings({
-        "gitlab_read_token": "glpat-test-token",
+        "gitlab_read_token": "dummy-gitlab-token-2",
         "feishu_app_id": "cli_testapp123",
         "feishu_app_secret": "feishu-secret-do-not-leak",
         "feishu_allowed_chats": "oc_chat123",

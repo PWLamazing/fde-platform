@@ -73,6 +73,8 @@ const state = {
   onboardingCollapsed: false,
   chipEditors: {},
   gitlabOAuth: { oauth_configured: false, connected: false, user: null, callback_url: '' },
+  matrixModules: [],
+  matrixMembers: [],
 };
 
 // ---------------- Reusable Tag Chip Editor ----------------
@@ -167,6 +169,7 @@ function switchTab(tabId) {
   if (tabId === 'tab-overview') loadOverview();
   if (tabId === 'tab-tasks') loadTasks();
   if (tabId === 'tab-pipeline') populatePipelineTaskPicker();
+  if (tabId === 'tab-register') loadProjectModules();
   if (tabId === 'tab-knowledge') loadKnowledgeAndBindings();
   if (tabId === 'tab-audit') loadAudit();
   if (tabId === 'tab-settings') loadSettings();
@@ -310,12 +313,13 @@ function populateProjectSelects(projects) {
     }
     sel.value = prev;
   }
-  const requiredSelects = [$('modal-task-project'), $('binding-project-select')];
+  const requiredSelects = [$('modal-task-project'), $('binding-project-select'), $('matrix-project-select')];
   for (const sel of requiredSelects) {
     if (!sel) continue;
+    const prev = sel.value;
     sel.innerHTML = '';
     if (!state.projects.length) {
-      sel.innerHTML = '<option value="">请先在「项目接入向导」登记项目</option>';
+      sel.innerHTML = '<option value="">请先登记项目</option>';
       continue;
     }
     for (const p of state.projects) {
@@ -323,6 +327,9 @@ function populateProjectSelects(projects) {
       opt.value = p.id;
       opt.textContent = `${p.label} (${p.path})`;
       sel.appendChild(opt);
+    }
+    if (prev && state.projects.some(p => String(p.id) === String(prev))) {
+      sel.value = prev;
     }
   }
 }
@@ -686,6 +693,33 @@ async function selectProductTask(taskId) {
         `).join('') + '</div>'
       : '<p class="card-sub">暂无事件流记录</p>';
 
+    let routingHtml = '';
+    if (d.routing_preview) {
+      const rp = d.routing_preview;
+      const stageMap = {
+        changed_paths: '按改动文件路径精准命中',
+        issue_text: '按问题关键词/目录命中',
+        default_module: '默认兜底模块',
+        fallback: '全局兜底负责人',
+      };
+      const modsTxt = (rp.matched_modules || []).map(m => `<span class="pill pill-info pill-nodot">${esc(m.name)} (${esc(m.key)})</span>`).join(' ');
+      const ownersTxt = (rp.owners || []).map(p => `@${esc(p.username || ('UID:' + p.id))}`).join('、') || '未配置';
+      const revsTxt = (rp.reviewers || []).map(p => `@${esc(p.username || ('UID:' + p.id))}`).join('、') || '未配置';
+      const reasonsTxt = (rp.matched_modules || []).flatMap(m => m.reasons || []).slice(0, 4).join('；');
+      routingHtml = `
+        <div class="proj-item" style="margin:12px 0;background:#f7faff;border-color:#d6e4ff;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <div><strong>模块责任自动路由</strong> <span class="pill pill-ok pill-nodot" style="margin-left:6px;">${esc(stageMap[rp.stage] || rp.stage)}</span></div>
+            <div>${modsTxt}</div>
+          </div>
+          <div class="proj-meta">
+            <div>匹配负责人 (Assignee): <strong>${ownersTxt}</strong> · 匹配审核人 (Reviewer): <strong>${revsTxt}</strong></div>
+            ${reasonsTxt ? `<div>命中依据: ${esc(reasonsTxt)}</div>` : ''}
+          </div>
+        </div>
+      `;
+    }
+
     let reviewHtml = '';
     if (d.gitlab_mr) {
       const mr = d.gitlab_mr;
@@ -723,6 +757,7 @@ async function selectProductTask(taskId) {
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
                 <button type="button" class="btn btn-outline btn-sm" data-review-action="comment">仅发表评审评论</button>
                 ${isOpen ? `
+                  <button type="button" class="btn btn-secondary btn-sm" data-review-action="assign_owners">按命中模块指派 MR</button>
                   <button type="button" class="btn btn-success btn-sm" data-review-action="approve">✓ 批准 MR</button>
                   <button type="button" class="btn btn-primary btn-sm" data-review-action="merge">批准并合入 MR</button>
                   <button type="button" class="btn btn-danger-outline btn-sm" data-review-action="close">驳回并关闭 MR</button>
@@ -776,6 +811,7 @@ async function selectProductTask(taskId) {
         <div style="white-space:pre-wrap;line-height:1.7;">${esc(t.description || '无详细描述')}</div>
       </div>
       ${mrHtml}
+      ${routingHtml}
       ${reviewHtml}
       ${renderColoredDiff(d.gitlab_diffs)}
       <div style="margin-top:18px;">
@@ -911,6 +947,235 @@ document.querySelectorAll('[data-pipe]').forEach(btn => {
       btn.disabled = false;
     }
   });
+});
+
+// ---------------- Tab 4: Module Ownership Matrix & Route Simulator ----------------
+function renderModuleMatrix() {
+  const wrap = $('module-matrix-list');
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  if (!state.matrixModules.length) {
+    wrap.innerHTML = '<div class="empty-state" style="padding:28px 12px;"><h4>暂无模块配置</h4><p>请先选择已登记项目，或点击「＋ 新增模块」添加研发责任模块。</p></div>';
+    return;
+  }
+  const memberOptions = ['<option value="">— 从 GitLab 成员快选 —</option>']
+    .concat(state.matrixMembers.map(m => `<option value="${esc(m.id)}|${esc(m.username)}|${esc(m.name)}">${esc(m.name)} (@${esc(m.username)} · UID:${esc(m.id)})</option>`))
+    .join('');
+
+  state.matrixModules.forEach((mod, idx) => {
+    const owner = mod.owner || {};
+    const rev = mod.reviewer || {};
+    const card = document.createElement('div');
+    card.className = 'module-card';
+    card.dataset.modIdx = String(idx);
+    card.innerHTML = `
+      <div class="module-card-head">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <strong style="font-size:13.5px;">模块 #${idx + 1}</strong>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--ink-secondary);cursor:pointer;">
+            <input type="radio" name="default-module-radio" data-field="is_default" ${mod.is_default ? 'checked' : ''} style="width:auto;">
+            <span>设为默认兜底</span>
+          </label>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-remove-mod="${idx}" ${state.matrixModules.length <= 1 ? 'disabled' : ''}>删除</button>
+      </div>
+      <div class="form-row-2">
+        <label class="field-label">模块标识 (key，小写字母/数字)
+          <input type="text" class="mono" data-field="key" value="${esc(mod.key || '')}" placeholder="例如 order / auth">
+        </label>
+        <label class="field-label">模块显示名称
+          <input type="text" data-field="name" value="${esc(mod.name || '')}" placeholder="例如 订单与结算">
+        </label>
+      </div>
+      <div class="form-row-2">
+        <label class="field-label">负责代码目录前缀（逗号分隔）
+          <input type="text" class="mono" data-field="path_prefixes" value="${esc((mod.path_prefixes || [mod.path_prefix || '.']).join(', '))}" placeholder="例如 src/views/order/, src/api/order/">
+        </label>
+        <label class="field-label">业务匹配关键词（逗号分隔）
+          <input type="text" data-field="keywords" value="${esc((mod.keywords || []).join(', '))}" placeholder="例如 订单, 支付, 退款, 折扣">
+        </label>
+      </div>
+      <div class="form-row-2">
+        <div class="proj-item" style="padding:10px;background:#fff;">
+          <div style="font-size:12px;font-weight:600;margin-bottom:6px;">模块负责人 (MR Assignee)</div>
+          ${state.matrixMembers.length ? `<select data-pick-member="owner" style="margin-bottom:6px;">${memberOptions}</select>` : ''}
+          <div class="form-row-2" style="gap:6px;margin-bottom:6px;">
+            <input type="number" min="1" data-field="owner_id" value="${esc(owner.id || '')}" placeholder="GitLab UID">
+            <input type="text" data-field="owner_username" value="${esc(owner.username || '')}" placeholder="GitLab 用户名">
+          </div>
+          <input type="text" class="mono" data-field="owner_feishu" value="${esc(owner.feishu_open_id || '')}" placeholder="飞书 Open ID (ou_...，可选)">
+        </div>
+        <div class="proj-item" style="padding:10px;background:#fff;">
+          <div style="font-size:12px;font-weight:600;margin-bottom:6px;">代码审核人 (MR Reviewer)</div>
+          ${state.matrixMembers.length ? `<select data-pick-member="reviewer" style="margin-bottom:6px;">${memberOptions}</select>` : ''}
+          <div class="form-row-2" style="gap:6px;margin-bottom:6px;">
+            <input type="number" min="1" data-field="reviewer_id" value="${esc(rev.id || '')}" placeholder="GitLab UID">
+            <input type="text" data-field="reviewer_username" value="${esc(rev.username || '')}" placeholder="GitLab 用户名">
+          </div>
+          <input type="text" class="mono" data-field="reviewer_feishu" value="${esc(rev.feishu_open_id || '')}" placeholder="飞书 Open ID (ou_...，可选)">
+        </div>
+      </div>
+    `;
+    card.querySelectorAll('[data-pick-member]').forEach(sel => {
+      sel.addEventListener('change', () => {
+        if (!sel.value) return;
+        const [uid, uname] = sel.value.split('|');
+        const role = sel.dataset.pickMember;
+        card.querySelector(`[data-field="${role}_id"]`).value = uid;
+        card.querySelector(`[data-field="${role}_username"]`).value = uname;
+      });
+    });
+    const rmBtn = card.querySelector('[data-remove-mod]');
+    if (rmBtn) {
+      rmBtn.addEventListener('click', () => {
+        state.matrixModules = collectModulesFromUI();
+        state.matrixModules.splice(idx, 1);
+        renderModuleMatrix();
+      });
+    }
+    wrap.appendChild(card);
+  });
+}
+
+function collectModulesFromUI() {
+  const cards = document.querySelectorAll('#module-matrix-list .module-card');
+  const out = [];
+  cards.forEach(card => {
+    const val = f => (card.querySelector(`[data-field="${f}"]`)?.value || '').trim();
+    const prefixes = val('path_prefixes').split(/[,，\n]+/).map(s => s.trim()).filter(Boolean);
+    const keywords = val('keywords').split(/[,，;；\n]+/).map(s => s.trim()).filter(Boolean);
+    const makePerson = role => {
+      const idNum = Number(val(`${role}_id`));
+      const uname = val(`${role}_username`);
+      const fid = val(`${role}_feishu`);
+      if (!idNum && !uname && !fid) return null;
+      return {
+        id: idNum > 0 ? idNum : null,
+        username: uname,
+        name: uname,
+        feishu_open_id: fid,
+      };
+    };
+    out.push({
+      key: val('key') || 'default',
+      name: val('name') || val('key') || '默认模块',
+      path_prefixes: prefixes.length ? prefixes : ['.'],
+      keywords,
+      owner: makePerson('owner'),
+      reviewer: makePerson('reviewer'),
+      is_default: Boolean(card.querySelector('[data-field="is_default"]')?.checked),
+    });
+  });
+  return out;
+}
+
+async function loadProjectModules() {
+  const sel = $('matrix-project-select');
+  const pid = sel?.value;
+  if (!pid) {
+    state.matrixModules = [];
+    state.matrixMembers = [];
+    renderModuleMatrix();
+    return;
+  }
+  try {
+    const d = await apiGet(`/api/product/projects/${encodeURIComponent(pid)}/modules`);
+    state.matrixModules = d.modules || [];
+    state.matrixMembers = d.gitlab_members || [];
+    renderModuleMatrix();
+  } catch (e) {
+    showToast('加载模块责任矩阵失败: ' + e.message, true);
+  }
+}
+
+$('matrix-project-select').addEventListener('change', loadProjectModules);
+
+$('btn-add-module').addEventListener('click', () => {
+  state.matrixModules = collectModulesFromUI();
+  const n = state.matrixModules.length + 1;
+  state.matrixModules.push({
+    key: `module_${n}`,
+    name: `业务模块 ${n}`,
+    path_prefixes: ['src/'],
+    keywords: [],
+    owner: null,
+    reviewer: null,
+    is_default: state.matrixModules.length === 0,
+  });
+  renderModuleMatrix();
+});
+
+$('btn-save-modules').addEventListener('click', async () => {
+  const pid = $('matrix-project-select').value;
+  if (!pid) {
+    showToast('请先选择目标项目', true);
+    return;
+  }
+  const modules = collectModulesFromUI();
+  if (!modules.length) {
+    showToast('请至少保留 1 个模块', true);
+    return;
+  }
+  try {
+    const res = await apiPost(`/api/product/projects/${encodeURIComponent(pid)}/modules`, {
+      modules,
+      reason: '通过管理后台更新模块与负责人责任矩阵',
+    });
+    showToast(res.message || '模块责任矩阵已保存');
+    state.matrixModules = res.modules || modules;
+    renderModuleMatrix();
+    loadOverview();
+  } catch (e) {
+    showToast('保存责任矩阵失败: ' + e.message, true);
+  }
+});
+
+$('btn-run-route-sim').addEventListener('click', async () => {
+  const pid = $('matrix-project-select').value;
+  if (!pid) {
+    showToast('请先选择目标项目', true);
+    return;
+  }
+  const out = $('route-sim-output');
+  out.hidden = false;
+  out.innerHTML = '<div class="pill pill-info">正在计算模块匹配结果...</div>';
+  try {
+    const rawPaths = ($('sim-changed-paths').value || '').split(/[,，\n]+/).map(s => s.trim()).filter(Boolean);
+    const res = await apiPost(`/api/product/projects/${encodeURIComponent(pid)}/route-preview`, {
+      title: ($('sim-issue-title').value || '').trim(),
+      description: '',
+      changed_paths: rawPaths,
+      modules_override: collectModulesFromUI(),
+    });
+    const stageLabels = {
+      changed_paths: '改动文件路径精准匹配',
+      issue_text: '问题关键词/目录语义匹配',
+      default_module: '默认兜底模块',
+      fallback: '全局兜底负责人',
+    };
+    const modsHtml = (res.matched_modules || []).map(m => `
+      <div style="margin-bottom:6px;">
+        <span class="pill pill-info pill-nodot">${esc(m.name)} (${esc(m.key)})</span>
+        <span style="font-size:12px;color:var(--ink-secondary);margin-left:6px;">${esc((m.reasons || []).join('；'))}</span>
+      </div>
+    `).join('');
+    const ownersTxt = (res.owners || []).map(p => `@${esc(p.username || ('UID:' + p.id))}${p.feishu_open_id ? ' (' + esc(p.feishu_open_id) + ')' : ''}`).join('、') || '未配置';
+    const revsTxt = (res.reviewers || []).map(p => `@${esc(p.username || ('UID:' + p.id))}`).join('、') || '未配置';
+    out.innerHTML = `
+      <div class="route-result-box">
+        <div style="margin-bottom:8px;">
+          <span class="pill pill-ok">${esc(stageLabels[res.stage] || res.stage)}</span>
+        </div>
+        ${modsHtml}
+        <div class="proj-meta" style="margin-top:8px;border-top:1px solid #d6e4ff;padding-top:8px;">
+          <div>自动指派负责人 (MR Assignee): <strong>${ownersTxt}</strong> <span class="mono">(IDs: ${esc(JSON.stringify(res.assignee_ids))})</span></div>
+          <div>自动指派审核人 (MR Reviewer): <strong>${revsTxt}</strong> <span class="mono">(IDs: ${esc(JSON.stringify(res.reviewer_ids))})</span></div>
+        </div>
+      </div>
+    `;
+  } catch (e) {
+    out.innerHTML = `<div class="pill pill-err">${esc(e.message)}</div>`;
+  }
 });
 
 // ---------------- Tab 4: Project Registration Wizard ----------------
@@ -1162,7 +1427,7 @@ async function loadSettings() {
     state.managedProduct = Boolean(d.managed_product);
     $('settings-managed-visual').hidden = !state.managedProduct;
     $('managed-feishu-toggle-row').hidden = !state.managedProduct;
-    $('settings-check').hidden = !state.managedProduct;
+    $('settings-check').hidden = false;
 
     const form = $('settings-form');
     for (const [k, v] of Object.entries(d.settings || {})) {
@@ -1174,6 +1439,9 @@ async function loadSettings() {
     const sr = d.structured_runtime || {};
     $('toggle-feishu-intake').checked = Boolean(sr.feishu_intake_enabled);
     $('toggle-resident-enabled').checked = Boolean(sr.resident_enabled);
+    if ($('toggle-resident-any-member')) {
+      $('toggle-resident-any-member').checked = Boolean(sr.resident_allow_any_bound_member);
+    }
     $('input-resident-creator-id').value = sr.resident_creator_id || '';
     $('input-resident-creator-name').value = sr.resident_creator_name || '';
 
@@ -1194,6 +1462,9 @@ $('settings-form').addEventListener('submit', async e => {
   if (state.managedProduct) {
     payload.feishu_intake_enabled = $('toggle-feishu-intake').checked;
     payload.resident_enabled = $('toggle-resident-enabled').checked;
+    if ($('toggle-resident-any-member')) {
+      payload.resident_allow_any_bound_member = $('toggle-resident-any-member').checked;
+    }
     const cid = Number($('input-resident-creator-id').value);
     if (cid > 0) payload.resident_creator_id = cid;
     const cname = $('input-resident-creator-name').value.trim();
@@ -1214,7 +1485,7 @@ $('settings-form').addEventListener('submit', async e => {
 $('settings-check').addEventListener('click', async () => {
   const status = $('settings-check-status');
   const banner = $('settings-check-banner');
-  status.textContent = '正在检测 GitLab 与 Jenkins 连通性...';
+  status.textContent = '正在检测 GitLab、Jenkins 与 AI 模型连通性...';
   try {
     const result = await apiPost('/api/product/settings/check', {});
     const renderCode = code => {
@@ -1226,8 +1497,9 @@ $('settings-check').addEventListener('click', async () => {
     banner.innerHTML = `
       <div class="summary-cell"><div class="k">GitLab 连通性</div><div class="v">${renderCode(result.gitlab)}</div></div>
       <div class="summary-cell"><div class="k">Jenkins 连通性</div><div class="v">${renderCode(result.jenkins)}</div></div>
+      <div class="summary-cell"><div class="k">AI 大模型接口 (/models)</div><div class="v">${renderCode(result.model)}</div></div>
     `;
-    status.textContent = '连通性检测已完成';
+    status.textContent = '三方平台与模型连通性检测已完成';
   } catch (err) {
     status.textContent = err.message;
     showToast(err.message, true);

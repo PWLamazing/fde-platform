@@ -24,7 +24,7 @@ from .supervisor_service import process_lock
 from .verified_mr import GuardedPublicationWorkflow
 
 
-def current_authorization(journal, http, pool, request, *, creator_id=34, creator_name='pwl'):
+def current_authorization(journal, http, pool, request, *, creator_id=34, creator_name='pwl', allow_any_bound_member=False):
     from .resident_policy import PROVENANCE, PREFIX
     if not journal.is_current(request):
         return False
@@ -32,8 +32,12 @@ def current_authorization(journal, http, pool, request, *, creator_id=34, creato
         row = conn.execute('SELECT p.project_id,p.source,p.title,p.description,p.creator_id,p.creator_name,p.policy,l.grant_data '
             'FROM intake_execution_links l JOIN tasks p ON p.id=l.parent_id WHERE l.task_id=%s',
             (request.task_id,)).fetchone()
-    if (not row or row['source'] != 'feishu-intake' or row['creator_id'] != creator_id
-            or row['creator_name'] != creator_name or not row['title'].startswith(PREFIX)
+    creator_ok = (
+        (allow_any_bound_member and isinstance(row['creator_id'], int) and row['creator_id'] > 0 and bool(row['creator_name']))
+        or (row['creator_id'] == creator_id and row['creator_name'] == creator_name)
+    ) if row else False
+    if (not row or row['source'] != 'feishu-intake' or not creator_ok
+            or not row['title'].startswith(PREFIX)
             or row['grant_data'].get('provenance') != PROVENANCE):
         return False
     resource = row['grant_data']['resource']
@@ -113,7 +117,8 @@ def publish(cfg, pool, job, capability, *, recovery_operation_id=None, mr_recove
         default_branch=policy['default_branch'], writes_enabled=True)
     def current(r):
         return current_authorization(journal, http, pool, r, creator_id=cfg.get('creator_id', 34),
-                                     creator_name=cfg.get('creator_name', 'pwl'))
+                                     creator_name=cfg.get('creator_name', 'pwl'),
+                                     allow_any_bound_member=bool(cfg.get('allow_any_bound_member', False)))
     publisher.authorize = http.authorize = current
     try:
         http.preflight_publication(expected_user_id=project['publication_user_id'], project_bot=True)
@@ -127,13 +132,43 @@ def publish(cfg, pool, job, capability, *, recovery_operation_id=None, mr_recove
             from .mr_recovery import recover_mr_once
             recover_mr_once(journal=journal, http=http, request=request, operation_id=mr_recovery_operation_id,
                             rejection=(cfg.get('mr_recovery_rejections') or {}).get(job))
+        changed_paths = [c.path for c in plan.changes]
         result = GuardedPublicationWorkflow(journal=journal, publisher=publisher, http=http,
-            claimed_paths=[c.path for c in plan.changes]).execute(request)
+            claimed_paths=changed_paths).execute(request)
         remote, _ = http._request('GET', '/merge_requests/'+str(result.iid))
         if (result.state != 'opened' or not result.url or remote.get('draft') is not True
                 or not str(remote.get('title', '')).startswith('Draft:')):
             raise TaskRevoked('Draft MR confirmation unavailable')
-        return {'result': asdict(result)}
+
+        # Auto-assign matched module owners & reviewers based on actual changed file paths
+        routing_info = None
+        try:
+            from .module_router import resolve_mr_assignment
+            with pool.connection() as conn:
+                parent_row = conn.execute(
+                    'SELECT p.title, p.description, p.policy FROM intake_execution_links l '
+                    'JOIN tasks p ON p.id=l.parent_id WHERE l.task_id=%s',
+                    (request.task_id,),
+                ).fetchone()
+            if parent_row:
+                p_policy = parent_row.get('policy') or {}
+                assignment = resolve_mr_assignment(
+                    p_policy.get('modules', []),
+                    changed_paths=changed_paths,
+                    title=parent_row.get('title') or '',
+                    description=parent_row.get('description') or '',
+                    fallback_owner={'id': cfg.get('creator_id'), 'username': cfg.get('creator_name')} if cfg.get('creator_id') else None,
+                )
+                mr_assign = http.assign_merge_request(
+                    result.iid,
+                    assignee_ids=assignment['assignee_ids'],
+                    reviewer_ids=assignment['reviewer_ids'],
+                    routing_note=assignment['summary_markdown'],
+                )
+                routing_info = {**assignment, 'gitlab_assignment': mr_assign}
+        except Exception:
+            routing_info = None
+        return {'result': asdict(result), 'routing': routing_info}
     finally:
         http.close()
 

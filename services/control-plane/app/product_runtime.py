@@ -105,6 +105,9 @@ def defaults():
         "feishu_allowed_chats": "",
         "feishu_allowed_users": "",
         "model_base_url": "https://api.openai.com/v1",
+        "model_name": "gpt-4o",
+        "model_reasoning_effort": "",
+        "model_api_style": "auto",
     }
 
 
@@ -218,14 +221,19 @@ def render(settings):
     resident = execution.get("gateway", {}).get("resident", {"enabled": False})
     if not isinstance(resident, dict):
         raise ValueError("gateway.resident 必须为 JSON 对象")
+    model_name = str(settings.get("model_name") or "").strip()
+    model_effort = str(settings.get("model_reasoning_effort") or "").strip()
+    model_api_style = str(settings.get("model_api_style") or "auto").strip().lower()
+    if model_api_style not in {"auto", "chat_completions", "responses"}:
+        raise ValueError("模型接口协议仅支持 auto、chat_completions 或 responses")
     if (resident.get("enabled") or any(execution.get(role, {}).get("enabled") for role in EXECUTION_ROLES)):
         if not (resident.get("enabled") is True and access_token
-                and settings.get("model_api_key") and settings.get("model_name") == "gpt-6.1-sol"
-                and settings.get("model_reasoning_effort") == "xhigh"
-                and urlsplit(settings["model_base_url"]).scheme == "https"):
-            raise ValueError("启用执行前须配置已登记的 Resident 策略、GitLab 凭据及固定模型的 HTTPS 接口")
-        if not isinstance(resident.get("creator_id"), int) or not resident.get("creator_name"):
-            raise ValueError("已启用的 Resident 策略须指定提报者的 GitLab ID 和用户名")
+                and settings.get("model_api_key") and model_name
+                and urlsplit(settings["model_base_url"]).scheme in {"https", "http"}):
+            raise ValueError("启用执行前须配置 GitLab 只读凭据、大模型接口地址、模型名称与 API Key")
+        allow_any_member = resident.get("allow_any_bound_member") is True
+        if not allow_any_member and (not isinstance(resident.get("creator_id"), int) or not resident.get("creator_name")):
+            raise ValueError("已启用的 Resident 策略须指定默认兜底负责人（GitLab 用户 ID 和用户名），或开启多成员绑定放行")
     feishu_enabled = relay.get("feishu_intake_enabled") is True
     feishu_bridge = {"enabled": False}
     if feishu_enabled:
@@ -274,7 +282,13 @@ def render(settings):
         "gateway_origin": "http://fde-resident-gateway:8000", "gateway_host": "127.0.0.1:18094",
         "supervisor_origin": "http://fde-resident-supervisor:8000", "broker_origin": "http://fde-resident-broker:8000",
         "worker_id": "resident-worker", "worker_token": worker_token, "resident_token": resident_token,
-        "model_http": {"base_url": settings["model_base_url"], "key": settings.get("model_api_key", "")},
+        "model_http": {
+            "base_url": settings["model_base_url"],
+            "key": settings.get("model_api_key", ""),
+            "model": model_name,
+            "reasoning_effort": model_effort,
+            "api_style": model_api_style,
+        },
     }
     supervisor = {
         "test_image": "sha256:" + "0" * 64, **execution.get("supervisor", {}),
@@ -289,6 +303,7 @@ def render(settings):
         "supervisor_state": "/var/lib/fde-supervisor", "broker_auth": broker_auth,
         "gitlab_origin": gitlab, "gitlab_public_origin": public, "gitlab_token": access_token,
         "creator_id": resident.get("creator_id", 0), "creator_name": resident.get("creator_name", ""),
+        "allow_any_bound_member": bool(resident.get("allow_any_bound_member", False)),
         "database": {k.removeprefix("db_"): v for k, v in database["broker"].items() if k != "db_name"},
     }
     broker["database"]["dbname"] = database["broker"]["db_name"]

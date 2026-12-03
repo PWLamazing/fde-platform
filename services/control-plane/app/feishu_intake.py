@@ -390,12 +390,20 @@ class PostgresIntake:
                 return {'task_id':str(previous['task_id']),'replayed':True,'mode':'intake-only','execution_started':False}
             task_id=uuid4()
             origin={k:getattr(message,k) for k in ('app_id','message_id','chat_id','sender_open_id','root_id','thread_id','created_at_ms')}
-            policy={**revision['config'],'version':revision['version'],'module_key':current['module_key'],
+            from .module_router import resolve_mr_assignment
+            routing=resolve_mr_assignment(revision['config'].get('modules',[]),title=title,description=description)
+            matched_keys={m['key'] for m in revision['config']['modules']}
+            selected_module=routing['primary_module_key'] if routing['stage']=='issue_text' and routing['primary_module_key'] in matched_keys else current['module_key']
+            policy={**revision['config'],'version':revision['version'],'module_key':selected_module,
                 # `project_id` is the internal FDE registry key; GitLab uses
                 # the external project id stored in the selected revision.
                 'gitlab_project_id':revision['config']['gitlab_project_id'],
                     'mode':'feishu-intake-only','external_execution':False,
                     'feishu_binding_key':key,'feishu_binding_version':current['version'],
+                    'routed_modules':routing['matched_modules'],
+                    'routed_owners':routing['owners'],
+                    'routed_reviewers':routing['reviewers'],
+                    'routed_feishu_mentions':routing['feishu_mentions'],
                     'origin':origin}
             conn.execute("INSERT INTO tasks(id,project_id,creator_id,creator_name,title,description,state,base_sha,source,policy) VALUES(%s,%s,%s,%s,%s,%s,'new',%s,'feishu-intake',%s)",
                 (task_id,project_id,current['gitlab_user_id'],current['gitlab_username'],title,description,baseline,Jsonb(policy)))
@@ -403,9 +411,10 @@ class PostgresIntake:
                 (message_key,semantic_digest,key,current['version'],control['generation'],task_id,message.created_at_ms))
             conn.execute('INSERT INTO feishu_event_ids(event_key,message_key) VALUES(%s,%s)',(event_key,message_key))
             conn.execute("INSERT INTO task_events(task_id,event_key,payload_hash,actor_id,actor_name,action,new_state,version,data) VALUES(%s,%s,%s,%s,%s,'feishu.create','new',1,%s)",
-                (task_id,'feishu-'+message_key,semantic_digest,current['gitlab_user_id'],current['gitlab_username'],Jsonb({'source':'feishu-intake','message_key':message_key,'execution_started':False})))
+                (task_id,'feishu-'+message_key,semantic_digest,current['gitlab_user_id'],current['gitlab_username'],Jsonb({'source':'feishu-intake','message_key':message_key,'execution_started':False,'module_key':selected_module})))
             self._audit(conn,current,project_id,'created',task_id,message_key)
-            return {'task_id':str(task_id),'replayed':False,'mode':'intake-only','execution_started':False}
+            return {'task_id':str(task_id),'replayed':False,'mode':'intake-only','execution_started':False,
+                    'module_key':selected_module,'routed_owners':routing['owners'],'routed_reviewers':routing['reviewers']}
 
     @staticmethod
     def _binding(binding,relay,message):

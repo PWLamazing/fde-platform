@@ -2,6 +2,8 @@
 
 **面向研发团队的单机全容器化 AI 协同工程平台：飞书群内提报缺陷 → AI 隔离容器生成修复 → 独立无网络容器测试与加密签名 → 自动提交唯一 GitLab Draft MR → 人工审核合入 → Jenkins 受控审批发布，全链路留痕可审计。**
 
+> 📘 **详细图文配置手册**（逐个输入框作用 + GitLab/Jenkins/飞书/大模型参数获取路径 + 实机标注截图）：请参阅 [docs/OPERATION_MANUAL.md](docs/OPERATION_MANUAL.md)
+
 ---
 
 ## 核心特性

@@ -947,7 +947,7 @@ def product_list_feishu_bindings():
         SELECT b.binding_key, b.version, b.enabled, b.relay_id, b.expected_bot_open_id,
                b.project_id, p.path AS project_path, p.label AS project_label,
                b.module_key, b.gitlab_user_id, b.gitlab_username, b.reason,
-               b.created_at, b.updated_at
+               b.updated_at
         FROM feishu_bindings b
         LEFT JOIN projects p ON p.id = b.project_id
         ORDER BY b.updated_at DESC, b.project_id

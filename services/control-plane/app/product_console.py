@@ -1083,7 +1083,7 @@ class SystemSettingsModel(BaseModel):
 
 SECRET_SETTINGS = (
     "gitlab_read_token", "gitlab_oauth_client_secret", "jenkins_api_token",
-    "feishu_app_secret", "model_api_key", "feishu_runtime_json", "resident_runtime_json",
+    "feishu_app_secret", "model_api_key",
 )
 
 
@@ -1113,6 +1113,16 @@ def product_get_settings():
         has_val = bool(raw.get(sf)) or (sf == "gitlab_read_token" and bool(_load_broker_token()))
         configured_secrets[sf] = has_val
         masked[sf] = "********" if has_val else ""
+
+    for jf in ("feishu_runtime_json", "resident_runtime_json", "knowledge_projects_json"):
+        raw_j = str(raw.get(jf) or "").strip()
+        if raw_j:
+            try:
+                masked[jf] = json.dumps(json.loads(raw_j), ensure_ascii=False, indent=2)
+            except Exception:
+                masked[jf] = raw_j
+        else:
+            masked[jf] = ""
 
     # Read generated public SSH keys so the user can copy them directly from the Web UI
     secret_dir = SETTINGS_FILE.parent
@@ -1304,7 +1314,7 @@ def product_save_settings(body: SystemSettingsModel):
         except Exception:
             f_obj = {}
         f_obj["feishu_intake_enabled"] = bool(feishu_intake_enabled)
-        incoming["feishu_runtime_json"] = json.dumps(f_obj, ensure_ascii=False)
+        incoming["feishu_runtime_json"] = json.dumps(f_obj, ensure_ascii=False, indent=2)
 
     if any(v is not None for v in (resident_enabled, resident_allow_any_bound_member, resident_creator_id, resident_creator_name)):
         try:
@@ -1336,10 +1346,10 @@ def product_save_settings(body: SystemSettingsModel):
             res_cfg["creator_id"] = int(resident_creator_id)
         if resident_creator_name is not None and resident_creator_name.strip():
             res_cfg["creator_name"] = resident_creator_name.strip()
-        incoming["resident_runtime_json"] = json.dumps(r_obj, ensure_ascii=False)
+        incoming["resident_runtime_json"] = json.dumps(r_obj, ensure_ascii=False, indent=2)
 
     if knowledge_projects is not None:
-        incoming["knowledge_projects_json"] = json.dumps(knowledge_projects, ensure_ascii=False)
+        incoming["knowledge_projects_json"] = json.dumps(knowledge_projects, ensure_ascii=False, indent=2)
 
     for helper_key in ("feishu_intake_enabled", "resident_enabled", "resident_allow_any_bound_member", "resident_creator_id", "resident_creator_name", "knowledge_projects"):
         incoming.pop(helper_key, None)

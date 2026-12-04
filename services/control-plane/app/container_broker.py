@@ -61,15 +61,20 @@ def publication_project(cfg, writable, policy):
             or project.get('default_branch') != policy['default_branch']):
         raise TaskRevoked('dedicated Draft MR credential or project policy is not configured')
     identities, tokens, users = set(), set(), set()
+    shared_role_identity = os.path.normpath(cfg['identity']) if (
+        cfg.get('allow_shared_role_identity') is True and isinstance(cfg.get('identity'), str) and cfg.get('identity')
+    ) else None
     for settings in writable.values():
-        identity = settings.get('identity', cfg.get('identity') if len(writable) == 1 else None)
+        fallback_identity = cfg.get('identity') if (len(writable) == 1 or shared_role_identity) else None
+        identity = settings.get('identity', fallback_identity)
         token = settings['publication_token']
         user = settings.get('publication_user_id')
         if (not isinstance(identity, str) or not identity or not isinstance(token, str)
                 or token == cfg['gitlab_token'] or type(user) is not int or user <= 0):
             raise TaskRevoked('dedicated Draft MR API and SSH credentials required for each writable project')
         identity = os.path.normpath(identity)
-        if identity in identities or token in tokens or user in users:
+        identity_reused = identity in identities and identity != shared_role_identity
+        if identity_reused or token in tokens or user in users:
             raise TaskRevoked('Draft MR publication credentials must not be shared between projects')
         identities.add(identity)
         tokens.add(token)

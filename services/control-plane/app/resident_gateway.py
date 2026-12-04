@@ -61,6 +61,17 @@ def resource_config(cfg, project_id, parent_policy=None, default_image=''):
     if not base.get('image_digest'):
         base['image_digest'] = pol.get('image_digest') or default_image
     base.setdefault('revision', int(pol.get('version') or 1))
+    mod_key = pol.get('module_key')
+    mods = pol.get('modules') if isinstance(pol.get('modules'), list) else []
+    if mod_key and mods:
+        matched_mod = next((m for m in mods if isinstance(m, dict) and m.get('key') == mod_key), None)
+        if matched_mod:
+            owner_id = (matched_mod.get('owner') or {}).get('id')
+            reviewer_id = (matched_mod.get('reviewer') or {}).get('id')
+            if isinstance(owner_id, int) and owner_id > 0:
+                base['owner_id'] = owner_id
+            if isinstance(reviewer_id, int) and reviewer_id > 0:
+                base['reviewer_id'] = reviewer_id
     return base
 
 

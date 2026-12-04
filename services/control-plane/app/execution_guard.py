@@ -156,6 +156,30 @@ def check_resource_context(policy, snapshot, worker_id):
                                                for path in policy.allowed_paths))):
         raise TaskRevoked('resource settings differ from captured project execution settings')
     prefix = module.get('path_prefix')
-    if not isinstance(prefix, str) or (prefix != '.' and any(
-            not path.startswith(prefix + '/') for path in policy.allowed_paths)):
+    if not isinstance(prefix, str):
+        raise TaskRevoked('resource grant exceeds assigned module')
+    all_modules = [m for m in snapshot.get('modules', []) if isinstance(m, dict)]
+    prefixes = []
+    if len(all_modules) > 1:
+        for m in all_modules:
+            if isinstance(m.get('path_prefixes'), list) and m['path_prefixes']:
+                prefixes.extend(p for p in m['path_prefixes'] if isinstance(p, str))
+            elif isinstance(m.get('path_prefix'), str):
+                prefixes.append(m['path_prefix'])
+    else:
+        if isinstance(module.get('path_prefixes'), list) and module['path_prefixes']:
+            prefixes.extend(p for p in module['path_prefixes'] if isinstance(p, str))
+        else:
+            prefixes.append(prefix)
+
+    def _within_prefixes(path):
+        if '.' in prefixes or path == 'tests/' or path.startswith('tests/'):
+            return True
+        for p in prefixes:
+            clean = p.rstrip('/')
+            if path == clean or path == p or path.startswith(clean + '/'):
+                return True
+        return False
+
+    if any(not _within_prefixes(path) for path in policy.allowed_paths):
         raise TaskRevoked('resource grant exceeds assigned module')

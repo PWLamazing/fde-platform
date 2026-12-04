@@ -22,16 +22,19 @@ GRANT USAGE ON SEQUENCE audit_logs_id_seq, task_events_id_seq TO fde_feishu_inta
 GRANT EXECUTE ON FUNCTION feishu_lock_control(), feishu_lock_binding(text), feishu_lock_config() TO fde_feishu_intake;
 
 GRANT SELECT ON execution_component_versions, control_settings, projects, tasks, task_events,
-    executions, worker_leases, intake_execution_links, feishu_bindings, project_config_heads,
-    project_config_revisions, supervisor_bindings, external_actions TO fde_execution;
+    executions, worker_leases, intake_execution_links, feishu_bindings, feishu_receipts,
+    project_config_heads, project_config_revisions, supervisor_bindings, external_actions TO fde_execution;
 GRANT INSERT, UPDATE ON tasks, executions, worker_leases TO fde_execution;
 GRANT UPDATE (generation) ON control_settings TO fde_execution;
 GRANT INSERT ON intake_execution_links, supervisor_bindings, task_events, audit_logs TO fde_execution;
 GRANT USAGE ON SEQUENCE audit_logs_id_seq, task_events_id_seq TO fde_execution;
+GRANT EXECUTE ON FUNCTION feishu_lock_binding(text) TO fde_execution;
 
 GRANT SELECT ON projects, control_settings, project_config_heads, project_config_revisions, tasks,
     executions, worker_leases, supervisor_bindings, intake_execution_links, feishu_bindings,
     external_actions, external_action_events TO fde_publication;
+GRANT UPDATE (generation) ON control_settings TO fde_publication;
 GRANT INSERT ON audit_logs, external_actions, external_action_events TO fde_publication;
 GRANT UPDATE(phase, result, updated_at) ON external_actions TO fde_publication;
 GRANT USAGE ON SEQUENCE audit_logs_id_seq, external_action_events_id_seq TO fde_publication;
+GRANT EXECUTE ON FUNCTION feishu_lock_binding(text) TO fde_publication;

@@ -323,6 +323,26 @@ def render(settings):
             if not isinstance(cfg["git_source"], dict):
                 raise ValueError(f"{role}.git_source 必须为 JSON 对象")
             cfg["git_source"]["identity"] = paths[role]
+        if role in ("worker", "supervisor") and "git_sources" in cfg:
+            if not isinstance(cfg["git_sources"], dict):
+                raise ValueError(f"{role}.git_sources 必须为 JSON 对象")
+            used_role_identity = False
+            for pid, entry in cfg["git_sources"].items():
+                if isinstance(entry, dict) and not entry.get("identity"):
+                    entry["identity"] = paths[role]
+                    used_role_identity = True
+            if used_role_identity:
+                cfg["allow_shared_role_identity"] = True
+        if role == "broker" and "projects" in cfg:
+            if not isinstance(cfg["projects"], dict):
+                raise ValueError("broker.projects 必须为 JSON 对象")
+            used_role_identity = False
+            for pid, entry in cfg["projects"].items():
+                if isinstance(entry, dict) and not entry.get("identity"):
+                    entry["identity"] = paths[role]
+                    used_role_identity = True
+            if used_role_identity:
+                cfg["allow_shared_role_identity"] = True
     configs = {
         "control": control,
         "console": {**database["console"]},

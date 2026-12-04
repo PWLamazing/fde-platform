@@ -122,7 +122,8 @@ def project_git_source(cfg, project_id, *, repository=None, branch=None):
         raise ValueError('configured Git source differs from project branch')
     if any(not isinstance(source.get(key), str) or not source[key] for key in ('identity', 'known_hosts')):
         raise ValueError('project Git identity and host verification are required')
-    if sources is not None and any(
+    shared_role_ok = bool(cfg.get('allow_shared_role_identity')) and source['identity'] == cfg.get('identity')
+    if not shared_role_ok and sources is not None and any(
         key != str(project_id) and isinstance(other, dict) and other.get('identity') == source['identity']
         for key, other in sources.items()
     ):

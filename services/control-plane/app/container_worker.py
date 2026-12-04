@@ -181,7 +181,11 @@ class Worker:
             # a transient poll failure is safe to retry on the next interval.
             return False
         if not queue: return False
-        parent = queue[0]; job = jobs/UUID(parent['id']).hex; job.mkdir()
+        parent = queue[0]
+        project = self.project(parent)
+        project_git_source(self.cfg, project['gitlab_project_id'],
+            repository=project['repository'], branch=project['default_branch'])
+        job = jobs/UUID(parent['id']).hex; job.mkdir()
         return self.run_parent(parent, job)
 
     def reconcile_admission(self, parent_id):

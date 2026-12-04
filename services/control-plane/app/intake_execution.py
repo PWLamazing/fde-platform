@@ -11,6 +11,24 @@ from .gitlab_mr import TaskRevoked
 SOURCE = 'feishu-linked-execution'
 
 
+def _resolve_binding_module(modules, binding_module_key, parent_module_key=None):
+    items = [m for m in (modules or []) if isinstance(m, dict)]
+    exact = next((m for m in items if m.get('key') == binding_module_key), None)
+    if exact is not None:
+        return exact
+    if binding_module_key == 'default':
+        if parent_module_key:
+            matched = next((m for m in items if m.get('key') == parent_module_key), None)
+            if matched is not None:
+                return matched
+        default_mod = next((m for m in items if m.get('is_default') is True), None)
+        if default_mod is not None:
+            return default_mod
+        if items:
+            return items[0]
+    return None
+
+
 def check_link(conn, task):
     if task['source'] != SOURCE:
         return
@@ -21,12 +39,22 @@ def check_link(conn, task):
     binding = conn.execute('SELECT * FROM feishu_lock_binding(%s)', (link['binding_key'],)).fetchone()
     control = conn.execute('SELECT * FROM control_settings WHERE id=1').fetchone()
     head = conn.execute('SELECT version FROM project_config_heads WHERE project_id=%s',(task['project_id'],)).fetchone()
+    binding_module_ok = False
+    if binding:
+        task_mod = task['policy'].get('module_key')
+        if binding['module_key'] == task_mod:
+            binding_module_ok = True
+        elif binding['module_key'] == 'default' and task_mod:
+            binding_module_ok = (
+                task_mod == parent['policy'].get('module_key')
+                and any(isinstance(m, dict) and m.get('key') == task_mod for m in (task['policy'].get('modules') or []))
+            )
     if (not parent or parent['source'] != 'feishu-intake' or parent['state'] != 'new'
             or parent['execution_id'] is not None or parent['version'] != link['parent_version']
             or not binding or not binding['enabled'] or binding['version'] != link['binding_version']
             or binding['gitlab_user_id'] != parent['creator_id']
             or binding['gitlab_username'] != parent['creator_name']
-            or binding['module_key'] != task['policy'].get('module_key')
+            or not binding_module_ok
             or not control or control['frozen'] or control['generation'] != link['control_generation']
             or not head or head['version'] != link['config_version']
             or task['policy'].get('version') != link['config_version']
@@ -79,7 +107,7 @@ class IntakeExecution:
             revision = conn.execute('SELECT config FROM project_config_revisions WHERE project_id=%s AND version=%s',(project_id,head['version'])).fetchone()['config']
             locked = conn.execute('SELECT * FROM tasks WHERE id=%s FOR SHARE',(parent_id,)).fetchone()
             receipt = conn.execute('SELECT * FROM feishu_receipts WHERE task_id=%s',(parent_id,)).fetchone()
-            module = next((m for m in revision['modules'] if m['key']==before['module_key']),None)
+            module = _resolve_binding_module(revision['modules'], before['module_key'], parent['policy'].get('module_key'))
             if (not control or control['frozen'] or current != before or not current['enabled']
                     or current['gitlab_user_id'] != parent['creator_id']
                     or current['gitlab_username'] != parent['creator_name'] or locked != parent
@@ -106,7 +134,7 @@ class IntakeExecution:
                 check_link(conn,task)
                 return {'task_id':str(task['id']),'parent_id':str(parent_id),'replayed':True}
             child=uuid4()
-            policy={**revision,'version':head['version'],'module_key':current['module_key'],
+            policy={**revision,'version':head['version'],'module_key':module['key'],
                     'mode':('resident-model-repair' if generation_mode == 'resident' else 'controlled-supplied-patch'),'external_execution':True,
                     'parent_intake_id':str(parent_id),'execution_grant_digest':canonical_digest(grant)}
             from .execution_guard import check_resource_context

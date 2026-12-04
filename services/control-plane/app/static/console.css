@@ -1210,6 +1210,92 @@ details.dev-drawer summary {
   color: var(--ink-primary);
 }
 
+/* ---------------- Step-based Project & Module Management ---------------- */
+.step-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--lark-blue-soft);
+  color: var(--lark-blue);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.managed-proj-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 12px;
+}
+
+.managed-proj-card {
+  border: 1px solid var(--border-card);
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: #fff;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  transition: border-color 0.14s, box-shadow 0.14s, background 0.14s;
+}
+.managed-proj-card:hover {
+  border-color: #adc6ff;
+  box-shadow: 0 2px 8px rgba(51, 112, 255, 0.08);
+}
+.managed-proj-card.active {
+  border-color: var(--lark-blue);
+  background: #f7faff;
+  box-shadow: 0 0 0 2px rgba(51, 112, 255, 0.14);
+}
+.managed-proj-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+.path-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-card);
+  font-family: Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--ink-primary);
+}
+.new-project-drawer {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px dashed var(--border-line);
+}
+.matrix-context-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  border-radius: 8px;
+  background: #f5f8ff;
+  border: 1px solid #d6e4ff;
+  font-size: 12.5px;
+}
+.mode-badge-shared {
+  background: #e6fffb;
+  color: #08979c;
+  border: 1px solid #87e8de;
+}
+.mode-badge-exclusive {
+  background: #f0f5ff;
+  color: #2f54eb;
+  border: 1px solid #adc6ff;
+}
+
 @media (max-width: 1200px) {
   .onboarding-steps { grid-template-columns: repeat(2, 1fr); }
   .kpi-grid, .pipeline-steps, .kanban-grid { grid-template-columns: repeat(2, 1fr); }

@@ -300,6 +300,60 @@ def test_module_ownership_matrix_and_route_preview():
     assert resp.json()["primary_module_key"] == "auth"
     assert resp.json()["assignee_ids"] == [12]
 
+    # Shared vs Exclusive ownership modes with actor
+    mixed_modules = [
+        {
+            "key": "common",
+            "name": "公共组件",
+            "ownership_mode": "shared",
+            "path_prefixes": ["src/common/", "utils.py"],
+            "keywords": ["公共", "工具"],
+            "owner": {"id": 42, "username": "dev_a"},
+            "reviewer": {"id": 41, "username": "fde_reviewer_front"},
+        },
+        {
+            "key": "auth",
+            "name": "登录模块",
+            "ownership_mode": "exclusive",
+            "path_prefixes": ["login.py"],
+            "keywords": ["登录"],
+            "owner": {"id": 42, "username": "dev_a"},
+            "reviewer": {"id": 41, "username": "fde_reviewer_front"},
+        },
+    ]
+    # dev_b edits shared utils.py -> assigned to dev_b (actor), reviewed by fde_reviewer_front
+    r_shared = resolve_mr_assignment(
+        mixed_modules,
+        changed_paths=["utils.py"],
+        actor={"id": 43, "username": "dev_b"},
+    )
+    assert r_shared["assignee_ids"] == [43]
+    assert r_shared["reviewer_ids"] == [41]
+    assert r_shared["matched_modules"][0]["ownership_mode"] == "shared"
+
+    # dev_b edits exclusive login.py -> assigned to exclusive owner dev_a (42)
+    r_excl = resolve_mr_assignment(
+        mixed_modules,
+        changed_paths=["login.py"],
+        actor={"id": 43, "username": "dev_b"},
+    )
+    assert r_excl["assignee_ids"] == [42]
+    assert r_excl["reviewer_ids"] == [41]
+
+    # Route-preview HTTP endpoint with actor for shared module
+    resp_shared = client.post(
+        "/api/product/projects/1/route-preview",
+        json={
+            "title": "修改公共工具",
+            "changed_paths": ["utils.py"],
+            "actor": {"id": 43, "username": "dev_b", "name": "dev_b", "feishu_open_id": ""},
+            "modules_override": mixed_modules,
+        },
+    )
+    assert resp_shared.status_code == 200
+    assert resp_shared.json()["assignee_ids"] == [43]
+    assert resp_shared.json()["reviewer_ids"] == [41]
+
 
 def test_product_runtime_supervisor_bridge_key_not_shadowed_by_feishu_bridge(tmp_path, monkeypatch):
     import json

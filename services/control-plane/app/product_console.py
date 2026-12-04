@@ -40,10 +40,10 @@ P3_ROOT = BASE_DIR.parent
 WORK_ROOT = P3_ROOT.parent
 PROJECT_ROOT = WORK_ROOT.parent
 OUTPUTS_DIR = PROJECT_ROOT / "outputs"
-PLATFORM_DIR = Path(os.getenv("FDE_PLATFORM_DIR", r"/var/lib/fde/platform"))
+PLATFORM_DIR = Path(os.getenv("FDE_PLATFORM_DIR", r"D:\back27\fde-vmware-pilot\platform"))
 PWSH_BIN = os.getenv(
     "FDE_PWSH_BIN",
-    r"pwsh",
+    r"C:\Users\pwl\.cache\codex-runtimes\codex-primary-runtime\dependencies\native\powershell\pwsh.exe",
 )
 PYTHON_BIN = sys.executable
 
@@ -237,7 +237,7 @@ def product_overview():
 
     vue_ver = _http_probe("http://127.0.0.1:18082/version")
     sample_ver = _http_probe("http://127.0.0.1:18080/version")
-    feishu_relay = _http_probe("http://host.example.local:18092/health")
+    feishu_relay = _http_probe("http://192.168.31.1:18092/health")
 
     p3_backup = {}
     p3_backup_path = PLATFORM_DIR / "p3" / "last-success.json"
@@ -282,11 +282,11 @@ def product_overview():
                 "online": sample_ver.get("ok", False),
             },
             "feishu_vm_relay": {
-                "url": "http://host.example.local:18092/health",
+                "url": "http://192.168.31.1:18092/health",
                 "health_info": feishu_relay.get("json"),
                 "online": feishu_relay.get("ok", False),
             },
-            "gitlab": "http://gitlab.example.com:8081",
+            "gitlab": "http://192.168.22.179:8081",
             "jenkins": "http://127.0.0.1:8080",
         },
         "backups": {
@@ -451,11 +451,16 @@ def product_task_detail(task_id: UUID):
         for f in (gitlab_diffs or [])
         if isinstance(f, dict) and (f.get("new_path") or f.get("old_path"))
     ]
+    task_actor = (
+        {"id": task.get("creator_id"), "username": task.get("creator_name")}
+        if task.get("creator_id") else None
+    )
     routing_preview = resolve_mr_assignment(
         live_modules or [],
         changed_paths=diff_paths,
         title=task.get("title") or "",
         description=task.get("description") or "",
+        actor=task_actor,
     )
 
     return {
@@ -514,6 +519,198 @@ class WebProjectRegistrationRequest(BaseModel):
     apply: bool = False
 
 
+def _humanize_registration_error(exc: Exception) -> str:
+    msg = str(exc or "").strip()
+    lower = msg.casefold()
+    if "path" in lower or "scope" in lower or "protected" in lower and "branch" not in lower:
+        return f"白名单目录/文件格式不合规（不能填根目录 / 或敏感系统文件，请填具体子目录如 src/ 或文件名如 server.py）：{msg}"
+    if "branch" in lower:
+        return f"默认分支校验未通过（请确认分支名正确、已有至少 1 次提交且已在 GitLab 开启分支保护）：{msg}"
+    if "already exists" in lower:
+        return "该项目已登记过，请直接点击上方项目卡片的「编辑边界」按钮修改白名单或测试命令"
+    if "membership" in lower or "human" in lower:
+        return f"成员权限核验未通过（Owner 须为活跃 Developer 30+，Reviewer 须为活跃 Maintainer 40+，且不能是机器人账号）：{msg}"
+    if "command" in lower:
+        return f"测试命令不合规（禁止直接调用 sh/bash 等 Shell）：{msg}"
+    return f"项目登记校验未通过：{msg or '请核对项目、受保护分支、成员权限及测试配置'}"
+
+
+class ProjectBoundaryUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    label: str = Field(min_length=1, max_length=80)
+    default_branch: str = Field(default="main", min_length=1, max_length=120)
+    allowed_paths: list[str] = Field(min_length=1, max_length=20)
+    command: list[str] = Field(min_length=1, max_length=32)
+    owner_id: int | None = Field(default=None, ge=1)
+    reviewer_id: int | None = Field(default=None, ge=1)
+    test_image_digest: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
+    reason: str = Field(default="通过管理后台更新项目边界与测试配置", min_length=1, max_length=240)
+
+
+@router.put("/projects/{project_id}")
+def product_update_project(project_id: int, body: ProjectBoundaryUpdateRequest):
+    """Update an already-registered project's allowed paths, test command, branch, label, or test image."""
+    from .project_catalog import spec as validate_project_spec
+
+    rows = _db_query(
+        f"""
+        SELECT p.id, p.gitlab_project_id, p.path, p.label,
+               h.version AS config_version, r.config AS current_config
+        FROM projects p
+        JOIN project_config_heads h ON h.project_id = p.id
+        JOIN project_config_revisions r ON r.project_id = p.id AND r.version = h.version
+        WHERE p.id = {int(project_id)}
+        """
+    )
+    if not rows:
+        raise HTTPException(404, "项目不存在")
+    proj = rows[0]
+    old_ver = int(proj["config_version"])
+    new_ver = old_ver + 1
+    current_cfg = dict(proj.get("current_config") or {})
+    cleaned_paths = [p.strip() for p in body.allowed_paths if p and p.strip()]
+    cleaned_cmd = [c.strip() for c in body.command if c and c.strip()]
+    if not cleaned_paths:
+        raise HTTPException(422, "请至少配置 1 个允许 AI 修改的目录或文件名")
+    if not cleaned_cmd:
+        raise HTTPException(422, "测试/构建命令不能为空")
+
+    candidate_cfg = {
+        **current_cfg,
+        "gitlab_project_id": int(proj["gitlab_project_id"]),
+        "repository": proj["path"],
+        "default_branch": body.default_branch.strip(),
+        "allowed_paths": cleaned_paths,
+        "model_paths": cleaned_paths,
+        "command": cleaned_cmd,
+    }
+    if "test_command" in candidate_cfg:
+        candidate_cfg["test_command"] = cleaned_cmd
+    if body.test_image_digest:
+        candidate_cfg["image_digest"] = body.test_image_digest
+
+    try:
+        normalized_spec = validate_project_spec(candidate_cfg)
+    except Exception as exc:
+        raise HTTPException(422, _humanize_registration_error(exc)) from None
+
+    # Best-effort live GitLab verification of default branch & optional default owner/reviewer
+    gpid = int(proj["gitlab_project_id"])
+    branch_enc = urllib.parse.quote(body.default_branch.strip(), safe="")
+    try:
+        gl_branch = _gitlab_get(f"/api/v4/projects/{gpid}/repository/branches/{branch_enc}")
+        if gl_branch.get("protected") is not True:
+            raise HTTPException(422, f"默认分支 {body.default_branch.strip()} 未在 GitLab 开启分支保护，请先开启后再保存")
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
+    new_owner_obj = None
+    new_reviewer_obj = None
+    if body.owner_id is not None:
+        try:
+            m = _gitlab_get(f"/api/v4/projects/{gpid}/members/all/{int(body.owner_id)}")
+            if int(m.get("access_level") or 0) < 30 or m.get("state") != "active":
+                raise HTTPException(422, f"默认负责人 UID {body.owner_id} 不是该项目的活跃 Developer (30+) 成员")
+            new_owner_obj = {"id": int(m["id"]), "username": m["username"]}
+        except HTTPException:
+            raise
+        except Exception:
+            new_owner_obj = {"id": int(body.owner_id), "username": ""}
+    if body.reviewer_id is not None:
+        try:
+            m = _gitlab_get(f"/api/v4/projects/{gpid}/members/all/{int(body.reviewer_id)}")
+            if int(m.get("access_level") or 0) < 40 or m.get("state") != "active":
+                raise HTTPException(422, f"默认审核人 UID {body.reviewer_id} 不是该项目的活跃 Maintainer (40+) 成员")
+            new_reviewer_obj = {"id": int(m["id"]), "username": m["username"]}
+        except HTTPException:
+            raise
+        except Exception:
+            new_reviewer_obj = {"id": int(body.reviewer_id), "username": ""}
+
+    new_config = {
+        **candidate_cfg,
+        "allowed_paths": list(normalized_spec["allowed_paths"]),
+        "model_paths": list(normalized_spec["model_paths"]),
+        "command": list(normalized_spec["command"]),
+    }
+    if "test_command" in new_config:
+        new_config["test_command"] = list(normalized_spec["command"])
+
+    # Sync default module owner/reviewer if explicitly updated
+    if (new_owner_obj or new_reviewer_obj) and isinstance(new_config.get("modules"), list) and new_config["modules"]:
+        updated_mods = []
+        for idx, mod in enumerate(new_config["modules"]):
+            m_copy = dict(mod)
+            if m_copy.get("is_default") or m_copy.get("key") == "default" or (idx == 0 and len(new_config["modules"]) == 1):
+                if new_owner_obj:
+                    m_copy["owner"] = {**(m_copy.get("owner") or {}), **new_owner_obj}
+                if new_reviewer_obj:
+                    m_copy["reviewer"] = {**(m_copy.get("reviewer") or {}), **new_reviewer_obj}
+            updated_mods.append(m_copy)
+        new_config["modules"] = updated_mods
+
+    label = body.label.strip()
+    reason = body.reason.strip()
+    audit_payload = {
+        "version": new_ver,
+        "label": label,
+        "default_branch": new_config["default_branch"],
+        "allowed_paths": new_config["allowed_paths"],
+        "command": new_config["command"],
+        "reason": reason,
+    }
+
+    if product_runtime.enabled():
+        from psycopg.types.json import Jsonb
+        with _product_db("control") as conn:
+            conn.execute("UPDATE projects SET label=%s WHERE id=%s", (label, int(project_id)))
+            conn.execute(
+                "INSERT INTO project_config_revisions(project_id,version,config,actor_id,actor_name,reason) "
+                "VALUES(%s,%s,%s,0,'fde-console-admin',%s)",
+                (int(project_id), new_ver, Jsonb(new_config), reason),
+            )
+            conn.execute(
+                "UPDATE project_config_heads SET version=%s WHERE project_id=%s",
+                (new_ver, int(project_id)),
+            )
+            conn.execute(
+                "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) "
+                "VALUES(0,'fde-console-admin',%s,'console.project.update','ok',%s)",
+                (int(project_id), Jsonb(audit_payload)),
+            )
+    else:
+        tag = f"fde_{secrets.token_hex(8)}"
+        sql_text = (
+            "BEGIN;\n"
+            f"UPDATE projects SET label=${tag}${label}${tag}$ WHERE id={int(project_id)};\n"
+            "INSERT INTO project_config_revisions(project_id,version,config,actor_id,actor_name,reason) VALUES ("
+            f"{int(project_id)}, {new_ver}, ${tag}${json.dumps(new_config, ensure_ascii=False)}${tag}$::jsonb, "
+            f"0, 'fde-console-admin', ${tag}${reason}${tag}$);\n"
+            f"UPDATE project_config_heads SET version={new_ver} WHERE project_id={int(project_id)};\n"
+            "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES ("
+            f"0, 'fde-console-admin', {int(project_id)}, 'console.project.update', 'ok', "
+            f"${tag}${json.dumps(audit_payload, ensure_ascii=False)}${tag}$::jsonb);\n"
+            "COMMIT;\n"
+        )
+        proc = subprocess.run(
+            ["docker", "exec", "-i", "fde-p3-preview-db", "psql", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "fde_control"],
+            input=sql_text, capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        if proc.returncode != 0:
+            raise HTTPException(500, f"更新项目配置失败: {proc.stderr.strip()}")
+
+    return {
+        "ok": True,
+        "project_id": project_id,
+        "version": new_ver,
+        "label": label,
+        "config": new_config,
+        "message": f"项目「{label}」配置已更新（版本 v{new_ver}）",
+    }
+
+
 @router.post("/projects/register")
 def product_register_project(body: WebProjectRegistrationRequest):
     """Run read-only preflight or apply new project registration directly from the Web UI."""
@@ -547,9 +744,9 @@ def product_register_project(body: WebProjectRegistrationRequest):
             with _product_db("control") as conn:
                 return register(conn, config, _gitlab_get, apply=body.apply, expected_database="fde_control")
         except (Error, ValueError) as exc:
-            raise HTTPException(422, "项目登记校验未通过，请核对项目、受保护分支、当前成员权限及测试配置") from exc
+            raise HTTPException(422, _humanize_registration_error(exc)) from exc
         except Exception as exc:
-            raise HTTPException(503, "GitLab 或项目登记服务暂不可用") from exc
+            raise HTTPException(503, f"GitLab 或项目登记服务暂不可用: {exc}") from exc
 
     # Verify against live GitLab API first
     try:
@@ -643,7 +840,7 @@ def product_run_pipeline_step(body: PipelineActionRequest):
             "--static-target", target_cfg,
             "--feishu-image", feishu_img,
             "--p7-image", p7_img,
-            "--gitlab-browser-origin", "http://gitlab.example.com:8081",
+            "--gitlab-browser-origin", "http://192.168.22.179:8081",
             "--output", out_json,
             "--metrics", out_prom,
         ]
@@ -695,7 +892,7 @@ def product_knowledge_status():
             proc = subprocess.run(
                 [
                     "ssh", "-i", str(ssh_key), "-o", "ConnectTimeout=4", "-o", "BatchMode=yes",
-                    "pwl@bridge.example.local",
+                    "pwl@192.168.31.129",
                     "sudo -n cat /var/lib/fde-agent/projects/.context-sync-state.json && echo '===AGENTS_SPLIT===' && sudo -n head -c 6000 /var/lib/fde-agent/projects/fde-pilot/AGENTS.md",
                 ],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
@@ -723,7 +920,7 @@ def product_trigger_knowledge_sync():
     proc = subprocess.run(
         [
             "ssh", "-i", str(ssh_key), "-o", "ConnectTimeout=5", "-o", "BatchMode=yes",
-            "pwl@bridge.example.local",
+            "pwl@192.168.31.129",
             "sudo -n /usr/local/libexec/fde-project-context-sync --force",
         ],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
@@ -769,7 +966,7 @@ SETTINGS_FILE = Path(os.getenv("FDE_SYSTEM_SETTINGS_FILE", str(PROJECT_ROOT / "d
 
 class SystemSettingsModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    gitlab_public_url: str = Field(default="http://gitlab.example.com:8081", min_length=5, max_length=240)
+    gitlab_public_url: str = Field(default="http://192.168.22.179:8081", min_length=5, max_length=240)
     gitlab_internal_url: str = Field(default="http://127.0.0.1:8081", min_length=5, max_length=240)
     gitlab_read_token: str = Field(default="", max_length=240)
     gitlab_oauth_client_id: str = Field(default="", max_length=240)
@@ -777,11 +974,11 @@ class SystemSettingsModel(BaseModel):
     jenkins_url: str = Field(default="http://127.0.0.1:8080", min_length=5, max_length=240)
     jenkins_user: str = Field(default="", max_length=120)
     jenkins_api_token: str = Field(default="", max_length=240)
-    feishu_app_id: str = Field(default="cli_your_app_id", max_length=120)
+    feishu_app_id: str = Field(default="cli_aa53053d037a9c09", max_length=120)
     feishu_app_secret: str = Field(default="", max_length=240)
-    feishu_allowed_chats: str = Field(default="oc_your_group_chat_id", max_length=500)
-    feishu_allowed_users: str = Field(default="ou_your_user_open_id", max_length=500)
-    model_base_url: str = Field(default="https://api.openai.com/v1", min_length=5, max_length=240)
+    feishu_allowed_chats: str = Field(default="oc_54732c02ba5c632e0bb2b482b4b44498", max_length=500)
+    feishu_allowed_users: str = Field(default="ou_4da5063b3edd75849b6662e3e28affc1", max_length=500)
+    model_base_url: str = Field(default="https://api.claudecode.net.cn/v1", min_length=5, max_length=240)
     model_name: str = Field(default="gpt-4o", min_length=1, max_length=120)
     model_reasoning_effort: str = Field(default="", max_length=40)
     model_api_style: str = Field(default="auto", max_length=32)
@@ -1545,11 +1742,16 @@ def product_task_review_action(task_id: UUID, body: TaskReviewActionRequest, req
             d_st, d_list = _gitlab_user_api("GET", f"/api/v4/projects/{gpid}/repository/commits/{mr_sha}/diff", token)
             if d_st == 200 and isinstance(d_list, list):
                 changed_paths = [f.get("new_path") or f.get("old_path") for f in d_list if isinstance(f, dict) and (f.get("new_path") or f.get("old_path"))]
+        task_actor = (
+            {"id": task.get("creator_id"), "username": task.get("creator_name")}
+            if task.get("creator_id") else None
+        )
         assignment = resolve_mr_assignment(
             live_modules or [],
             changed_paths=changed_paths,
             title=task.get("title") or "",
             description=task.get("description") or "",
+            actor=task_actor,
         )
         assign_body = {}
         if assignment["assignee_ids"]:
@@ -1617,6 +1819,7 @@ class ModuleRulePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     key: str = Field(min_length=1, max_length=40, pattern=r"^[a-z][a-z0-9_-]*$")
     name: str = Field(min_length=1, max_length=80)
+    ownership_mode: str = Field(default="exclusive", pattern=r"^(exclusive|shared)$")
     path_prefixes: list[str] = Field(min_length=1, max_length=20)
     keywords: list[str] = Field(default_factory=list, max_length=40)
     owner: ModulePersonPayload | None = None
@@ -1635,6 +1838,7 @@ class RoutePreviewRequest(BaseModel):
     title: str = Field(default="", max_length=200)
     description: str = Field(default="", max_length=4000)
     changed_paths: list[str] = Field(default_factory=list, max_length=50)
+    actor: ModulePersonPayload | None = None
     modules_override: list[ModuleRulePayload] | None = None
 
 
@@ -1683,6 +1887,10 @@ def product_get_project_modules(project_id: int):
             "path": proj["path"],
             "label": proj["label"],
             "config_version": proj.get("config_version") or 1,
+            "default_branch": cfg.get("default_branch") or "main",
+            "allowed_paths": cfg.get("allowed_paths") or [],
+            "command": cfg.get("command") or cfg.get("test_command") or [],
+            "image_digest": cfg.get("image_digest") or "",
         },
         "modules": modules,
         "gitlab_members": members,
@@ -1798,6 +2006,7 @@ def product_route_preview(project_id: int, body: RoutePreviewRequest):
         changed_paths=body.changed_paths,
         title=body.title,
         description=body.description,
+        actor=body.actor.model_dump() if body.actor else None,
     )
 
 

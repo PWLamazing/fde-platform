@@ -85,9 +85,13 @@ def normalize_module(raw: dict) -> dict:
             if item and item not in keywords:
                 keywords.append(item)
 
+    raw_mode = str(raw.get("ownership_mode") or "exclusive").strip().lower()
+    ownership_mode = "shared" if raw_mode == "shared" else "exclusive"
+
     return {
         "key": key,
         "name": name,
+        "ownership_mode": ownership_mode,
         "path_prefix": primary,
         "path_prefixes": prefixes,
         "keywords": keywords,
@@ -183,11 +187,13 @@ def resolve_mr_assignment(
     changed_paths: list[str] | None = None,
     title: str = "",
     description: str = "",
+    actor: dict | None = None,
     fallback_owner: dict | None = None,
     fallback_reviewer: dict | None = None,
 ) -> dict:
     """Resolve responsible modules, MR assignee_ids, reviewer_ids, and Feishu mentions."""
     modules = normalize_modules(raw_modules)
+    actor_person = _normalize_person(actor)
     stage = "fallback"
     matched: list[dict] = []
 
@@ -220,7 +226,11 @@ def resolve_mr_assignment(
 
     for item in matched:
         mod = item["module"]
-        _add_person(owners, seen_owner_keys, mod.get("owner"))
+        if mod.get("ownership_mode") == "shared":
+            # 公共模块允许任意成员修改：优先将本次提交人设为 MR 负责人跟进；若未提供提交人则退回模块默认负责人
+            _add_person(owners, seen_owner_keys, actor_person or mod.get("owner"))
+        else:
+            _add_person(owners, seen_owner_keys, mod.get("owner"))
         _add_person(reviewers, seen_rev_keys, mod.get("reviewer"))
 
     if not owners and fallback_owner:
@@ -241,15 +251,21 @@ def resolve_mr_assignment(
         {
             "key": item["module"]["key"],
             "name": item["module"]["name"],
+            "ownership_mode": item["module"].get("ownership_mode", "exclusive"),
             "path_prefixes": item["module"]["path_prefixes"],
             "reasons": item["reasons"],
-            "owner": item["module"].get("owner"),
+            "owner": (actor_person or item["module"].get("owner"))
+            if item["module"].get("ownership_mode") == "shared"
+            else item["module"].get("owner"),
             "reviewer": item["module"].get("reviewer"),
         }
         for item in matched
     ]
 
-    mod_lines = [f"- **{m['name']}** (`{m['key']}`)：{'；'.join(m['reasons'])}" for m in matched_summary]
+    mod_lines = [
+        f"- **{m['name']}** (`{m['key']}` · {'公共协作模块' if m.get('ownership_mode') == 'shared' else '专属负责模块'})：{'；'.join(m['reasons'])}"
+        for m in matched_summary
+    ]
     owner_str = ", ".join(f"@{p['username']}" if p.get("username") else f"UID:{p.get('id')}" for p in owners) or "未指定"
     reviewer_str = ", ".join(f"@{p['username']}" if p.get("username") else f"UID:{p.get('id')}" for p in reviewers) or "未指定"
     stage_label = {

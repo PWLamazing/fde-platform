@@ -146,18 +146,23 @@ def publish(cfg, pool, job, capability, *, recovery_operation_id=None, mr_recove
             from .module_router import resolve_mr_assignment
             with pool.connection() as conn:
                 parent_row = conn.execute(
-                    'SELECT p.title, p.description, p.policy FROM intake_execution_links l '
+                    'SELECT p.title, p.description, p.policy, p.creator_id, p.creator_name FROM intake_execution_links l '
                     'JOIN tasks p ON p.id=l.parent_id WHERE l.task_id=%s',
                     (request.task_id,),
                 ).fetchone()
             if parent_row:
                 p_policy = parent_row.get('policy') or {}
+                actor_info = (
+                    {'id': parent_row.get('creator_id'), 'username': parent_row.get('creator_name')}
+                    if parent_row.get('creator_id') else None
+                )
                 assignment = resolve_mr_assignment(
                     p_policy.get('modules', []),
                     changed_paths=changed_paths,
                     title=parent_row.get('title') or '',
                     description=parent_row.get('description') or '',
-                    fallback_owner={'id': cfg.get('creator_id'), 'username': cfg.get('creator_name')} if cfg.get('creator_id') else None,
+                    actor=actor_info,
+                    fallback_owner=actor_info or ({'id': cfg.get('creator_id'), 'username': cfg.get('creator_name')} if cfg.get('creator_id') else None),
                 )
                 mr_assign = http.assign_merge_request(
                     result.iid,

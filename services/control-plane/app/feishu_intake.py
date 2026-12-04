@@ -391,7 +391,8 @@ class PostgresIntake:
             task_id=uuid4()
             origin={k:getattr(message,k) for k in ('app_id','message_id','chat_id','sender_open_id','root_id','thread_id','created_at_ms')}
             from .module_router import resolve_mr_assignment
-            routing=resolve_mr_assignment(revision['config'].get('modules',[]),title=title,description=description)
+            actor_info={'id':current['gitlab_user_id'],'username':current['gitlab_username'],'feishu_open_id':message.sender_open_id}
+            routing=resolve_mr_assignment(revision['config'].get('modules',[]),title=title,description=description,actor=actor_info)
             matched_keys={m['key'] for m in revision['config']['modules']}
             selected_module=routing['primary_module_key'] if routing['stage']=='issue_text' and routing['primary_module_key'] in matched_keys else current['module_key']
             policy={**revision['config'],'version':revision['version'],'module_key':selected_module,

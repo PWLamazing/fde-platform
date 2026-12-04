@@ -51,9 +51,9 @@
 
         <div class="nav-group">
           <div class="nav-group-title">接入与知识协同</div>
-          <button class="nav-item" data-tab="tab-register" data-title="项目接入与 SSH 隔离">
+          <button class="nav-item" data-tab="tab-register" data-title="项目管理与模块责任分工">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
-            <span class="nav-label">项目接入向导</span>
+            <span class="nav-label">项目管理与模块分工</span>
           </button>
           <button class="nav-item" data-tab="tab-knowledge" data-title="飞书协同与知识库">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
@@ -324,21 +324,127 @@
           </div>
         </section>
 
-        <!-- TAB 4: PROJECT REGISTRATION & MODULE OWNERSHIP MATRIX -->
+        <!-- TAB 4: PROJECT MANAGEMENT & MODULE OWNERSHIP MATRIX -->
         <section id="tab-register" class="tab-panel" hidden>
-          <!-- Module Ownership Matrix & Route Simulator -->
+          <!-- STEP 1: REGISTERED PROJECTS & BOUNDARY MANAGEMENT -->
           <div class="card" style="margin-bottom:18px;">
             <div class="card-header">
               <div>
-                <h3>模块与负责人责任矩阵（自动匹配负责人并指派 MR）</h3>
-                <p class="card-sub">按业务模块配置负责的代码目录、业务关键词、负责人（GitLab + 飞书 Open ID）与审核人。收到问题或 AI 修改代码后自动匹配对应负责人并指派 GitLab MR。</p>
+                <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+                  <span class="step-pill">步骤 1</span>
+                  <h3 style="margin:0;">已接入 GitLab 项目与安全边界管理</h3>
+                </div>
+                <p class="card-sub">先接入 GitLab 仓库并划定 AI 可修改的文件/目录总白名单；点选下方项目卡片可直接在「步骤 2」分配不同模块负责人，或点「编辑边界」随时修改白名单与测试命令。</p>
+              </div>
+              <button id="btn-toggle-new-project" type="button" class="btn btn-primary btn-sm">＋ 接入新项目</button>
+            </div>
+
+            <div id="registered-projects-grid" class="managed-proj-grid"></div>
+
+            <!-- Collapsible New Project Registration Panel -->
+            <div id="new-project-panel" class="new-project-drawer" hidden>
+              <div class="card-header" style="margin-bottom:12px;">
+                <div>
+                  <h4 style="margin:0;font-size:15px;">接入新 GitLab 项目</h4>
+                  <p class="card-sub">在线校验 GitLab 仓库与受保护分支；白名单支持子目录（如 <code class="mono">src/</code>）或根目录具体文件名（如 <code class="mono">server.py</code>、<code class="mono">index.html</code>），<strong>请勿填 /</strong>。</p>
+                </div>
+                <button id="btn-close-new-project" type="button" class="btn btn-ghost btn-sm">收起</button>
+              </div>
+              <div class="panel-grid-equal">
+                <form id="register-form" class="stack-form">
+                  <div class="form-row-2">
+                    <label class="field-label">GitLab 项目数字 ID
+                      <input type="number" name="gitlab_project_id" min="1" required placeholder="例如 7 或 8">
+                    </label>
+                    <label class="field-label">GitLab 仓库完整路径
+                      <input type="text" name="repository" required placeholder="例如 pwl/fde-review-test-front">
+                    </label>
+                  </div>
+                  <div class="form-row-2">
+                    <label class="field-label">受保护默认分支
+                      <input type="text" name="default_branch" value="main" required placeholder="main 或 master">
+                    </label>
+                    <label class="field-label">项目显示名称
+                      <input type="text" name="label" required placeholder="例如 前端测试项目 (Front)">
+                    </label>
+                  </div>
+
+                  <div class="field-label">
+                    <span>允许 AI 修改的白名单目录/文件 <span class="hint">（输入如 src/、tests/、server.py 后按回车添加，严禁填 /）</span></span>
+                    <div id="reg-paths-editor" class="chip-editor"></div>
+                    <input type="hidden" name="allowed_paths" value="src/">
+                  </div>
+
+                  <div class="field-label">
+                    <span>独立容器测试 / 构建命令</span>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+                      <button type="button" class="btn btn-outline btn-sm" data-cmd-preset="npm run build">Vue / Node</button>
+                      <button type="button" class="btn btn-outline btn-sm" data-cmd-preset="python3 -m unittest discover -s . -p test_*.py">Python 单测</button>
+                      <button type="button" class="btn btn-outline btn-sm" data-cmd-preset="go test ./...">Go</button>
+                      <button type="button" class="btn btn-outline btn-sm" data-cmd-preset="mvn test">Java Maven</button>
+                    </div>
+                    <input type="text" name="command" value="npm run build" required>
+                  </div>
+
+                  <div class="form-row-2">
+                    <label class="field-label">默认负责人 GitLab UID (Owner, Developer 30+)
+                      <input type="number" name="owner_id" min="1" required placeholder="例如 42">
+                    </label>
+                    <label class="field-label">默认审核人 GitLab UID (Reviewer, Maintainer 40+)
+                      <input type="number" name="reviewer_id" min="1" required placeholder="例如 41">
+                    </label>
+                  </div>
+
+                  <label id="register-image-label" class="field-label" hidden>独立测试容器镜像摘要 (SHA-256)
+                    <input type="text" name="test_image_digest" class="mono" placeholder="sha256:64位十六进制镜像摘要">
+                  </label>
+
+                  <label class="field-label">登记说明
+                    <input type="text" name="reason" value="通过 FDE 管理后台接入项目并配置目录边界" required>
+                  </label>
+
+                  <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                    <button type="submit" class="btn btn-primary">执行 GitLab 连通性预检</button>
+                    <button type="submit" id="register-apply" value="apply" class="btn btn-secondary" hidden>正式登记项目（默认禁用自动执行）</button>
+                  </div>
+                </form>
+
+                <div class="form-section" style="margin:0;">
+                  <h4 class="form-section-title">预检核验报告与三角色 SSH 隔离方案</h4>
+                  <p class="card-sub" style="margin-top:-4px;">遵循最小权限原则：Worker / Supervisor 只读，Broker 仅负责推送草稿分支</p>
+                  <div id="register-summary-wrap">
+                    <div class="empty-state" style="padding:36px 16px;">
+                      <h4>等待执行项目预检</h4>
+                      <p>填写左侧项目信息并点击「执行 GitLab 连通性预检」，系统将实时校验仓库路径、受保护分支与白名单合规性。</p>
+                    </div>
+                  </div>
+                  <details class="dev-drawer" style="margin-top:12px;">
+                    <summary>查看预检原始 JSON</summary>
+                    <pre id="register-output" class="code-box" style="margin-top:10px;">尚未执行预检。</pre>
+                  </details>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- STEP 2: MODULE OWNERSHIP MATRIX & ROUTE SIMULATOR -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+                  <span class="step-pill">步骤 2</span>
+                  <h3 style="margin:0;">模块与负责人责任矩阵（按目录/文件与关键词自动分派 MR）</h3>
+                </div>
+                <p class="card-sub">把当前项目的代码目录或文件拆给不同研发负责：<strong>专属模块</strong>固定指派给对应负责人；<strong>公共模块</strong>允许所有人修改并自动指派给本次提交人跟进，由审核人统一把关。</p>
               </div>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                <select id="matrix-project-select" style="width:220px;"></select>
+                <select id="matrix-project-select" style="width:240px;"></select>
                 <button id="btn-add-module" type="button" class="btn btn-outline btn-sm">＋ 新增模块</button>
                 <button id="btn-save-modules" type="button" class="btn btn-primary btn-sm">保存责任矩阵</button>
               </div>
             </div>
+
+            <div id="matrix-active-project-bar" class="matrix-context-bar" hidden></div>
 
             <div class="panel-grid-2">
               <div>
@@ -346,105 +452,21 @@
               </div>
               <div class="form-section" style="margin:0;">
                 <h4 class="form-section-title">在线路由模拟测试器</h4>
-                <p class="card-sub" style="margin-top:-4px;">输入一句问题描述或模拟 AI 改动的文件路径，立即验证会命中哪个模块与负责人（改动路径优先于关键词）。</p>
+                <p class="card-sub" style="margin-top:-4px;">不用真的发飞书任务，随时输入问题或模拟改动文件路径，立即验证会命中哪个模块、指派给谁（改动路径优先于关键词）。</p>
+                <label class="field-label">模拟提交人（可选，用于验证「公共模块」按提交人指派）
+                  <select id="sim-actor-select"><option value="">— 不指定（使用模块默认负责人）—</option></select>
+                </label>
                 <label class="field-label">模拟问题标题 / 飞书描述
                   <input id="sim-issue-title" type="text" placeholder="例如：订单页点击退款时报错 500">
                 </label>
                 <label class="field-label">模拟改动文件路径（可选，逗号或换行分隔）
-                  <textarea id="sim-changed-paths" rows="2" class="mono" placeholder="例如：src/views/order/refund.ts, src/router/index.ts"></textarea>
+                  <textarea id="sim-changed-paths" rows="2" class="mono" placeholder="例如：server.py, src/views/order/refund.ts"></textarea>
                 </label>
                 <div>
                   <button id="btn-run-route-sim" type="button" class="btn btn-secondary btn-sm">模拟路由匹配</button>
                 </div>
                 <div id="route-sim-output" hidden></div>
               </div>
-            </div>
-          </div>
-
-          <div class="panel-grid-equal">
-            <div class="card">
-              <div class="card-header">
-                <div>
-                  <h3>新 GitLab 项目可视化接入向导</h3>
-                  <p class="card-sub">在线校验 GitLab 仓库与分支保护，配置 AI 可修改目录白名单并登记至控制平面。</p>
-                </div>
-              </div>
-              <form id="register-form" class="stack-form">
-                <div class="form-row-2">
-                  <label class="field-label">GitLab 项目数字 ID
-                    <input type="number" name="gitlab_project_id" min="1" required placeholder="例如 4">
-                  </label>
-                  <label class="field-label">GitLab 仓库完整路径
-                    <input type="text" name="repository" required placeholder="例如 group/repo-name">
-                  </label>
-                </div>
-                <div class="form-row-2">
-                  <label class="field-label">受保护默认分支
-                    <input type="text" name="default_branch" value="main" required placeholder="main 或 master">
-                  </label>
-                  <label class="field-label">项目显示名称
-                    <input type="text" name="label" required placeholder="例如 企业门户前端">
-                  </label>
-                </div>
-
-                <div class="field-label">
-                  <span>允许 AI 修改的目录白名单 <span class="hint">（输入路径后按回车添加标签）</span></span>
-                  <div id="reg-paths-editor" class="chip-editor"></div>
-                  <input type="hidden" name="allowed_paths" value="src/">
-                </div>
-
-                <div class="field-label">
-                  <span>独立容器测试 / 构建命令</span>
-                  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
-                    <button type="button" class="btn btn-outline btn-sm" data-cmd-preset="npm run build">Vue / Node</button>
-                    <button type="button" class="btn btn-outline btn-sm" data-cmd-preset="pytest">Python</button>
-                    <button type="button" class="btn btn-outline btn-sm" data-cmd-preset="go test ./...">Go</button>
-                    <button type="button" class="btn btn-outline btn-sm" data-cmd-preset="mvn test">Java Maven</button>
-                  </div>
-                  <input type="text" name="command" value="npm run build" required>
-                </div>
-
-                <div class="form-row-2">
-                  <label class="field-label">项目负责人 GitLab 用户 ID (Owner)
-                    <input type="number" name="owner_id" min="1" required placeholder="例如 2">
-                  </label>
-                  <label class="field-label">代码审核人 GitLab 用户 ID (Reviewer)
-                    <input type="number" name="reviewer_id" min="1" required placeholder="例如 1">
-                  </label>
-                </div>
-
-                <label id="register-image-label" class="field-label" hidden>独立测试容器镜像摘要 (SHA-256)
-                  <input type="text" name="test_image_digest" class="mono" placeholder="sha256:64位十六进制镜像摘要">
-                </label>
-
-                <label class="field-label">登记说明
-                  <input type="text" name="reason" value="通过 FDE 管理后台接入项目并配置目录边界" required>
-                </label>
-
-                <div style="display:flex;gap:10px;flex-wrap:wrap;">
-                  <button type="submit" class="btn btn-primary">执行 GitLab 连通性预检</button>
-                  <button type="submit" id="register-apply" value="apply" class="btn btn-secondary" hidden>正式登记项目（默认禁用自动执行）</button>
-                </div>
-              </form>
-            </div>
-
-            <div class="card">
-              <div class="card-header">
-                <div>
-                  <h3>预检核验报告与三角色 SSH 隔离方案</h3>
-                  <p class="card-sub">遵循最小权限原则：Worker / Supervisor 只读，Broker 仅负责推送草稿分支</p>
-                </div>
-              </div>
-              <div id="register-summary-wrap">
-                <div class="empty-state" style="padding:36px 16px;">
-                  <h4>等待执行项目预检</h4>
-                  <p>填写左侧项目信息并点击「执行 GitLab 连通性预检」，系统将实时校验仓库路径与分支保护状态。</p>
-                </div>
-              </div>
-              <details class="dev-drawer" style="margin-top:12px;">
-                <summary>查看预检原始 JSON</summary>
-                <pre id="register-output" class="code-box" style="margin-top:10px;">尚未执行预检。</pre>
-              </details>
             </div>
           </div>
         </section>
@@ -836,6 +858,61 @@
       <div style="display:flex;justify-content:flex-end;gap:8px;">
         <button type="button" id="btn-cancel-binding" class="btn btn-outline">取消</button>
         <button type="submit" class="btn btn-primary">验证并保存绑定</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: EDIT PROJECT BOUNDARY -->
+  <dialog id="modal-edit-project" class="modal" style="width:620px;">
+    <form id="form-edit-project" class="stack-form">
+      <div class="card-header" style="margin-bottom:4px;">
+        <div>
+          <h3 id="edit-proj-title">编辑项目边界与测试配置</h3>
+          <p id="edit-proj-subtitle" class="card-sub">保存后将自动生成新的不可篡改配置版本并写入审计账本</p>
+        </div>
+        <button type="button" id="btn-close-edit-proj" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <input type="hidden" name="project_id">
+      <div class="form-row-2">
+        <label class="field-label">项目显示名称
+          <input type="text" name="label" required>
+        </label>
+        <label class="field-label">受保护默认分支
+          <input type="text" name="default_branch" required>
+        </label>
+      </div>
+      <div class="field-label">
+        <span>允许 AI 修改的白名单目录/文件 <span class="hint">（支持子目录如 src/、tests/ 或根目录文件如 server.py、index.html，严禁填 /；回车添加）</span></span>
+        <div id="edit-proj-paths-editor" class="chip-editor"></div>
+        <input type="hidden" name="allowed_paths">
+      </div>
+      <div class="field-label">
+        <span>独立容器测试 / 构建命令</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+          <button type="button" class="btn btn-outline btn-sm" data-edit-cmd-preset="npm run build">Vue / Node</button>
+          <button type="button" class="btn btn-outline btn-sm" data-edit-cmd-preset="python3 -m unittest discover -s . -p test_*.py">Python 单测</button>
+          <button type="button" class="btn btn-outline btn-sm" data-edit-cmd-preset="python3 -m py_compile server.py">Python 语法检查</button>
+          <button type="button" class="btn btn-outline btn-sm" data-edit-cmd-preset="go test ./...">Go</button>
+        </div>
+        <input type="text" name="command" required>
+      </div>
+      <div class="form-row-2">
+        <label class="field-label">默认负责人 GitLab UID（可选更新）
+          <input type="number" name="owner_id" min="1" placeholder="留空则保持不变">
+        </label>
+        <label class="field-label">默认审核人 GitLab UID（可选更新）
+          <input type="number" name="reviewer_id" min="1" placeholder="留空则保持不变">
+        </label>
+      </div>
+      <label class="field-label">独立测试容器镜像摘要（SHA-256，可选更新）
+        <input type="text" name="test_image_digest" class="mono" placeholder="sha256:... 留空则保持不变">
+      </label>
+      <label class="field-label">变更说明
+        <input type="text" name="reason" value="通过管理后台调整项目目录白名单与测试配置" required>
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" id="btn-cancel-edit-proj" class="btn btn-outline">取消</button>
+        <button type="submit" class="btn btn-primary">保存变更（生成新版本）</button>
       </div>
     </form>
   </dialog>

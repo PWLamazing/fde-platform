@@ -62,6 +62,22 @@ async function apiPost(path, body) {
   return d;
 }
 
+async function apiPut(path, body) {
+  const r = await fetch(path, {
+    method: 'PUT',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (r.status === 401) {
+    window.location.replace('/login');
+    throw new Error('会话已过期，请重新登录');
+  }
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.detail || '保存失败');
+  return d;
+}
+
 // ---------------- App State ----------------
 const state = {
   managedProduct: false,
@@ -332,6 +348,7 @@ function populateProjectSelects(projects) {
       sel.value = prev;
     }
   }
+  renderRegisteredProjectsGrid();
 }
 
 // ---------------- Tab 1: Overview & Onboarding ----------------
@@ -962,16 +979,26 @@ function renderModuleMatrix() {
     .concat(state.matrixMembers.map(m => `<option value="${esc(m.id)}|${esc(m.username)}|${esc(m.name)}">${esc(m.name)} (@${esc(m.username)} · UID:${esc(m.id)})</option>`))
     .join('');
 
+  const simActorSel = $('sim-actor-select');
+  if (simActorSel) {
+    const prevActor = simActorSel.value;
+    simActorSel.innerHTML = '<option value="">— 不指定（使用模块默认负责人）—</option>'
+      + state.matrixMembers.map(m => `<option value="${esc(m.id)}|${esc(m.username)}|${esc(m.name)}">${esc(m.name)} (@${esc(m.username)} · UID:${esc(m.id)})</option>`).join('');
+    if (prevActor) simActorSel.value = prevActor;
+  }
+
   state.matrixModules.forEach((mod, idx) => {
     const owner = mod.owner || {};
     const rev = mod.reviewer || {};
+    const mode = mod.ownership_mode === 'shared' ? 'shared' : 'exclusive';
     const card = document.createElement('div');
     card.className = 'module-card';
     card.dataset.modIdx = String(idx);
     card.innerHTML = `
       <div class="module-card-head">
-        <div style="display:flex;align-items:center;gap:8px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <strong style="font-size:13.5px;">模块 #${idx + 1}</strong>
+          <span class="pill pill-nodot ${mode === 'shared' ? 'mode-badge-shared' : 'mode-badge-exclusive'}" data-mode-pill>${mode === 'shared' ? '公共协作模块' : '专属负责模块'}</span>
           <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--ink-secondary);cursor:pointer;">
             <input type="radio" name="default-module-radio" data-field="is_default" ${mod.is_default ? 'checked' : ''} style="width:auto;">
             <span>设为默认兜底</span>
@@ -979,25 +1006,31 @@ function renderModuleMatrix() {
         </div>
         <button type="button" class="btn btn-ghost btn-sm" data-remove-mod="${idx}" ${state.matrixModules.length <= 1 ? 'disabled' : ''}>删除</button>
       </div>
-      <div class="form-row-2">
-        <label class="field-label">模块标识 (key，小写字母/数字)
+      <div class="form-row-3">
+        <label class="field-label">模块标识 (key)
           <input type="text" class="mono" data-field="key" value="${esc(mod.key || '')}" placeholder="例如 order / auth">
         </label>
         <label class="field-label">模块显示名称
           <input type="text" data-field="name" value="${esc(mod.name || '')}" placeholder="例如 订单与结算">
         </label>
+        <label class="field-label">协作归属模式
+          <select data-field="ownership_mode">
+            <option value="exclusive" ${mode === 'exclusive' ? 'selected' : ''}>专属模块（固定指派下方负责人）</option>
+            <option value="shared" ${mode === 'shared' ? 'selected' : ''}>公共模块（所有人可改，指派给提交人）</option>
+          </select>
+        </label>
       </div>
       <div class="form-row-2">
-        <label class="field-label">负责代码目录前缀（逗号分隔）
-          <input type="text" class="mono" data-field="path_prefixes" value="${esc((mod.path_prefixes || [mod.path_prefix || '.']).join(', '))}" placeholder="例如 src/views/order/, src/api/order/">
+        <label class="field-label">负责代码目录或文件名（逗号分隔）
+          <input type="text" class="mono" data-field="path_prefixes" value="${esc((mod.path_prefixes || [mod.path_prefix || '.']).join(', '))}" placeholder="例如 src/views/order/, server.py, index.html">
         </label>
         <label class="field-label">业务匹配关键词（逗号分隔）
-          <input type="text" data-field="keywords" value="${esc((mod.keywords || []).join(', '))}" placeholder="例如 订单, 支付, 退款, 折扣">
+          <input type="text" data-field="keywords" value="${esc((mod.keywords || []).join(', '))}" placeholder="例如 订单, 支付, 退款, 登录">
         </label>
       </div>
       <div class="form-row-2">
         <div class="proj-item" style="padding:10px;background:#fff;">
-          <div style="font-size:12px;font-weight:600;margin-bottom:6px;">模块负责人 (MR Assignee)</div>
+          <div style="font-size:12px;font-weight:600;margin-bottom:6px;" data-owner-title>${mode === 'shared' ? '公共模块兜底负责人（提交人未知时生效）' : '专属模块负责人 (MR Assignee)'}</div>
           ${state.matrixMembers.length ? `<select data-pick-member="owner" style="margin-bottom:6px;">${memberOptions}</select>` : ''}
           <div class="form-row-2" style="gap:6px;margin-bottom:6px;">
             <input type="number" min="1" data-field="owner_id" value="${esc(owner.id || '')}" placeholder="GitLab UID">
@@ -1006,7 +1039,7 @@ function renderModuleMatrix() {
           <input type="text" class="mono" data-field="owner_feishu" value="${esc(owner.feishu_open_id || '')}" placeholder="飞书 Open ID (ou_...，可选)">
         </div>
         <div class="proj-item" style="padding:10px;background:#fff;">
-          <div style="font-size:12px;font-weight:600;margin-bottom:6px;">代码审核人 (MR Reviewer)</div>
+          <div style="font-size:12px;font-weight:600;margin-bottom:6px;">代码审核人 (MR Reviewer · 合并把关)</div>
           ${state.matrixMembers.length ? `<select data-pick-member="reviewer" style="margin-bottom:6px;">${memberOptions}</select>` : ''}
           <div class="form-row-2" style="gap:6px;margin-bottom:6px;">
             <input type="number" min="1" data-field="reviewer_id" value="${esc(rev.id || '')}" placeholder="GitLab UID">
@@ -1016,6 +1049,21 @@ function renderModuleMatrix() {
         </div>
       </div>
     `;
+    const modeSel = card.querySelector('[data-field="ownership_mode"]');
+    if (modeSel) {
+      modeSel.addEventListener('change', () => {
+        const isShared = modeSel.value === 'shared';
+        const pill = card.querySelector('[data-mode-pill]');
+        const titleEl = card.querySelector('[data-owner-title]');
+        if (pill) {
+          pill.textContent = isShared ? '公共协作模块' : '专属负责模块';
+          pill.className = `pill pill-nodot ${isShared ? 'mode-badge-shared' : 'mode-badge-exclusive'}`;
+        }
+        if (titleEl) {
+          titleEl.textContent = isShared ? '公共模块兜底负责人（提交人未知时生效）' : '专属模块负责人 (MR Assignee)';
+        }
+      });
+    }
     card.querySelectorAll('[data-pick-member]').forEach(sel => {
       sel.addEventListener('change', () => {
         if (!sel.value) return;
@@ -1059,6 +1107,7 @@ function collectModulesFromUI() {
     out.push({
       key: val('key') || 'default',
       name: val('name') || val('key') || '默认模块',
+      ownership_mode: val('ownership_mode') === 'shared' ? 'shared' : 'exclusive',
       path_prefixes: prefixes.length ? prefixes : ['.'],
       keywords,
       owner: makePerson('owner'),
@@ -1069,12 +1118,154 @@ function collectModulesFromUI() {
   return out;
 }
 
+function renderRegisteredProjectsGrid() {
+  const wrap = $('registered-projects-grid');
+  const newPanel = $('new-project-panel');
+  if (!wrap) return;
+  const activePid = $('matrix-project-select')?.value || '';
+  if (!state.projects.length) {
+    wrap.innerHTML = '<div class="empty-state" style="grid-column:1/-1;padding:24px 12px;"><h4>尚未接入任何 GitLab 项目</h4><p>请先在下方填写项目信息完成预检与登记，登记后即可在「步骤 2」配置多模块负责人。</p></div>';
+    if (newPanel) newPanel.hidden = false;
+    return;
+  }
+  wrap.innerHTML = '';
+  for (const p of state.projects) {
+    const cfg = p.current_config || {};
+    const paths = cfg.allowed_paths || [];
+    const cmd = Array.isArray(cfg.command) ? cfg.command.join(' ') : (Array.isArray(cfg.test_command) ? cfg.test_command.join(' ') : '未配置');
+    const modCount = Array.isArray(cfg.modules) ? cfg.modules.length : 0;
+    const isActive = String(p.id) === String(activePid);
+    const card = document.createElement('div');
+    card.className = isActive ? 'managed-proj-card active' : 'managed-proj-card';
+    card.innerHTML = `
+      <div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <strong style="font-size:14.5px;">${esc(p.label)}</strong>
+            <span class="pill pill-info pill-nodot mono">GL#${esc(p.gitlab_project_id)}</span>
+            <span class="pill pill-nodot mono">v${esc(p.config_version || 1)}</span>
+          </div>
+          ${isActive ? '<span class="pill pill-ok pill-nodot">当前配置中</span>' : ''}
+        </div>
+        <div class="proj-meta">
+          <div class="mono" style="font-size:12px;">${esc(p.path)} · 分支 <strong>${esc(p.default_branch || cfg.default_branch || 'main')}</strong></div>
+          <div style="margin-top:4px;">测试命令：<code class="mono">${esc(cmd)}</code> · 模块数：<strong>${modCount}</strong></div>
+        </div>
+        <div class="managed-proj-tags">
+          <span style="font-size:11.5px;color:var(--ink-muted);margin-right:2px;">白名单:</span>
+          ${paths.length ? paths.map(x => `<span class="path-tag">${esc(x)}</span>`).join('') : '<span class="path-tag">未设置</span>'}
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;border-top:1px solid var(--border-card);padding-top:10px;">
+        <button type="button" class="btn btn-outline btn-sm" data-edit-project="${esc(p.id)}">编辑边界与命令</button>
+        <button type="button" class="btn ${isActive ? 'btn-primary' : 'btn-secondary'} btn-sm" data-select-project="${esc(p.id)}">${isActive ? '正在配置模块' : '管理模块分工'}</button>
+      </div>
+    `;
+    card.addEventListener('click', ev => {
+      if (ev.target.closest('[data-edit-project]')) return;
+      const sel = $('matrix-project-select');
+      if (sel) {
+        sel.value = String(p.id);
+        renderRegisteredProjectsGrid();
+        loadProjectModules();
+      }
+    });
+    const editBtn = card.querySelector('[data-edit-project]');
+    if (editBtn) {
+      editBtn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        openEditProjectModal(p);
+      });
+    }
+    wrap.appendChild(card);
+  }
+}
+
+function openEditProjectModal(project) {
+  const modal = $('modal-edit-project');
+  const form = $('form-edit-project');
+  if (!modal || !form || !project) return;
+  const cfg = project.current_config || {};
+  $('edit-proj-title').textContent = `编辑项目边界 · ${project.label}`;
+  $('edit-proj-subtitle').textContent = `${project.path}（GitLab ID ${project.gitlab_project_id} · 当前版本 v${project.config_version || 1}）`;
+  form.elements.project_id.value = project.id;
+  form.elements.label.value = project.label || '';
+  form.elements.default_branch.value = project.default_branch || cfg.default_branch || 'main';
+  const cmdArr = Array.isArray(cfg.command) ? cfg.command : (Array.isArray(cfg.test_command) ? cfg.test_command : []);
+  form.elements.command.value = cmdArr.join(' ');
+  const mods = Array.isArray(cfg.modules) ? cfg.modules : [];
+  const defMod = mods.find(m => m.is_default || m.key === 'default') || mods[0] || {};
+  form.elements.owner_id.value = defMod.owner?.id || '';
+  form.elements.reviewer_id.value = defMod.reviewer?.id || '';
+  form.elements.test_image_digest.value = cfg.image_digest || '';
+  form.elements.reason.value = '通过管理后台调整项目目录白名单与测试配置';
+  state.chipEditors.editProjPaths.setValues((cfg.allowed_paths || []).join(','));
+  modal.showModal();
+}
+
+$('btn-close-edit-proj')?.addEventListener('click', () => $('modal-edit-project').close());
+$('btn-cancel-edit-proj')?.addEventListener('click', () => $('modal-edit-project').close());
+document.querySelectorAll('[data-edit-cmd-preset]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    $('form-edit-project').elements.command.value = btn.dataset.editCmdPreset;
+  });
+});
+
+$('form-edit-project')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const pid = Number(fd.get('project_id'));
+  const paths = state.chipEditors.editProjPaths.getValues();
+  if (!paths.length) {
+    showToast('请至少添加一个白名单目录或文件名（严禁填 /）', true);
+    return;
+  }
+  const ownerRaw = String(fd.get('owner_id') || '').trim();
+  const revRaw = String(fd.get('reviewer_id') || '').trim();
+  const digestRaw = String(fd.get('test_image_digest') || '').trim();
+  const payload = {
+    label: String(fd.get('label') || '').trim(),
+    default_branch: String(fd.get('default_branch') || '').trim(),
+    allowed_paths: paths,
+    command: String(fd.get('command') || '').trim().split(/\s+/).filter(Boolean),
+    owner_id: ownerRaw ? Number(ownerRaw) : null,
+    reviewer_id: revRaw ? Number(revRaw) : null,
+    test_image_digest: digestRaw || null,
+    reason: String(fd.get('reason') || '').trim(),
+  };
+  try {
+    const res = await apiPut(`/api/product/projects/${encodeURIComponent(pid)}`, payload);
+    showToast(res.message || '项目边界配置已更新');
+    $('modal-edit-project').close();
+    await loadOverview();
+    if ($('matrix-project-select')) $('matrix-project-select').value = String(pid);
+    renderRegisteredProjectsGrid();
+    await loadProjectModules();
+  } catch (err) {
+    showToast('更新失败: ' + err.message, true);
+  }
+});
+
+$('btn-toggle-new-project')?.addEventListener('click', () => {
+  const panel = $('new-project-panel');
+  if (!panel) return;
+  panel.hidden = !panel.hidden;
+  if (!panel.hidden) panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+});
+$('btn-close-new-project')?.addEventListener('click', () => {
+  const panel = $('new-project-panel');
+  if (panel) panel.hidden = true;
+});
+
 async function loadProjectModules() {
   const sel = $('matrix-project-select');
+  const bar = $('matrix-active-project-bar');
   const pid = sel?.value;
+  renderRegisteredProjectsGrid();
   if (!pid) {
     state.matrixModules = [];
     state.matrixMembers = [];
+    if (bar) bar.hidden = true;
     renderModuleMatrix();
     return;
   }
@@ -1082,6 +1273,22 @@ async function loadProjectModules() {
     const d = await apiGet(`/api/product/projects/${encodeURIComponent(pid)}/modules`);
     state.matrixModules = d.modules || [];
     state.matrixMembers = d.gitlab_members || [];
+    if (bar && d.project) {
+      const p = d.project;
+      const paths = p.allowed_paths || [];
+      bar.hidden = false;
+      bar.innerHTML = `
+        <div>
+          正在为 <strong>${esc(p.label)}</strong>（<code class="mono">${esc(p.path)}</code> · GitLab ID <strong>${esc(p.gitlab_project_id)}</strong> · 配置 v${esc(p.config_version)}）配置模块分工
+          <span style="margin-left:10px;color:var(--ink-secondary);">仓库白名单范围：${paths.length ? paths.map(x => `<span class="path-tag">${esc(x)}</span>`).join(' ') : '未设置'}</span>
+        </div>
+        <button type="button" class="btn btn-outline btn-sm" id="btn-bar-edit-proj">编辑本项目白名单</button>
+      `;
+      $('btn-bar-edit-proj')?.addEventListener('click', () => {
+        const fullProj = state.projects.find(x => String(x.id) === String(pid));
+        if (fullProj) openEditProjectModal(fullProj);
+      });
+    }
     renderModuleMatrix();
   } catch (e) {
     showToast('加载模块责任矩阵失败: ' + e.message, true);
@@ -1096,6 +1303,7 @@ $('btn-add-module').addEventListener('click', () => {
   state.matrixModules.push({
     key: `module_${n}`,
     name: `业务模块 ${n}`,
+    ownership_mode: 'exclusive',
     path_prefixes: ['src/'],
     keywords: [],
     owner: null,
@@ -1124,7 +1332,8 @@ $('btn-save-modules').addEventListener('click', async () => {
     showToast(res.message || '模块责任矩阵已保存');
     state.matrixModules = res.modules || modules;
     renderModuleMatrix();
-    loadOverview();
+    await loadOverview();
+    renderRegisteredProjectsGrid();
   } catch (e) {
     showToast('保存责任矩阵失败: ' + e.message, true);
   }
@@ -1141,10 +1350,17 @@ $('btn-run-route-sim').addEventListener('click', async () => {
   out.innerHTML = '<div class="pill pill-info">正在计算模块匹配结果...</div>';
   try {
     const rawPaths = ($('sim-changed-paths').value || '').split(/[,，\n]+/).map(s => s.trim()).filter(Boolean);
+    const actorVal = $('sim-actor-select')?.value || '';
+    let actorObj = null;
+    if (actorVal) {
+      const [uid, uname, name] = actorVal.split('|');
+      actorObj = { id: Number(uid), username: uname, name: name || uname, feishu_open_id: '' };
+    }
     const res = await apiPost(`/api/product/projects/${encodeURIComponent(pid)}/route-preview`, {
       title: ($('sim-issue-title').value || '').trim(),
       description: '',
       changed_paths: rawPaths,
+      actor: actorObj,
       modules_override: collectModulesFromUI(),
     });
     const stageLabels = {
@@ -1156,6 +1372,7 @@ $('btn-run-route-sim').addEventListener('click', async () => {
     const modsHtml = (res.matched_modules || []).map(m => `
       <div style="margin-bottom:6px;">
         <span class="pill pill-info pill-nodot">${esc(m.name)} (${esc(m.key)})</span>
+        <span class="pill pill-nodot ${m.ownership_mode === 'shared' ? 'mode-badge-shared' : 'mode-badge-exclusive'}" style="margin-left:4px;">${m.ownership_mode === 'shared' ? '公共模块' : '专属模块'}</span>
         <span style="font-size:12px;color:var(--ink-secondary);margin-left:6px;">${esc((m.reasons || []).join('；'))}</span>
       </div>
     `).join('');
@@ -1229,8 +1446,15 @@ $('register-form').addEventListener('submit', async e => {
         </div>
       </div>
     `;
-    showToast(res.status === 'registered-disabled' ? '项目已登记（默认禁用自动执行）' : 'GitLab 项目连通性预检通过');
-    loadOverview();
+    const isRegistered = res.status === 'registered-disabled' || res.status === 'already-registered';
+    showToast(isRegistered ? '项目已登记成功，可直接配置模块分工！' : 'GitLab 项目连通性预检通过');
+    await loadOverview();
+    if (isRegistered && res.project_id) {
+      if ($('matrix-project-select')) $('matrix-project-select').value = String(res.project_id);
+      if ($('new-project-panel')) $('new-project-panel').hidden = true;
+      renderRegisteredProjectsGrid();
+      await loadProjectModules();
+    }
   } catch (err) {
     out.textContent = err.message;
     sum.innerHTML = `<div class="pill pill-err">预检未通过: ${esc(err.message)}</div>`;
@@ -1537,8 +1761,9 @@ $('form-new-task').addEventListener('submit', async e => {
 $('btn-refresh-all').addEventListener('click', loadOverview);
 
 // ---------------- Boot ----------------
-state.chipEditors.regPaths = createChipEditor('reg-paths-editor', $('register-form').elements.allowed_paths, '输入目录如 src/ 回车添加');
+state.chipEditors.regPaths = createChipEditor('reg-paths-editor', $('register-form').elements.allowed_paths, '输入目录或文件名如 src/、server.py 回车添加');
 state.chipEditors.regPaths.setValues('src/');
+state.chipEditors.editProjPaths = createChipEditor('edit-proj-paths-editor', $('form-edit-project').elements.allowed_paths, '输入目录或文件名如 src/、server.py 回车添加');
 state.chipEditors.chats = createChipEditor('chats-chip-editor', $('settings-form').elements.feishu_allowed_chats, '输入群 ID (oc_...) 回车添加');
 state.chipEditors.users = createChipEditor('users-chip-editor', $('settings-form').elements.feishu_allowed_users, '输入成员 Open ID (ou_...) 回车添加');
 

@@ -279,6 +279,7 @@ def render(settings):
     # packaging controls service identities, network endpoints and data paths.
     gateway = {
         **execution.get("gateway", {}), **database["gateway"], "resident": resident,
+        "default_test_image": execution.get("supervisor", {}).get("test_image", ""),
         "gitlab_internal": gitlab, "gitlab_read_token": access_token, "resident_token": resident_token,
         "worker_tokens": {"resident-worker": worker_token}, "supervisor_bridge_key": bridge_key,
         "worker_enabled": resident.get("enabled", False), "supervisor_bridge_enabled": resident.get("enabled", False),

@@ -36,14 +36,36 @@ def git_get(path, project_id=2):
         return response.json()
 
 
-def resource_config(cfg, project_id):
+def resource_config(cfg, project_id, parent_policy=None, default_image=''):
     resources = cfg.get('resources')
     if resources is None:
-        return cfg['resource']
-    resource = resources.get(str(project_id))
-    if resource is None:
-        raise TaskRevoked('project has no configured execution resource')
-    return resource
+        base = dict(cfg['resource'])
+    else:
+        resource = resources.get(str(project_id))
+        if resource is None:
+            raise TaskRevoked('project has no configured execution resource')
+        base = dict(resource)
+    pol = parent_policy if isinstance(parent_policy, dict) else {}
+    repo = base.get('repository') or pol.get('repository') or ''
+    slug = repo.replace('/', '-') or f'project-{project_id}'
+    base.setdefault('worker_id', 'resident-worker')
+    base.setdefault('work_dir', pol.get('work_dir') or f'/var/lib/fde-agent/workspaces/{slug}')
+    if 'allowed_paths' not in base and pol.get('allowed_paths'):
+        base['allowed_paths'] = list(pol['allowed_paths'])
+    if 'command' not in base:
+        cmd = pol.get('command') or pol.get('test_command')
+        if cmd:
+            base['command'] = list(cmd)
+    base.setdefault('timeout_seconds', int(pol.get('timeout_seconds') or 180))
+    base.setdefault('concurrency', 1)
+    if not base.get('image_digest'):
+        base['image_digest'] = pol.get('image_digest') or default_image
+    base.setdefault('revision', int(pol.get('version') or 1))
+    return base
+
+
+def _auth_ref(resident_cfg):
+    return str(resident_cfg.get('authorization_ref') or 'fde-resident-policy-v1')
 
 
 def baseline(project_id, branch_name):
@@ -59,7 +81,7 @@ def current_task(task_id):
         row = conn.execute('SELECT t.*,l.grant_data FROM tasks t JOIN intake_execution_links l ON l.task_id=t.id WHERE t.id=%s', (task_id,)).fetchone()
         if not row or row['grant_data'].get('provenance') != PROVENANCE:
             raise TaskRevoked('resident grant required')
-        if row['grant_data'].get('authorization_ref') != cfg['resident']['authorization_ref']:
+        if row['grant_data'].get('authorization_ref') != _auth_ref(cfg['resident']):
             raise TaskRevoked('resident policy instance differs')
         parent = conn.execute('SELECT * FROM tasks WHERE id=%s', (row['policy']['parent_intake_id'],)).fetchone()
         if not parent or not eligible(parent, cfg['resident']):
@@ -68,7 +90,9 @@ def current_task(task_id):
     internal_project_id = int(row['project_id'])
     gitlab_project_id = int(row['policy'].get('gitlab_project_id', internal_project_id))
     resource = row['grant_data']['resource']
-    configured = ResourcePolicy.model_validate_json(json.dumps(resource_config(cfg['resident'], internal_project_id))).model_dump(mode='json')
+    configured = ResourcePolicy.model_validate_json(
+        json.dumps(resource_config(cfg['resident'], internal_project_id, parent['policy'], cfg.get('default_test_image', '')))
+    ).model_dump(mode='json')
     if resource != configured:
         raise TaskRevoked('resource configuration changed')
     project_branch = row['policy'].get('default_branch','main')
@@ -108,7 +132,7 @@ async def boundary(request: Request, call_next):
         supplied = request.headers.get('x-fde-worker-auth', '')
         resources = resident.get('resources')
         resource_values = resources.values() if resources is not None else (resident['resource'],)
-        allowed_workers = {resource.get('worker_id') for resource in resource_values}
+        allowed_workers = {resource.get('worker_id') or 'resident-worker' for resource in resource_values}
         if worker not in allowed_workers:
             expected = ''
     elif path == '/internal/supervisor/authorize':
@@ -170,15 +194,16 @@ def poll():
         project_ids = [int(key) for key in resources]
         if not project_ids:
             return {'tasks': []}
+    allow_any = bool(cfg.get('allow_any_bound_member', False))
     with app.state.pool.connection() as conn:
         rows = conn.execute("""
             SELECT t.* FROM tasks t
             WHERE t.source='feishu-intake' AND t.state='new' AND t.execution_id IS NULL
-              AND t.created_at>=%s AND t.creator_id=%s AND starts_with(t.title,'FDE-AUTO ')
+              AND t.created_at>=%s AND (%s OR t.creator_id=%s) AND starts_with(t.title,'FDE-AUTO ')
               AND (%s::integer[] IS NULL OR t.project_id=ANY(%s::integer[]))
               AND NOT EXISTS (SELECT 1 FROM intake_execution_links l WHERE l.parent_id=t.id)
             ORDER BY t.created_at,t.id LIMIT 50
-        """, (cfg['not_before'], cfg['creator_id'], project_ids, project_ids)).fetchall()
+        """, (cfg['not_before'], allow_any, cfg.get('creator_id', 0), project_ids, project_ids)).fetchall()
     return {'tasks': [{k: r[k] for k in ('id', 'title', 'description', 'base_sha', 'policy')}
                       for r in rows if eligible(r, cfg)]}
 
@@ -208,8 +233,14 @@ def admit(body: Admit):
     service = IntakeExecution(app.state.pool,
         member_provider=lambda uid: git_get('/members/all/' + str(uid), gitlab_project_id),
         baseline_provider=lambda _pid: baseline(gitlab_project_id, branch_name))
-    result = service.create(body.parent_id, resource=ResourcePolicy.model_validate_json(json.dumps(resource_config(cfg, internal_project_id))),
-        authorization_ref=cfg['authorization_ref'], generation_mode='resident')
+    result = service.create(
+        body.parent_id,
+        resource=ResourcePolicy.model_validate_json(
+            json.dumps(resource_config(cfg, internal_project_id, row['policy'], app.state.settings.get('default_test_image', '')))
+        ),
+        authorization_ref=_auth_ref(cfg),
+        generation_mode='resident',
+    )
     current_task(UUID(result['task_id']))
     return result
 

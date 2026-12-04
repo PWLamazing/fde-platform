@@ -1631,6 +1631,18 @@ def _current_gitlab_session(request: Request) -> dict | None:
     return sess
 
 
+def _gitlab_oauth_configured() -> bool:
+    settings = _load_system_settings()
+    return bool((settings.get("gitlab_oauth_client_id") or "").strip() and (settings.get("gitlab_oauth_client_secret") or "").strip())
+
+
+def _revoke_gitlab_session(request: Request, response: Response) -> None:
+    sid = request.cookies.get(GL_SESSION_COOKIE, "")
+    if sid:
+        _GL_OAUTH_SESSIONS.pop(hashlib.sha256(sid.encode("utf-8")).hexdigest(), None)
+    response.delete_cookie(GL_SESSION_COOKIE, path="/")
+
+
 def _record_review_audit(
     actor_id: int,
     actor_name: str,
@@ -1737,7 +1749,9 @@ def gitlab_oauth_login(request: Request):
 def gitlab_oauth_callback(request: Request, state: str = "", code: str = "", error: str = ""):
     _prune_oauth_stores()
     if error:
-        return RedirectResponse(f"/?gitlab_error={urllib.parse.quote(error)}#tab-tasks", status_code=303)
+        target = "/login" if not getattr(request.state, "console_user", None) else "/"
+        suffix = "" if target == "/login" else "#tab-tasks"
+        return RedirectResponse(f"{target}?gitlab_error={urllib.parse.quote(error)}{suffix}", status_code=303)
     cookie_state = request.cookies.get(GL_STATE_COOKIE, "")
     if not state or not code or not cookie_state or not hmac.compare_digest(cookie_state, state):
         raise HTTPException(400, "GitLab OAuth 状态校验失败，请重新发起关联")
@@ -1802,10 +1816,7 @@ def gitlab_oauth_callback(request: Request, state: str = "", code: str = "", err
 
 @router.post("/gitlab/oauth/logout")
 def gitlab_oauth_logout(request: Request, response: Response):
-    sid = request.cookies.get(GL_SESSION_COOKIE, "")
-    if sid:
-        _GL_OAUTH_SESSIONS.pop(hashlib.sha256(sid.encode("utf-8")).hexdigest(), None)
-    response.delete_cookie(GL_SESSION_COOKIE, path="/")
+    _revoke_gitlab_session(request, response)
     return {"ok": True}
 
 

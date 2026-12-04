@@ -81,6 +81,9 @@ async function apiPut(path, body) {
 // ---------------- App State ----------------
 const state = {
   managedProduct: false,
+  role: 'admin',
+  isAdmin: true,
+  authMode: '',
   projects: [],
   tasksData: null,
   taskView: 'split',
@@ -92,6 +95,8 @@ const state = {
   matrixModules: [],
   matrixMembers: [],
 };
+
+const ADMIN_ONLY_TABS = new Set(['tab-pipeline', 'tab-register', 'tab-audit', 'tab-settings']);
 
 // ---------------- Reusable Tag Chip Editor ----------------
 function createChipEditor(containerId, hiddenInput, placeholder) {
@@ -170,6 +175,9 @@ function createChipEditor(containerId, hiddenInput, placeholder) {
 
 // ---------------- Navigation & Sidebar ----------------
 function switchTab(tabId) {
+  if (!state.isAdmin && ADMIN_ONLY_TABS.has(tabId)) {
+    tabId = 'tab-tasks';
+  }
   document.querySelectorAll('.nav-item').forEach(btn => {
     const active = btn.dataset.tab === tabId;
     btn.classList.toggle('active', active);
@@ -184,11 +192,11 @@ function switchTab(tabId) {
   });
   if (tabId === 'tab-overview') loadOverview();
   if (tabId === 'tab-tasks') loadTasks();
-  if (tabId === 'tab-pipeline') populatePipelineTaskPicker();
-  if (tabId === 'tab-register') loadProjectModules();
+  if (tabId === 'tab-pipeline' && state.isAdmin) populatePipelineTaskPicker();
+  if (tabId === 'tab-register' && state.isAdmin) loadProjectModules();
   if (tabId === 'tab-knowledge') loadKnowledgeAndBindings();
-  if (tabId === 'tab-audit') loadAudit();
-  if (tabId === 'tab-settings') loadSettings();
+  if (tabId === 'tab-audit' && state.isAdmin) loadAudit();
+  if (tabId === 'tab-settings' && state.isAdmin) loadSettings();
 }
 
 document.querySelectorAll('.nav-item').forEach(btn => {
@@ -221,11 +229,15 @@ async function loadGitlabOAuthStatus() {
     if (hint && gl.callback_url) hint.textContent = gl.callback_url;
     const btn = $('btn-gitlab-identity');
     if (btn) {
-      if (gl.connected && gl.user) {
+      if (!state.isAdmin) {
+        btn.hidden = true;
+      } else if (gl.connected && gl.user) {
+        btn.hidden = false;
         btn.className = 'btn btn-secondary btn-sm';
         btn.textContent = `GitLab: @${gl.user.username}`;
         btn.title = `已绑定真实审核身份 ${gl.user.name} (@${gl.user.username})，点击可解除关联`;
       } else {
+        btn.hidden = false;
         btn.className = 'btn btn-outline btn-sm';
         btn.textContent = '关联 GitLab 身份';
         btn.title = gl.oauth_configured
@@ -264,15 +276,48 @@ $('btn-gitlab-identity').addEventListener('click', async () => {
 });
 
 // ---------------- Auth Status, Change Password & Logout ----------------
+function applyRoleVisibility() {
+  document.querySelectorAll('[data-admin-only="true"]').forEach(el => {
+    el.hidden = !state.isAdmin;
+  });
+  const jumpReg = $('btn-jump-register');
+  if (jumpReg) jumpReg.hidden = !state.isAdmin;
+  const glBtn = $('btn-gitlab-identity');
+  if (glBtn && !state.isAdmin) glBtn.hidden = true;
+}
+
 async function loadAuthStatus() {
   try {
     const auth = await apiGet('/api/product/auth/status');
-    $('user-display-name').textContent = auth.username || 'admin';
-    $('user-auth-mode-label').textContent = auth.managed_product
-      ? (auth.auth_mode === 'cookie' ? '独立产品模式 · 会话已验证' : '独立产品模式 · 凭据已验证')
-      : '本地联调模式';
-    $('runtime-mode-chip').textContent = auth.managed_product ? 'Docker 独立产品模式' : '本地联调模式';
+    state.role = auth.role || (auth.is_admin === false ? 'member' : 'admin');
+    state.isAdmin = state.role === 'admin';
+    state.authMode = auth.auth_mode || '';
+    const displayName = state.isAdmin
+      ? (auth.username || 'admin')
+      : `@${auth.username || 'member'}`;
+    $('user-display-name').textContent = displayName;
+    const avatar = document.querySelector('#btn-user-menu .user-avatar');
+    if (avatar) {
+      avatar.textContent = (auth.username || 'A').charAt(0).toUpperCase();
+    }
+    const ddName = $('user-dropdown-name');
+    if (ddName) {
+      ddName.textContent = state.isAdmin
+        ? `管理员 (${auth.username || 'admin'})`
+        : `${auth.display_name || auth.username} (@${auth.username})`;
+    }
+    $('user-auth-mode-label').textContent = !auth.managed_product
+      ? '本地联调模式'
+      : state.isAdmin
+        ? (auth.auth_mode === 'cookie' ? '系统管理员 · 完整管理权限' : '系统管理员 · 凭据已验证')
+        : 'GitLab 成员 · 代码评审与审批权限';
+    $('runtime-mode-chip').textContent = !auth.managed_product
+      ? '本地联调模式'
+      : state.isAdmin
+        ? 'Docker 独立产品模式 · 管理员'
+        : '研发 / 审核协同工作台';
     $('btn-logout').hidden = !auth.managed_product;
+    applyRoleVisibility();
   } catch (_) {}
 }
 
@@ -353,6 +398,7 @@ function populateProjectSelects(projects) {
 
 // ---------------- Tab 1: Overview & Onboarding ----------------
 async function loadOnboarding() {
+  if (!state.isAdmin) return;
   try {
     const ob = await apiGet('/api/product/onboarding');
     const card = $('onboarding-card');
@@ -1521,7 +1567,7 @@ async function loadKnowledgeAndBindings() {
   try {
     const [kb, bd] = await Promise.all([
       apiGet('/api/product/knowledge'),
-      apiGet('/api/product/feishu-bindings'),
+      state.isAdmin ? apiGet('/api/product/feishu-bindings') : Promise.resolve({ bindings: [] }),
     ]);
 
     // Feishu bindings table
@@ -1905,19 +1951,28 @@ state.chipEditors.chats = createChipEditor('chats-chip-editor', $('settings-form
 state.chipEditors.users = createChipEditor('users-chip-editor', $('settings-form').elements.feishu_allowed_users, '输入成员 Open ID (ou_...) 回车添加');
 
 (async function boot() {
-  await Promise.all([loadAuthStatus(), loadGitlabOAuthStatus()]);
+  await loadAuthStatus();
+  await loadGitlabOAuthStatus();
   const params = new URLSearchParams(window.location.search);
   if (params.get('gitlab_connected') === '1') {
-    showToast(state.gitlabOAuth.user ? `已关联 GitLab 真实审核身份：@${state.gitlabOAuth.user.username}` : 'GitLab 审核身份关联成功');
+    const who = state.gitlabOAuth.user ? `@${state.gitlabOAuth.user.username}` : '';
+    showToast(
+      state.isAdmin
+        ? (who ? `已关联 GitLab 真实审核身份：${who}` : 'GitLab 审核身份关联成功')
+        : (who ? `已使用 GitLab 账号 ${who} 登录研发协同工作台` : 'GitLab 登录成功')
+    );
     window.history.replaceState({}, '', window.location.pathname + window.location.hash);
   } else if (params.get('gitlab_error')) {
     showToast('GitLab 授权已取消或失败: ' + params.get('gitlab_error'), true);
     window.history.replaceState({}, '', window.location.pathname + window.location.hash);
   }
   const hashTab = window.location.hash.replace(/^#/, '');
-  if (hashTab && $(hashTab)?.classList.contains('tab-panel')) {
+  if (hashTab && $(hashTab)?.classList.contains('tab-panel') && (state.isAdmin || !ADMIN_ONLY_TABS.has(hashTab))) {
     await loadOverview();
     switchTab(hashTab);
+  } else if (!state.isAdmin) {
+    await loadOverview();
+    switchTab('tab-tasks');
   } else {
     loadOverview();
   }

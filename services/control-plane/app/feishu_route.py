@@ -68,7 +68,8 @@ def register(app,git_request):
                 raise IntakeError(403,'default-branch-protection-changed')
             return branch.get('commit',{}).get('id')
         return relay,message,PostgresIntake(app.state.pool,identity_key=identity_key,
-            member_provider=member,baseline_provider=baseline)
+            member_provider=member,baseline_provider=baseline,
+            ai_router_config=settings.get('ai_router'))
 
     @app.post('/internal/feishu/messages')
     async def intake(request: Request):

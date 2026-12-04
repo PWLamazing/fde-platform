@@ -202,9 +202,10 @@ def ref_hash(app_id,identifier):
 
 
 class PostgresIntake:
-    def __init__(self,pool,*,identity_key,member_provider,baseline_provider):
+    def __init__(self,pool,*,identity_key,member_provider,baseline_provider,ai_router_config=None):
         self.pool=pool;self.identity_key=identity_key
         self.member_provider=member_provider;self.baseline_provider=baseline_provider
+        self.ai_router_config=ai_router_config if isinstance(ai_router_config,dict) else None
 
     def _audit_denial(self,relay,code,message_key=None):
         # No group text, raw user IDs, secrets, auth headers or model content.
@@ -438,6 +439,7 @@ class PostgresIntake:
             reporter_label=parsed_label or (f'群内非研发提单人({message.sender_open_id[:10]}...)' if is_reporter else '')
             from .module_router import resolve_mr_assignment
             actor_info={'id':current['gitlab_user_id'],'username':current['gitlab_username'],'feishu_open_id':message.sender_open_id}
+            ai_enabled=bool(self.ai_router_config and self.ai_router_config.get('enabled'))
             routing=resolve_mr_assignment(
                 cfg_modules,
                 title=title,
@@ -445,8 +447,11 @@ class PostgresIntake:
                 actor=actor_info,
                 actor_is_reporter=is_reporter,
                 reporter_label=reporter_label,
+                ai_model_config=self.ai_router_config if ai_enabled else None,
+                ai_mode='auto' if ai_enabled else 'off',
+                ai_timeout=6.0,
             )
-            selected_module=routing['primary_module_key'] if routing['stage']=='issue_text' and routing['primary_module_key'] in matched_keys else fallback_module_key
+            selected_module=routing['primary_module_key'] if routing['stage'] in ('issue_text','ai_semantic') and routing['primary_module_key'] in matched_keys else fallback_module_key
             policy={**revision['config'],'version':revision['version'],'module_key':selected_module,
                 # `project_id` is the internal FDE registry key; GitLab uses
                 # the external project id stored in the selected revision.

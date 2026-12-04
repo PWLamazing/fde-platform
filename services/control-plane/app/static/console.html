@@ -451,16 +451,23 @@
                 <div id="module-matrix-list" class="stack-list"></div>
               </div>
               <div class="form-section" style="margin:0;">
-                <h4 class="form-section-title">在线路由模拟测试器</h4>
-                <p class="card-sub" style="margin-top:-4px;">不用真的发飞书任务，随时输入问题或模拟改动文件路径，立即验证会命中哪个模块、指派给谁（改动路径优先于关键词）。</p>
+                <h4 class="form-section-title">在线路由模拟测试器（支持 AI 语义路由）</h4>
+                <p class="card-sub" style="margin-top:-4px;">输入大白话问题或模拟改动文件路径，立即验证命中哪个模块与负责人：<strong>路径精准 → 关键词快配 → AI 大模型语义理解 → 兜底</strong>。</p>
+                <label class="field-label">AI 语义路由策略
+                  <select id="sim-ai-mode">
+                    <option value="auto" selected>智能混合：关键词未命中时自动调用已配置大模型（推荐）</option>
+                    <option value="always">AI 优先：始终由已配置大模型综合语义判断</option>
+                    <option value="off">仅规则匹配（不调用 AI 大模型）</option>
+                  </select>
+                </label>
                 <label class="field-label">模拟提交人（可选，用于验证「公共模块」按提交人指派）
                   <select id="sim-actor-select"><option value="">— 不指定（使用模块默认负责人）—</option></select>
                 </label>
-                <label class="field-label">模拟问题标题 / 飞书描述
-                  <input id="sim-issue-title" type="text" placeholder="例如：订单页点击退款时报错 500">
+                <label class="field-label">模拟问题标题 / 飞书大白话描述
+                  <input id="sim-issue-title" type="text" placeholder="例如：手机号填错没弹窗提示，而且字体太淡看不清">
                 </label>
                 <label class="field-label">模拟改动文件路径（可选，逗号或换行分隔）
-                  <textarea id="sim-changed-paths" rows="2" class="mono" placeholder="例如：server.py, src/views/order/refund.ts"></textarea>
+                  <textarea id="sim-changed-paths" rows="2" class="mono" placeholder="例如：server.py, form.js, styles.css"></textarea>
                 </label>
                 <div>
                   <button id="btn-run-route-sim" type="button" class="btn btn-secondary btn-sm">模拟路由匹配</button>
@@ -726,6 +733,16 @@
                   <label class="field-label">模型 API Key
                     <input type="password" name="model_api_key" autocomplete="off" placeholder="sk-...（保持 **** 不修改）">
                   </label>
+                  <div class="toggle-row" style="margin-top:8px;">
+                    <div class="toggle-info">
+                      <strong>启用 AI 语义模块路由（飞书大白话提单自动找负责人）</strong>
+                      <span>当测试/运营用大白话提问题且未命中关键词时，自动调用上方配置的大模型语义匹配对应模块与研发负责人（超时自动降级兜底）</span>
+                    </div>
+                    <label class="switch">
+                      <input id="toggle-ai-semantic-routing" type="checkbox" checked>
+                      <span class="slider"></span>
+                    </label>
+                  </div>
                 </div>
 
                 <!-- 5. Resident Visual Controls (Managed Mode) -->

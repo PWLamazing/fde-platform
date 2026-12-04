@@ -109,6 +109,7 @@ def defaults():
         "model_name": "gpt-4o",
         "model_reasoning_effort": "",
         "model_api_style": "auto",
+        "ai_semantic_routing_enabled": True,
     }
 
 
@@ -326,7 +327,14 @@ def render(settings):
         "supervisor": supervisor,
         "broker": broker,
         "feishu": {**relay, **database["feishu"], "gitlab_internal": gitlab,
-                   "feishu_gitlab_read_token": access_token, "feishu_intake_enabled": feishu_enabled},
+                   "feishu_gitlab_read_token": access_token, "feishu_intake_enabled": feishu_enabled,
+                   "ai_router": {
+                       "enabled": bool(settings.get("ai_semantic_routing_enabled", True)) and bool(settings.get("model_base_url")) and bool(model_name),
+                       "base_url": settings.get("model_base_url", ""),
+                       "key": settings.get("model_api_key", ""),
+                       "model": model_name,
+                       "api_style": model_api_style,
+                   }},
         "feishu-bridge": feishu_bridge,
         "knowledge": {"gitlab_origin": gitlab, "allow_internal_http": gitlab.startswith("http://"),
                       "database": "/var/lib/fde-p7/knowledge.sqlite", "projects": knowledge},

@@ -989,6 +989,7 @@ class SystemSettingsModel(BaseModel):
     model_reasoning_effort: str = Field(default="", max_length=40)
     model_api_style: str = Field(default="auto", max_length=32)
     model_api_key: str = Field(default="", max_length=240)
+    ai_semantic_routing_enabled: bool = True
     context_sync_interval_seconds: int = Field(default=60, ge=15, le=3600)
     feishu_runtime_json: str = Field(default="", max_length=32768)
     resident_runtime_json: str = Field(default="", max_length=65536)
@@ -1945,6 +1946,7 @@ class ModuleRulePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     key: str = Field(min_length=1, max_length=40, pattern=r"^[a-z][a-z0-9_-]*$")
     name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=240)
     ownership_mode: str = Field(default="exclusive", pattern=r"^(exclusive|shared)$")
     path_prefixes: list[str] = Field(min_length=1, max_length=20)
     keywords: list[str] = Field(default_factory=list, max_length=40)
@@ -1967,6 +1969,7 @@ class RoutePreviewRequest(BaseModel):
     actor: ModulePersonPayload | None = None
     actor_is_reporter: bool = False
     reporter_label: str = Field(default="", max_length=80)
+    ai_mode: str = Field(default="auto", pattern=r"^(auto|always|off)$")
     modules_override: list[ModuleRulePayload] | None = None
 
 
@@ -2106,6 +2109,24 @@ def product_save_project_modules(project_id: int, body: ProjectModulesUpdateRequ
     }
 
 
+def _ai_router_model_config() -> tuple[dict | None, bool]:
+    """Build LLM routing config from saved system AI model settings."""
+    settings = _load_system_settings()
+    enabled = bool(settings.get("ai_semantic_routing_enabled", True))
+    base_url = str(settings.get("model_base_url") or "").strip()
+    model_name = str(settings.get("model_name") or "").strip()
+    api_key = str(settings.get("model_api_key") or "").strip()
+    api_style = str(settings.get("model_api_style") or "auto").strip().lower()
+    if not base_url or not model_name:
+        return None, False
+    return {
+        "base_url": base_url,
+        "model": model_name,
+        "key": api_key,
+        "api_style": api_style,
+    }, enabled
+
+
 @router.post("/projects/{project_id}/route-preview")
 def product_route_preview(project_id: int, body: RoutePreviewRequest):
     """Simulate owner/reviewer routing for an issue description or modified file list."""
@@ -2129,6 +2150,11 @@ def product_route_preview(project_id: int, body: RoutePreviewRequest):
             raise HTTPException(404, "项目配置不存在")
         modules = (rows[0].get("config") or {}).get("modules") or []
 
+    ai_cfg, global_ai_enabled = _ai_router_model_config()
+    effective_ai_mode = body.ai_mode
+    if effective_ai_mode == "auto" and not global_ai_enabled:
+        effective_ai_mode = "off"
+
     return resolve_mr_assignment(
         modules,
         changed_paths=body.changed_paths,
@@ -2137,6 +2163,9 @@ def product_route_preview(project_id: int, body: RoutePreviewRequest):
         actor=body.actor.model_dump() if body.actor else None,
         actor_is_reporter=body.actor_is_reporter,
         reporter_label=body.reporter_label,
+        ai_model_config=ai_cfg if effective_ai_mode != "off" else None,
+        ai_mode=effective_ai_mode,
+        ai_timeout=12.0,
     )
 
 

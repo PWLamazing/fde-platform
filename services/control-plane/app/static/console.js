@@ -1025,10 +1025,13 @@ function renderModuleMatrix() {
         <label class="field-label">负责代码目录或文件名（逗号分隔）
           <input type="text" class="mono" data-field="path_prefixes" value="${esc((mod.path_prefixes || [mod.path_prefix || '.']).join(', '))}" placeholder="例如 src/views/order/, server.py, index.html">
         </label>
-        <label class="field-label">业务匹配关键词（逗号分隔）
+        <label class="field-label">业务匹配关键词（逗号分隔，快速命中）
           <input type="text" data-field="keywords" value="${esc((mod.keywords || []).join(', '))}" placeholder="例如 订单, 支付, 退款, 登录">
         </label>
       </div>
+      <label class="field-label">模块职责说明（可选 · 供 AI 大模型理解大白话提问）
+        <input type="text" data-field="description" value="${esc(mod.description || '')}" placeholder="例如：负责页面配色、字体排版、按钮视觉与响应式样式调整">
+      </label>
       <div class="form-row-2">
         <div class="proj-item" style="padding:10px;background:#fff;">
           <div style="font-size:12px;font-weight:600;margin-bottom:6px;" data-owner-title>${mode === 'shared' ? '公共模块兜底负责人（提交人未知时生效）' : '专属模块负责人 (MR Assignee)'}</div>
@@ -1108,6 +1111,7 @@ function collectModulesFromUI() {
     out.push({
       key: val('key') || 'default',
       name: val('name') || val('key') || '默认模块',
+      description: val('description'),
       ownership_mode: val('ownership_mode') === 'shared' ? 'shared' : 'exclusive',
       path_prefixes: prefixes.length ? prefixes : ['.'],
       keywords,
@@ -1304,6 +1308,7 @@ $('btn-add-module').addEventListener('click', () => {
   state.matrixModules.push({
     key: `module_${n}`,
     name: `业务模块 ${n}`,
+    description: '',
     ownership_mode: 'exclusive',
     path_prefixes: ['src/'],
     keywords: [],
@@ -1347,8 +1352,9 @@ $('btn-run-route-sim').addEventListener('click', async () => {
     return;
   }
   const out = $('route-sim-output');
+  const aiMode = $('sim-ai-mode')?.value || 'auto';
   out.hidden = false;
-  out.innerHTML = '<div class="pill pill-info">正在计算模块匹配结果...</div>';
+  out.innerHTML = `<div class="pill pill-info">${aiMode === 'off' ? '正在计算规则匹配结果...' : '正在计算模块匹配（如未命中关键词将调用已配置 AI 大模型语义判断）...'}</div>`;
   try {
     const rawPaths = ($('sim-changed-paths').value || '').split(/[,，\n]+/).map(s => s.trim()).filter(Boolean);
     const actorVal = $('sim-actor-select')?.value || '';
@@ -1369,14 +1375,20 @@ $('btn-run-route-sim').addEventListener('click', async () => {
       actor: actorObj,
       actor_is_reporter: actorIsReporter,
       reporter_label: reporterLabel,
+      ai_mode: aiMode,
       modules_override: collectModulesFromUI(),
     });
+    const aiMeta = res.ai_routing || {};
     const stageLabels = {
       changed_paths: '改动文件路径精准匹配',
-      issue_text: '问题关键词/目录语义匹配',
+      issue_text: '问题关键词/目录规则匹配',
+      ai_semantic: `🤖 AI 大模型语义匹配 (${aiMeta.model || 'LLM'}${aiMeta.latency_ms ? ' · ' + (aiMeta.latency_ms / 1000).toFixed(2) + 's' : ''})`,
       default_module: '默认兜底模块',
       fallback: '全局兜底负责人',
     };
+    const aiErrHtml = (!aiMeta.used && aiMeta.attempted && aiMeta.error)
+      ? `<div style="margin-bottom:8px;font-size:12px;color:#cf1322;background:#fff1f0;border:1px solid #ffa39e;border-radius:6px;padding:6px 10px;">AI 语义路由调用异常（已安全降级）：${esc(aiMeta.error)}</div>`
+      : '';
     const modsHtml = (res.matched_modules || []).map(m => `
       <div style="margin-bottom:6px;">
         <span class="pill pill-info pill-nodot">${esc(m.name)} (${esc(m.key)})</span>
@@ -1391,9 +1403,11 @@ $('btn-run-route-sim').addEventListener('click', async () => {
     const revsTxt = (res.reviewers || []).map(p => `@${esc(p.username || ('UID:' + p.id))}`).join('、') || '未配置';
     out.innerHTML = `
       <div class="route-result-box">
-        <div style="margin-bottom:8px;">
-          <span class="pill pill-ok">${esc(stageLabels[res.stage] || res.stage)}</span>
+        <div style="margin-bottom:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <span class="pill ${res.stage === 'ai_semantic' ? 'pill-info' : 'pill-ok'}">${esc(stageLabels[res.stage] || res.stage)}</span>
+          ${aiMeta.used && aiMeta.confidence ? `<span class="pill pill-nodot">置信度: ${esc(aiMeta.confidence)}</span>` : ''}
         </div>
+        ${aiErrHtml}
         ${reporterHtml}
         ${modsHtml}
         <div class="proj-meta" style="margin-top:8px;border-top:1px solid #d6e4ff;padding-top:8px;">
@@ -1745,6 +1759,9 @@ async function loadSettings() {
     if ($('toggle-feishu-allow-all')) {
       $('toggle-feishu-allow-all').checked = Boolean(d.settings?.feishu_allow_all_chat_members);
     }
+    if ($('toggle-ai-semantic-routing')) {
+      $('toggle-ai-semantic-routing').checked = d.settings?.ai_semantic_routing_enabled !== false;
+    }
 
     const sr = d.structured_runtime || {};
     $('toggle-feishu-intake').checked = Boolean(sr.feishu_intake_enabled);
@@ -1770,6 +1787,9 @@ $('settings-form').addEventListener('submit', async e => {
   payload.feishu_allowed_users = state.chipEditors.users.getValues().join(',');
   if ($('toggle-feishu-allow-all')) {
     payload.feishu_allow_all_chat_members = $('toggle-feishu-allow-all').checked;
+  }
+  if ($('toggle-ai-semantic-routing')) {
+    payload.ai_semantic_routing_enabled = $('toggle-ai-semantic-routing').checked;
   }
 
   if (state.managedProduct) {

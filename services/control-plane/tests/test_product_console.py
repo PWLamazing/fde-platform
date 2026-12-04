@@ -402,6 +402,95 @@ def test_feishu_group_reporter_allow_all_and_role_parsing(tmp_path, monkeypatch)
     assert fb["enabled"] is True
     assert fb["allow_chat"] == "oc_group999"
     assert fb["allow_from"] == "*"
+    feishu_role = product_runtime.read_role("feishu")
+    assert feishu_role["ai_router"]["enabled"] is True
+    assert feishu_role["ai_router"]["model"] == "gpt-4o"
+
+
+def test_ai_semantic_routing_with_anti_hallucination_and_fallback(monkeypatch):
+    from app import module_router
+
+    modules = [
+        {
+            "key": "front_form",
+            "name": "表单与交互逻辑",
+            "description": "负责输入校验、表单提交与后端接口联动",
+            "ownership_mode": "exclusive",
+            "path_prefixes": ["form.js"],
+            "keywords": ["表单", "提交"],
+            "owner": {"id": 42, "username": "dev_a"},
+            "reviewer": {"id": 41, "username": "fde_reviewer_front"},
+        },
+        {
+            "key": "front_ui",
+            "name": "页面结构与样式",
+            "description": "负责界面配色、字体大小、视觉排版与按钮外观",
+            "ownership_mode": "exclusive",
+            "path_prefixes": ["index.html", "styles.css"],
+            "keywords": ["页面", "样式"],
+            "owner": {"id": 43, "username": "dev_b"},
+            "reviewer": {"id": 41, "username": "fde_reviewer_front"},
+        },
+        {
+            "key": "front_common",
+            "name": "公共文档与兜底",
+            "ownership_mode": "shared",
+            "path_prefixes": ["README.md", "."],
+            "keywords": ["文档"],
+            "owner": {"id": 42, "username": "dev_a"},
+            "reviewer": {"id": 41, "username": "fde_reviewer_front"},
+            "is_default": True,
+        },
+    ]
+
+    # Mock LLM returning <think> block + markdown fenced JSON + 1 hallucinated key
+    def fake_llm(cfg, sys_prompt, user_prompt, *, timeout=8.0):
+        return (
+            "<think>用户反馈文字太淡属于视觉样式，手机号未提醒属于输入校验。</think>\n"
+            "```json\n"
+            '{"module_keys":["front_ui","front_form","fake_nonexistent"],"confidence":"high",'
+            '"reasons":{"front_ui":"字体太淡属于视觉配色","front_form":"手机号格式提醒属于校验逻辑"}}\n'
+            "```"
+        )
+
+    monkeypatch.setattr(module_router, "_call_ai_router_http", fake_llm)
+    ai_cfg = {"base_url": "https://example.com/v1", "model": "Xing4.1-Preview", "key": "k", "api_style": "auto"}
+
+    # Plain natural language that matches NO keywords -> triggers AI semantic routing
+    res = module_router.resolve_mr_assignment(
+        modules,
+        title="输入手机号填错没红字提醒，而且文字颜色太淡看不清",
+        actor_is_reporter=True,
+        reporter_label="运营-小李",
+        ai_model_config=ai_cfg,
+        ai_mode="auto",
+    )
+    assert res["stage"] == "ai_semantic"
+    assert res["ai_routing"]["used"] is True
+    assert res["ai_routing"]["confidence"] == "high"
+    # Hallucinated key filtered out; both real modules matched
+    assert [m["key"] for m in res["matched_modules"]] == ["front_ui", "front_form"]
+    assert set(res["assignee_ids"]) == {42, 43}
+    assert res["reviewer_ids"] == [41]
+    assert "AI 语义判断" in res["summary_markdown"]
+    assert "运营-小李" in res["summary_markdown"]
+
+    # When AI raises timeout/network error -> graceful fallback to default module
+    def broken_llm(cfg, sys_prompt, user_prompt, *, timeout=8.0):
+        raise TimeoutError("simulated timeout")
+
+    monkeypatch.setattr(module_router, "_call_ai_router_http", broken_llm)
+    res_fb = module_router.resolve_mr_assignment(
+        modules,
+        title="文字颜色太淡看不清",
+        ai_model_config=ai_cfg,
+        ai_mode="auto",
+    )
+    assert res_fb["stage"] == "default_module"
+    assert res_fb["primary_module_key"] == "front_common"
+    assert res_fb["ai_routing"]["attempted"] is True
+    assert res_fb["ai_routing"]["used"] is False
+    assert "TimeoutError" in res_fb["ai_routing"]["error"]
 
 
 def test_product_runtime_supervisor_bridge_key_not_shadowed_by_feishu_bridge(tmp_path, monkeypatch):

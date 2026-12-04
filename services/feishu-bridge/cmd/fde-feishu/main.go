@@ -72,20 +72,41 @@ func run(ctx context.Context, configPath, stateDir string) {
 
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
+	const usageReply = "收到你的消息，但未识别为任务指令或完整缺陷描述：\n" +
+		"• 触发 AI 自动改代码并提 MR：请以「FDE 创建缺陷 FDE-AUTO <问题标题>」开头\n" +
+		"• 仅建单并自动分派研发：请说明涉及的「项目/仓库」、具体问题（如 bug/报错/修复）及「期望」结果"
 	for {
 		data, err := os.ReadFile(configPath)
 		if err != nil {
 			slog.Warn("Feishu runtime configuration unavailable")
 		} else if !bytes.Equal(data, previous) {
+			if active != nil {
+				// The Feishu Go SDK WebSocket client does not guarantee tearing down its
+				// underlying server-side connection on in-process Stop(). Exit cleanly so
+				// Docker (restart: unless-stopped) starts a fresh single-connection process
+				// with zero zombie WebSocket connections.
+				slog.Info("Feishu runtime configuration changed; exiting for clean single-connection restart")
+				stop()
+				return
+			}
 			previous = data
-			stop()
 			next, err := loadPlatform(data, stateDir)
 			if err != nil {
 				slog.Error("Feishu bridge configuration rejected")
 			} else if next != nil {
 				// The platform forwards signed FDE commands itself. Ordinary chat
-				// does not launch a coding agent in this transport container.
-				if err = next.Start(func(core.Platform, *core.Message) {}); err != nil {
+				// does not launch a coding agent in this transport container, but
+				// replies with concise usage guidance when explicitly @mentioned.
+				if err = next.Start(func(plat core.Platform, msg *core.Message) {
+					if plat == nil || msg == nil || msg.ReplyCtx == nil {
+						return
+					}
+					rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					defer cancel()
+					if replyErr := plat.Reply(rctx, msg.ReplyCtx, usageReply); replyErr != nil {
+						slog.Warn("Feishu guidance reply failed", "err", replyErr)
+					}
+				}); err != nil {
 					_ = next.Stop()
 					slog.Error("Feishu bridge start failed")
 				} else {

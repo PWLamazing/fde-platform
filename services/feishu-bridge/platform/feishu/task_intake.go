@@ -98,10 +98,10 @@ func taskCommandText(messageType, raw string) (string, bool) {
 	if index := strings.IndexByte(first, '\n'); index >= 0 {
 		first = first[:index]
 	}
-	if !strings.HasPrefix(strings.TrimSpace(first), "FDE ") {
-		return "", false
+	if strings.HasPrefix(strings.TrimSpace(first), "FDE ") || naturalTaskCandidate(value) {
+		return value, true
 	}
-	return value, true
+	return "", false
 }
 
 // naturalTaskCandidate recognizes only sufficiently detailed bug reports that

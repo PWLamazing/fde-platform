@@ -552,6 +552,85 @@ class ProjectBoundaryUpdateRequest(BaseModel):
     reason: str = Field(default="通过管理后台更新项目边界与测试配置", min_length=1, max_length=240)
 
 
+class ProjectToggleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+    reason: str = Field(default="通过管理后台切换项目飞书收单与自动执行状态", min_length=1, max_length=240)
+
+
+@router.post("/projects/{project_id}/toggle")
+def product_toggle_project(project_id: int, body: ProjectToggleRequest):
+    """Enable or disable Feishu intake & auto-repair eligibility for a registered project."""
+    rows = _db_query(
+        f"""
+        SELECT p.id, p.label, h.version AS config_version, r.config AS current_config
+        FROM projects p
+        JOIN project_config_heads h ON h.project_id = p.id
+        JOIN project_config_revisions r ON r.project_id = p.id AND r.version = h.version
+        WHERE p.id = {int(project_id)}
+        """
+    )
+    if not rows:
+        raise HTTPException(404, "项目不存在")
+    proj = rows[0]
+    old_ver = int(proj["config_version"])
+    new_ver = old_ver + 1
+    current_cfg = dict(proj.get("current_config") or {})
+    new_config = {
+        **current_cfg,
+        "enabled": bool(body.enabled),
+        "mode": "feishu-intake-enabled" if body.enabled else "registered-execution-disabled",
+    }
+    reason = body.reason.strip()
+    audit_payload = {"version": new_ver, "enabled": bool(body.enabled), "reason": reason}
+
+    if product_runtime.enabled():
+        from psycopg.types.json import Jsonb
+        with _product_db("control") as conn:
+            conn.execute(
+                "INSERT INTO project_config_revisions(project_id,version,config,actor_id,actor_name,reason) "
+                "VALUES(%s,%s,%s,0,'fde-console-admin',%s)",
+                (int(project_id), new_ver, Jsonb(new_config), reason),
+            )
+            conn.execute(
+                "UPDATE project_config_heads SET version=%s WHERE project_id=%s",
+                (new_ver, int(project_id)),
+            )
+            conn.execute(
+                "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) "
+                "VALUES(0,'fde-console-admin',%s,'console.project.toggle','ok',%s)",
+                (int(project_id), Jsonb(audit_payload)),
+            )
+    else:
+        tag = f"fde_{secrets.token_hex(8)}"
+        sql_text = (
+            "BEGIN;\n"
+            "INSERT INTO project_config_revisions(project_id,version,config,actor_id,actor_name,reason) VALUES ("
+            f"{int(project_id)}, {new_ver}, ${tag}${json.dumps(new_config, ensure_ascii=False)}${tag}$::jsonb, "
+            f"0, 'fde-console-admin', ${tag}${reason}${tag}$);\n"
+            f"UPDATE project_config_heads SET version={new_ver} WHERE project_id={int(project_id)};\n"
+            "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES ("
+            f"0, 'fde-console-admin', {int(project_id)}, 'console.project.toggle', 'ok', "
+            f"${tag}${json.dumps(audit_payload, ensure_ascii=False)}${tag}$::jsonb);\n"
+            "COMMIT;\n"
+        )
+        proc = subprocess.run(
+            ["docker", "exec", "-i", "fde-p3-preview-db", "psql", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "fde_control"],
+            input=sql_text, capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        if proc.returncode != 0:
+            raise HTTPException(500, f"切换项目状态失败: {proc.stderr.strip()}")
+
+    state_txt = "已启用飞书收单与自动执行" if body.enabled else "已停用（仅保留配置，不接收新任务）"
+    return {
+        "ok": True,
+        "project_id": project_id,
+        "enabled": bool(body.enabled),
+        "version": new_ver,
+        "message": f"项目「{proj['label']}」{state_txt}（版本 v{new_ver}）",
+    }
+
+
 @router.put("/projects/{project_id}")
 def product_update_project(project_id: int, body: ProjectBoundaryUpdateRequest):
     """Update an already-registered project's allowed paths, test command, branch, label, or test image."""

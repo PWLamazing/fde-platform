@@ -1139,6 +1139,7 @@ function renderRegisteredProjectsGrid() {
     const paths = cfg.allowed_paths || [];
     const cmd = Array.isArray(cfg.command) ? cfg.command.join(' ') : (Array.isArray(cfg.test_command) ? cfg.test_command.join(' ') : '未配置');
     const modCount = Array.isArray(cfg.modules) ? cfg.modules.length : 0;
+    const isEnabled = Boolean(cfg.enabled);
     const isActive = String(p.id) === String(activePid);
     const card = document.createElement('div');
     card.className = isActive ? 'managed-proj-card active' : 'managed-proj-card';
@@ -1149,8 +1150,9 @@ function renderRegisteredProjectsGrid() {
             <strong style="font-size:14.5px;">${esc(p.label)}</strong>
             <span class="pill pill-info pill-nodot mono">GL#${esc(p.gitlab_project_id)}</span>
             <span class="pill pill-nodot mono">v${esc(p.config_version || 1)}</span>
+            ${isEnabled ? '<span class="pill pill-ok">已启用收单</span>' : '<span class="pill pill-warn">已停用</span>'}
           </div>
-          ${isActive ? '<span class="pill pill-ok pill-nodot">当前配置中</span>' : ''}
+          ${isActive ? '<span class="pill pill-info pill-nodot">当前配置中</span>' : ''}
         </div>
         <div class="proj-meta">
           <div class="mono" style="font-size:12px;">${esc(p.path)} · 分支 <strong>${esc(p.default_branch || cfg.default_branch || 'main')}</strong></div>
@@ -1161,13 +1163,16 @@ function renderRegisteredProjectsGrid() {
           ${paths.length ? paths.map(x => `<span class="path-tag">${esc(x)}</span>`).join('') : '<span class="path-tag">未设置</span>'}
         </div>
       </div>
-      <div style="display:flex;gap:8px;justify-content:flex-end;border-top:1px solid var(--border-card);padding-top:10px;">
-        <button type="button" class="btn btn-outline btn-sm" data-edit-project="${esc(p.id)}">编辑边界与命令</button>
-        <button type="button" class="btn ${isActive ? 'btn-primary' : 'btn-secondary'} btn-sm" data-select-project="${esc(p.id)}">${isActive ? '正在配置模块' : '管理模块分工'}</button>
+      <div style="display:flex;gap:8px;justify-content:space-between;align-items:center;border-top:1px solid var(--border-card);padding-top:10px;flex-wrap:wrap;">
+        <button type="button" class="btn ${isEnabled ? 'btn-ghost' : 'btn-primary'} btn-sm" data-toggle-project="${esc(p.id)}" data-next-enabled="${isEnabled ? '0' : '1'}">${isEnabled ? '停用项目' : '✓ 启用收单'}</button>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn btn-outline btn-sm" data-edit-project="${esc(p.id)}">编辑边界与命令</button>
+          <button type="button" class="btn ${isActive ? 'btn-primary' : 'btn-secondary'} btn-sm" data-select-project="${esc(p.id)}">${isActive ? '正在配置模块' : '管理模块分工'}</button>
+        </div>
       </div>
     `;
     card.addEventListener('click', ev => {
-      if (ev.target.closest('[data-edit-project]')) return;
+      if (ev.target.closest('[data-edit-project]') || ev.target.closest('[data-toggle-project]')) return;
       const sel = $('matrix-project-select');
       if (sel) {
         sel.value = String(p.id);
@@ -1175,6 +1180,29 @@ function renderRegisteredProjectsGrid() {
         loadProjectModules();
       }
     });
+    const toggleBtn = card.querySelector('[data-toggle-project]');
+    if (toggleBtn) {
+      toggleBtn.addEventListener('click', async ev => {
+        ev.stopPropagation();
+        const nextEnabled = toggleBtn.dataset.nextEnabled === '1';
+        toggleBtn.disabled = true;
+        try {
+          const res = await apiPost(`/api/product/projects/${encodeURIComponent(p.id)}/toggle`, {
+            enabled: nextEnabled,
+            reason: nextEnabled ? '通过项目卡片一键启用飞书收单与自动修复' : '通过项目卡片一键停用项目收单',
+          });
+          showToast(res.message || (nextEnabled ? '项目已启用' : '项目已停用'));
+          await loadOverview();
+          renderRegisteredProjectsGrid();
+          if (String($('matrix-project-select')?.value) === String(p.id)) {
+            await loadProjectModules();
+          }
+        } catch (err) {
+          showToast('切换状态失败: ' + err.message, true);
+          toggleBtn.disabled = false;
+        }
+      });
+    }
     const editBtn = card.querySelector('[data-edit-project]');
     if (editBtn) {
       editBtn.addEventListener('click', ev => {

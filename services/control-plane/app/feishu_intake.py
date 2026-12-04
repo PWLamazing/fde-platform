@@ -473,9 +473,30 @@ class PostgresIntake:
             conn.execute("INSERT INTO task_events(task_id,event_key,payload_hash,actor_id,actor_name,action,new_state,version,data) VALUES(%s,%s,%s,%s,%s,'feishu.create','new',1,%s)",
                 (task_id,'feishu-'+message_key,semantic_digest,current['gitlab_user_id'],current['gitlab_username'],Jsonb({'source':'feishu-intake','message_key':message_key,'execution_started':False,'module_key':selected_module,'reporter_role':reporter_role})))
             self._audit(conn,current,project_id,'created',task_id,message_key)
-            return {'task_id':str(task_id),'replayed':False,'mode':'intake-only','execution_started':False,
-                    'module_key':selected_module,'reporter_role':reporter_role,
-                    'routed_owners':routing['owners'],'routed_reviewers':routing['reviewers']}
+            compact_modules=[
+                {
+                    'key':m.get('key',''),
+                    'name':m.get('name',''),
+                    'ownership_mode':m.get('ownership_mode','exclusive'),
+                    'reasons':[str(r)[:120] for r in (m.get('reasons') or [])[:2]],
+                }
+                for m in (routing.get('matched_modules') or [])[:5]
+            ]
+            return {
+                'task_id':str(task_id),
+                'replayed':False,
+                'mode':'intake-only',
+                'execution_started':False,
+                'repository':project['path'],
+                'auto_repair':title.startswith('FDE-AUTO '),
+                'routing_stage':routing.get('stage','default_module'),
+                'module_key':selected_module,
+                'reporter_role':reporter_role,
+                'routed_modules':compact_modules,
+                'routed_owners':routing['owners'],
+                'routed_reviewers':routing['reviewers'],
+                'routed_feishu_mentions':routing.get('feishu_mentions',[]),
+            }
 
     @staticmethod
     def _binding(binding,relay,message):

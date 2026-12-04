@@ -1322,7 +1322,14 @@ def product_save_settings(body: SystemSettingsModel):
             res_cfg = {}
             gw["resident"] = res_cfg
         if resident_enabled is not None:
-            res_cfg["enabled"] = bool(resident_enabled)
+            flag = bool(resident_enabled)
+            res_cfg["enabled"] = flag
+            for sub_role in ("worker", "supervisor", "broker"):
+                sub = r_obj.setdefault(sub_role, {})
+                if not isinstance(sub, dict):
+                    sub = {}
+                    r_obj[sub_role] = sub
+                sub["enabled"] = flag
         if resident_allow_any_bound_member is not None:
             res_cfg["allow_any_bound_member"] = bool(resident_allow_any_bound_member)
         if resident_creator_id is not None and resident_creator_id > 0:

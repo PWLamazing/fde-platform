@@ -284,6 +284,7 @@ def render(settings):
         "worker_enabled": resident.get("enabled", False), "supervisor_bridge_enabled": resident.get("enabled", False),
     }
     worker = {
+        "enabled": resident.get("enabled", False),
         **execution.get("worker", {}), "state": "/var/lib/fde-worker",
         "gateway_origin": "http://fde-resident-gateway:8000", "gateway_host": "127.0.0.1:18094",
         "supervisor_origin": "http://fde-resident-supervisor:8000", "broker_origin": "http://fde-resident-broker:8000",
@@ -297,6 +298,7 @@ def render(settings):
         },
     }
     supervisor = {
+        "enabled": resident.get("enabled", False),
         "test_image": "sha256:" + "0" * 64, **execution.get("supervisor", {}),
         "state": "/var/lib/fde-supervisor", "service_origin": "http://fde-resident-supervisor:8000",
         "state_volume": os.getenv("FDE_SUPERVISOR_VOLUME", "fde-product_supervisor-state"),
@@ -304,6 +306,7 @@ def render(settings):
         "bridge_key": supervisor_bridge_key, "signing_key": signing, "broker_auth": supervisor_auth, "docker": "/usr/local/bin/docker",
     }
     broker = {
+        "enabled": resident.get("enabled", False),
         **execution.get("broker", {}), "state": "/var/lib/fde-broker",
         "service_origin": worker["broker_origin"], "supervisor_origin": worker["supervisor_origin"],
         "supervisor_state": "/var/lib/fde-supervisor", "broker_auth": broker_auth,

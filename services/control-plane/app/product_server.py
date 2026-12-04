@@ -90,7 +90,7 @@ def _set_session_cookie(response: Response, request: Request, token: str) -> Non
         value=token,
         max_age=SESSION_TTL_SECONDS,
         httponly=True,
-        samesite="strict",
+        samesite="lax",
         secure=secure,
         path="/",
     )
@@ -120,7 +120,7 @@ async def product_boundary(request: Request, call_next):
             or request.headers.get("sec-fetch-site") == "cross-site"):
         return JSONResponse({"detail": "跨站访问已拒绝"}, status_code=403)
 
-    is_public = path in PUBLIC_PATHS or path.startswith("/static/")
+    is_public = path in PUBLIC_PATHS or path.startswith("/static/") or is_oauth_callback
     user, auth_mode = _authenticate_request(request)
     request.state.console_user = user
     request.state.console_auth_mode = auth_mode
@@ -138,6 +138,10 @@ async def product_boundary(request: Request, call_next):
         )
 
     response = await call_next(request)
+    if (is_oauth_callback and not user
+            and getattr(request.state, "oauth_console_user", None) == "admin"
+            and response.status_code in (302, 303)):
+        _set_session_cookie(response, request, _issue_session_token("admin"))
     if not path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-store"
     response.headers["X-Frame-Options"] = "DENY"

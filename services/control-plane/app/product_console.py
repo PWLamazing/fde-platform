@@ -1698,6 +1698,7 @@ def gitlab_oauth_login(request: Request):
     _GL_OAUTH_STATES[hashlib.sha256(state_val.encode("utf-8")).hexdigest()] = {
         "verifier": verifier,
         "callback_url": callback_url,
+        "console_user": getattr(request.state, "console_user", None),
         "exp": time.time() + 600,
     }
     auth_url = settings["gitlab_public_url"].rstrip("/") + "/oauth/authorize?" + urllib.parse.urlencode({
@@ -1773,6 +1774,7 @@ def gitlab_oauth_callback(request: Request, state: str = "", code: str = "", err
         },
         "exp": time.time() + ttl,
     }
+    request.state.oauth_console_user = flow.get("console_user")
     origin = _console_origin(request)
     resp = RedirectResponse("/?gitlab_connected=1#tab-tasks", status_code=303)
     resp.delete_cookie(GL_STATE_COOKIE, path="/api/product/gitlab/oauth")

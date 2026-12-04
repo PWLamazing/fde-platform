@@ -178,6 +178,25 @@ def route_key(message,*,identity_key):
     return hmac.new(identity_key,canonical([message.app_id,message.chat_id,message.sender_open_id]),hashlib.sha256).hexdigest()
 
 
+def group_route_key(message,*,identity_key):
+    if not isinstance(identity_key,bytes) or len(identity_key)<32:raise IntakeError(503,'identity-key-unavailable')
+    return hmac.new(identity_key,canonical([message.app_id,message.chat_id,'*']),hashlib.sha256).hexdigest()
+
+
+def parse_binding_role(reason):
+    """Parse structured reporter role metadata from binding reason without breaking schema."""
+    text=str(reason or '').strip()
+    role='developer'
+    label=''
+    m_role=re.search(r'\[ROLE:(group_reporter|reporter|developer)\]',text)
+    if m_role:
+        role=m_role.group(1)
+    m_lbl=re.search(r'\[LABEL:([^\]]{1,80})\]',text)
+    if m_lbl:
+        label=m_lbl.group(1).strip()
+    return role,label
+
+
 def ref_hash(app_id,identifier):
     return hashlib.sha256(canonical([app_id,identifier])).hexdigest()
 
@@ -226,11 +245,23 @@ class PostgresIntake:
                 or type(member.get('access_level')) is not int or member['access_level']<30):
             raise IntakeError(403,'gitlab-member-ineligible')
 
-    def _authorized_task(self,relay,message,task_id):
-        key=route_key(message,identity_key=self.identity_key)
-        with self.pool.connection() as conn:
-            binding=conn.execute('SELECT * FROM feishu_bindings WHERE binding_key=%s',(key,)).fetchone()
+    def _resolve_binding(self,conn,relay,message):
+        personal_key=route_key(message,identity_key=self.identity_key)
+        binding=conn.execute('SELECT * FROM feishu_bindings WHERE binding_key=%s',(personal_key,)).fetchone()
+        if binding and binding['enabled']:
             self._binding(binding,relay,message)
+            return personal_key,binding
+        wildcard_key=group_route_key(message,identity_key=self.identity_key)
+        group_binding=conn.execute('SELECT * FROM feishu_bindings WHERE binding_key=%s',(wildcard_key,)).fetchone()
+        if group_binding and group_binding['enabled']:
+            self._binding(group_binding,relay,message)
+            return wildcard_key,group_binding
+        self._binding(binding,relay,message)
+        return personal_key,binding
+
+    def _authorized_task(self,relay,message,task_id):
+        with self.pool.connection() as conn:
+            _,binding=self._resolve_binding(conn,relay,message)
             scope=self._task_scope(conn,task_id,binding)
         self._check_member(binding,scope['project_id'])
         return binding,scope
@@ -279,6 +310,13 @@ class PostgresIntake:
     def cancel(self,relay,message):
         task_id=cancel_command(message)
         binding,scope=self._authorized_task(relay,message,task_id)
+        role,_=parse_binding_role(binding.get('reason'))
+        if role in ('reporter','group_reporter'):
+            with self.pool.connection() as conn:
+                parent_row=conn.execute('SELECT policy FROM tasks WHERE id=%s',(scope['parent_id'],)).fetchone()
+            origin_sender=((parent_row or {}).get('policy') or {}).get('origin',{}).get('sender_open_id')
+            if origin_sender != message.sender_open_id:
+                raise IntakeError(403,'reporter-cannot-cancel-others')
         event_key=ref_hash(message.app_id,message.event_id)
         with self.pool.connection() as conn:
             args=(binding['gitlab_user_id'],event_key,binding['binding_key'],binding['version'])
@@ -339,10 +377,8 @@ class PostgresIntake:
 
     def _accept(self,relay,message,message_key):
         title,description=command(message)
-        key=route_key(message,identity_key=self.identity_key)
         with self.pool.connection() as conn:
-            binding=conn.execute('SELECT * FROM feishu_bindings WHERE binding_key=%s',(key,)).fetchone()
-            self._binding(binding,relay,message)
+            key,binding=self._resolve_binding(conn,relay,message)
             project=self._project(conn,title,description,binding['project_id'])
         project_id=project['id']
         self._check_member(binding,project_id)
@@ -369,8 +405,15 @@ class PostgresIntake:
                     or revision['config'].get('repository')!=project['path']):
                 raise IntakeError(409,'project-mapping-changed')
             if not revision['config']['enabled']:raise IntakeError(423,'project-disabled')
-            if not any(m['key']==current['module_key'] for m in revision['config']['modules']):
-                raise IntakeError(403,'module-mapping-invalid')
+            cfg_modules=revision['config'].get('modules') or []
+            matched_keys={m['key'] for m in cfg_modules if isinstance(m,dict) and m.get('key')}
+            fallback_module_key=current['module_key']
+            if fallback_module_key not in matched_keys:
+                if fallback_module_key=='default' and cfg_modules:
+                    default_mod=next((m for m in cfg_modules if m.get('is_default')),cfg_modules[0])
+                    fallback_module_key=default_mod['key']
+                else:
+                    raise IntakeError(403,'module-mapping-invalid')
             locks=sorted(set(int.from_bytes(bytes.fromhex(v)[:8],'big',signed=True) for v in (message_key,event_key)))
             for lock in locks:conn.execute('SELECT pg_advisory_xact_lock(%s)',(lock,))
             old_event=conn.execute('SELECT * FROM feishu_event_ids WHERE event_key=%s',(event_key,)).fetchone()
@@ -390,17 +433,28 @@ class PostgresIntake:
                 return {'task_id':str(previous['task_id']),'replayed':True,'mode':'intake-only','execution_started':False}
             task_id=uuid4()
             origin={k:getattr(message,k) for k in ('app_id','message_id','chat_id','sender_open_id','root_id','thread_id','created_at_ms')}
+            reporter_role,parsed_label=parse_binding_role(current.get('reason'))
+            is_reporter=reporter_role in ('reporter','group_reporter')
+            reporter_label=parsed_label or (f'群内非研发提单人({message.sender_open_id[:10]}...)' if is_reporter else '')
             from .module_router import resolve_mr_assignment
             actor_info={'id':current['gitlab_user_id'],'username':current['gitlab_username'],'feishu_open_id':message.sender_open_id}
-            routing=resolve_mr_assignment(revision['config'].get('modules',[]),title=title,description=description,actor=actor_info)
-            matched_keys={m['key'] for m in revision['config']['modules']}
-            selected_module=routing['primary_module_key'] if routing['stage']=='issue_text' and routing['primary_module_key'] in matched_keys else current['module_key']
+            routing=resolve_mr_assignment(
+                cfg_modules,
+                title=title,
+                description=description,
+                actor=actor_info,
+                actor_is_reporter=is_reporter,
+                reporter_label=reporter_label,
+            )
+            selected_module=routing['primary_module_key'] if routing['stage']=='issue_text' and routing['primary_module_key'] in matched_keys else fallback_module_key
             policy={**revision['config'],'version':revision['version'],'module_key':selected_module,
                 # `project_id` is the internal FDE registry key; GitLab uses
                 # the external project id stored in the selected revision.
                 'gitlab_project_id':revision['config']['gitlab_project_id'],
                     'mode':'feishu-intake-only','external_execution':False,
                     'feishu_binding_key':key,'feishu_binding_version':current['version'],
+                    'reporter_role':reporter_role,
+                    'reporter_label':reporter_label,
                     'routed_modules':routing['matched_modules'],
                     'routed_owners':routing['owners'],
                     'routed_reviewers':routing['reviewers'],
@@ -412,15 +466,16 @@ class PostgresIntake:
                 (message_key,semantic_digest,key,current['version'],control['generation'],task_id,message.created_at_ms))
             conn.execute('INSERT INTO feishu_event_ids(event_key,message_key) VALUES(%s,%s)',(event_key,message_key))
             conn.execute("INSERT INTO task_events(task_id,event_key,payload_hash,actor_id,actor_name,action,new_state,version,data) VALUES(%s,%s,%s,%s,%s,'feishu.create','new',1,%s)",
-                (task_id,'feishu-'+message_key,semantic_digest,current['gitlab_user_id'],current['gitlab_username'],Jsonb({'source':'feishu-intake','message_key':message_key,'execution_started':False,'module_key':selected_module})))
+                (task_id,'feishu-'+message_key,semantic_digest,current['gitlab_user_id'],current['gitlab_username'],Jsonb({'source':'feishu-intake','message_key':message_key,'execution_started':False,'module_key':selected_module,'reporter_role':reporter_role})))
             self._audit(conn,current,project_id,'created',task_id,message_key)
             return {'task_id':str(task_id),'replayed':False,'mode':'intake-only','execution_started':False,
-                    'module_key':selected_module,'routed_owners':routing['owners'],'routed_reviewers':routing['reviewers']}
+                    'module_key':selected_module,'reporter_role':reporter_role,
+                    'routed_owners':routing['owners'],'routed_reviewers':routing['reviewers']}
 
     @staticmethod
     def _binding(binding,relay,message):
         if (not binding or not binding['enabled'] or binding['relay_id']!=relay
-                or binding['expected_bot_open_id']!=message.bot_open_id or binding['project_id']!=1):
+                or binding['expected_bot_open_id']!=message.bot_open_id or int(binding['project_id'] or 0)<1):
             raise IntakeError(403,'route-not-authorized')
 
     @staticmethod

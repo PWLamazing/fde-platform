@@ -188,12 +188,14 @@ def resolve_mr_assignment(
     title: str = "",
     description: str = "",
     actor: dict | None = None,
+    actor_is_reporter: bool = False,
+    reporter_label: str = "",
     fallback_owner: dict | None = None,
     fallback_reviewer: dict | None = None,
 ) -> dict:
     """Resolve responsible modules, MR assignee_ids, reviewer_ids, and Feishu mentions."""
     modules = normalize_modules(raw_modules)
-    actor_person = _normalize_person(actor)
+    actor_person = None if actor_is_reporter else _normalize_person(actor)
     stage = "fallback"
     matched: list[dict] = []
 
@@ -227,7 +229,7 @@ def resolve_mr_assignment(
     for item in matched:
         mod = item["module"]
         if mod.get("ownership_mode") == "shared":
-            # 公共模块允许任意成员修改：优先将本次提交人设为 MR 负责人跟进；若未提供提交人则退回模块默认负责人
+            # 公共模块：研发提交时指派给提交人跟进；若提单人为测试/运营等非研发岗，则自动转派给公共模块兜底研发负责人
             _add_person(owners, seen_owner_keys, actor_person or mod.get("owner"))
         else:
             _add_person(owners, seen_owner_keys, mod.get("owner"))
@@ -274,9 +276,14 @@ def resolve_mr_assignment(
         "default_module": "默认兜底模块",
         "fallback": "全局默认负责人兜底",
     }[stage]
+    reporter_line = ""
+    if actor_is_reporter:
+        label_txt = reporter_label.strip() or "测试 / 运营 / 产品提单人"
+        reporter_line = f"- **飞书提单人**：{label_txt}（非研发岗提单，已自动路由至研发负责人）\n"
     summary_markdown = (
         f"🧭 **[FDE 模块责任自动路由]**（{stage_label}）\n\n"
         + ("\n".join(mod_lines) + "\n\n" if mod_lines else "")
+        + reporter_line
         + f"- **指派负责人 (Assignee)**：{owner_str}\n"
         + f"- **指派审核人 (Reviewer)**：{reviewer_str}"
     )
@@ -290,5 +297,7 @@ def resolve_mr_assignment(
         "assignee_ids": assignee_ids,
         "reviewer_ids": reviewer_ids,
         "feishu_mentions": feishu_mentions,
+        "actor_is_reporter": actor_is_reporter,
+        "reporter_label": reporter_label.strip() if actor_is_reporter else "",
         "summary_markdown": summary_markdown,
     }

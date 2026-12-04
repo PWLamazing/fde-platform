@@ -354,6 +354,55 @@ def test_module_ownership_matrix_and_route_preview():
     assert resp_shared.json()["assignee_ids"] == [43]
     assert resp_shared.json()["reviewer_ids"] == [41]
 
+    # Non-developer reporter (QA/Ops) edits shared utils.py -> MUST NOT assign to actor, falls back to module default owner (42)
+    resp_qa = client.post(
+        "/api/product/projects/1/route-preview",
+        json={
+            "title": "测试提单：公共工具文案优化",
+            "changed_paths": ["utils.py"],
+            "actor": {"id": 43, "username": "dev_b", "name": "dev_b", "feishu_open_id": ""},
+            "actor_is_reporter": True,
+            "reporter_label": "测试-张三",
+            "modules_override": mixed_modules,
+        },
+    )
+    assert resp_qa.status_code == 200
+    assert resp_qa.json()["assignee_ids"] == [42]
+    assert resp_qa.json()["reviewer_ids"] == [41]
+    assert resp_qa.json()["actor_is_reporter"] is True
+    assert "测试-张三" in resp_qa.json()["summary_markdown"]
+
+
+def test_feishu_group_reporter_allow_all_and_role_parsing(tmp_path, monkeypatch):
+    import json
+    from app import product_runtime
+    from app.feishu_intake import parse_binding_role
+
+    assert parse_binding_role("[ROLE:group_reporter][LABEL:测试与运营团队] 群内全员提单") == ("group_reporter", "测试与运营团队")
+    assert parse_binding_role("[ROLE:reporter][LABEL:测试-张三] 单人提单") == ("reporter", "测试-张三")
+    assert parse_binding_role("普通研发绑定") == ("developer", "")
+
+    monkeypatch.setattr(product_runtime, "ROOT", tmp_path)
+    (tmp_path / "db").mkdir(parents=True)
+    for role in ("worker", "supervisor", "broker"):
+        (tmp_path / role).mkdir(parents=True, exist_ok=True)
+        (tmp_path / role / f"{role}_git_identity").write_text("dummy-private-key\n", encoding="utf-8")
+        (tmp_path / role / f"{role}_git_identity.pub").write_text(f"ssh-ed25519 AAAA dummy-{role}\n", encoding="utf-8")
+    product_runtime.initialize()
+    product_runtime.save_settings({
+        "gitlab_read_token": "dummy-gitlab-token-4",
+        "feishu_app_id": "cli_testapp999",
+        "feishu_app_secret": "feishu-secret-test",
+        "feishu_allowed_chats": "oc_group999",
+        "feishu_allowed_users": "",
+        "feishu_allow_all_chat_members": True,
+        "feishu_runtime_json": json.dumps({"feishu_intake_enabled": True}),
+    })
+    fb = product_runtime.read_role("feishu-bridge")
+    assert fb["enabled"] is True
+    assert fb["allow_chat"] == "oc_group999"
+    assert fb["allow_from"] == "*"
+
 
 def test_product_runtime_supervisor_bridge_key_not_shadowed_by_feishu_bridge(tmp_path, monkeypatch):
     import json

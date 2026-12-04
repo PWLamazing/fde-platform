@@ -451,6 +451,9 @@ def product_task_detail(task_id: UUID):
         for f in (gitlab_diffs or [])
         if isinstance(f, dict) and (f.get("new_path") or f.get("old_path"))
     ]
+    task_policy = task.get("policy") or {}
+    is_reporter = task_policy.get("reporter_role") in ("reporter", "group_reporter")
+    reporter_label = str(task_policy.get("reporter_label") or "").strip()
     task_actor = (
         {"id": task.get("creator_id"), "username": task.get("creator_name")}
         if task.get("creator_id") else None
@@ -461,6 +464,8 @@ def product_task_detail(task_id: UUID):
         title=task.get("title") or "",
         description=task.get("description") or "",
         actor=task_actor,
+        actor_is_reporter=is_reporter,
+        reporter_label=reporter_label,
     )
 
     return {
@@ -978,6 +983,7 @@ class SystemSettingsModel(BaseModel):
     feishu_app_secret: str = Field(default="", max_length=240)
     feishu_allowed_chats: str = Field(default="oc_54732c02ba5c632e0bb2b482b4b44498", max_length=500)
     feishu_allowed_users: str = Field(default="ou_4da5063b3edd75849b6662e3e28affc1", max_length=500)
+    feishu_allow_all_chat_members: bool = False
     model_base_url: str = Field(default="https://api.claudecode.net.cn/v1", min_length=5, max_length=240)
     model_name: str = Field(default="gpt-4o", min_length=1, max_length=120)
     model_reasoning_effort: str = Field(default="", max_length=40)
@@ -1139,6 +1145,8 @@ def product_onboarding():
 @router.get("/feishu-bindings")
 def product_list_feishu_bindings():
     """List Feishu group/user/project bindings for visual management."""
+    from .feishu_intake import parse_binding_role
+
     rows = _db_query(
         """
         SELECT b.binding_key, b.version, b.enabled, b.relay_id, b.expected_bot_open_id,
@@ -1151,7 +1159,42 @@ def product_list_feishu_bindings():
         LIMIT 100
         """
     )
-    return {"bindings": rows, "managed_product": product_runtime.enabled()}
+    for row in rows:
+        role, lbl = parse_binding_role(row.get("reason"))
+        clean_reason = re.sub(r"\[(?:ROLE|LABEL):[^\]]+\]\s*", "", str(row.get("reason") or "")).strip()
+        row["binding_role"] = role
+        row["reporter_label"] = lbl
+        row["display_reason"] = clean_reason or str(row.get("reason") or "")
+
+    settings = _load_system_settings()
+    allowed_chats = [c.strip() for c in str(settings.get("feishu_allowed_chats") or "").split(",") if c.strip()]
+    known_bot_open_id = next((r.get("expected_bot_open_id") for r in rows if r.get("expected_bot_open_id")), "")
+    if not known_bot_open_id and settings.get("feishu_app_id") and settings.get("feishu_app_secret"):
+        try:
+            tok_req = urllib.request.Request(
+                "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+                data=json.dumps({"app_id": settings["feishu_app_id"], "app_secret": settings["feishu_app_secret"]}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(tok_req, timeout=4) as resp:
+                tok = json.loads(resp.read().decode("utf-8")).get("tenant_access_token")
+            if tok:
+                bot_req = urllib.request.Request(
+                    "https://open.feishu.cn/open-apis/bot/v3/info",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                with urllib.request.urlopen(bot_req, timeout=4) as resp2:
+                    known_bot_open_id = (json.loads(resp2.read().decode("utf-8")).get("bot") or {}).get("open_id") or ""
+        except Exception:
+            pass
+
+    return {
+        "bindings": rows,
+        "managed_product": product_runtime.enabled(),
+        "allowed_chats": allowed_chats,
+        "allow_all_chat_members": bool(settings.get("feishu_allow_all_chat_members")),
+        "known_bot_open_id": known_bot_open_id,
+    }
 
 
 @router.post("/settings")
@@ -1279,11 +1322,14 @@ def product_check_settings():
 
 class FeishuBindingRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    binding_role: str = Field(default="developer", pattern=r"^(developer|reporter|group_reporter)$")
     chat_id: str = Field(pattern=r"^oc_[a-zA-Z0-9]+$", max_length=128)
-    sender_open_id: str = Field(pattern=r"^ou_[a-zA-Z0-9]+$", max_length=128)
+    sender_open_id: str = Field(default="", max_length=128)
     bot_open_id: str = Field(pattern=r"^ou_[a-zA-Z0-9]+$", max_length=128)
     project_id: int = Field(ge=1)
-    gitlab_user_id: int = Field(ge=1)
+    gitlab_user_id: int | None = Field(default=None, ge=1)
+    reporter_label: str = Field(default="", max_length=60)
+    enable_group_allow_all: bool = False
     enabled: bool = True
     reason: str = Field(min_length=1, max_length=240)
 
@@ -1298,26 +1344,94 @@ def product_feishu_binding(body: FeishuBindingRequest):
     settings = _load_system_settings()
     relay = product_runtime.read_role("feishu")
     if not relay["feishu_intake_enabled"]:
-        raise HTTPException(409, "请先保存并启用飞书签名收件")
-    if (body.chat_id not in {v.strip() for v in settings["feishu_allowed_chats"].split(",")}
-            or body.sender_open_id not in {v.strip() for v in settings["feishu_allowed_users"].split(",")}):
-        raise HTTPException(422, "项目身份绑定必须在已保存的群和用户白名单内")
+        raise HTTPException(409, "请先在「系统与集成设置」保存并启用飞书长连接与签名收件")
+
+    allowed_chats = {v.strip() for v in str(settings.get("feishu_allowed_chats") or "").split(",") if v.strip()}
+    allowed_users = {v.strip() for v in str(settings.get("feishu_allowed_users") or "").split(",") if v.strip()}
+    allow_all_members = bool(settings.get("feishu_allow_all_chat_members"))
+
+    if body.chat_id not in allowed_chats:
+        raise HTTPException(422, f"飞书群 {body.chat_id} 不在系统已保存的「授权飞书群白名单」内，请先去系统设置添加该群 ID")
+
+    # Optionally auto-enable group-wide allow_from="*" in Feishu bridge when configuring non-dev group reporters
+    if body.enable_group_allow_all and not allow_all_members:
+        updated_settings = {**settings, "feishu_allow_all_chat_members": True}
+        product_runtime.save_settings(updated_settings)
+        settings = updated_settings
+        allow_all_members = True
+
+    if body.binding_role == "group_reporter":
+        sender_key_val = "*"
+        if not allow_all_members:
+            raise HTTPException(
+                422,
+                "配置「群内全员提单（测试/运营/产品）」时，请勾选「同步开启允许授权群内所有成员 @机器人 提问题」，或先到系统设置开启该开关",
+            )
+    else:
+        sender_key_val = body.sender_open_id.strip()
+        if not re.fullmatch(r"ou_[a-zA-Z0-9]+", sender_key_val):
+            raise HTTPException(422, "请填写有效的飞书成员 Open ID（以 ou_ 开头）")
+        if not allow_all_members and sender_key_val not in allowed_users:
+            raise HTTPException(
+                422,
+                f"成员 {sender_key_val} 不在成员白名单内；请先将其加入系统成员白名单，或勾选「允许授权群内所有成员 @机器人 提问题」",
+            )
+
     with _product_db("console") as conn:
-        project = conn.execute("SELECT * FROM projects WHERE id=%s", (body.project_id,)).fetchone()
+        project = conn.execute(
+            """
+            SELECT p.*, r.config AS current_config
+            FROM projects p
+            LEFT JOIN project_config_heads h ON h.project_id = p.id
+            LEFT JOIN project_config_revisions r ON r.project_id = p.id AND r.version = h.version
+            WHERE p.id=%s
+            """,
+            (body.project_id,),
+        ).fetchone()
         if not project:
             raise HTTPException(404, "项目尚未登记")
+
+        resolved_uid = body.gitlab_user_id
+        if resolved_uid is None:
+            if body.binding_role == "developer":
+                raise HTTPException(422, "绑定研发成员时请填写其 GitLab 用户 ID")
+            # For non-developer reporters (QA/Ops/PM), automatically pick the project's default owner/reviewer UID
+            cfg = project.get("current_config") or {}
+            mods = cfg.get("modules") or []
+            default_mod = next((m for m in mods if isinstance(m, dict) and m.get("is_default")), mods[0] if mods else {})
+            for cand in (
+                (default_mod.get("owner") or {}).get("id") if isinstance(default_mod, dict) else None,
+                (default_mod.get("reviewer") or {}).get("id") if isinstance(default_mod, dict) else None,
+            ):
+                if isinstance(cand, int) and cand > 0:
+                    resolved_uid = cand
+                    break
+            if resolved_uid is None:
+                raise HTTPException(422, "该项目尚未配置默认兜底研发负责人，请先指定一位兜底研发 GitLab UID")
+
         prefix = f"/api/v4/projects/{project['gitlab_project_id']}"
         try:
             upstream = _gitlab_get(prefix)
-            member = _gitlab_get(prefix + f"/members/all/{body.gitlab_user_id}")
-            name = human(member, body.gitlab_user_id)
+            member = _gitlab_get(prefix + f"/members/all/{resolved_uid}")
+            name = human(member, resolved_uid)
             if (upstream.get("path_with_namespace") != project["path"] or upstream.get("archived") is not False
                     or member.get("access_level", 0) < 30):
                 raise ValueError
         except Exception:
-            raise HTTPException(422, "无法核实项目和 GitLab 人员身份") from None
+            raise HTTPException(422, f"无法核实项目和挂靠研发 GitLab 身份 (UID {resolved_uid} 须为活跃 Developer 30+)") from None
+
+        clean_reason = re.sub(r"\[(?:ROLE|LABEL):[^\]]+\]\s*", "", body.reason.strip()).strip()
+        meta_prefix = ""
+        if body.binding_role in ("reporter", "group_reporter"):
+            meta_prefix = f"[ROLE:{body.binding_role}]"
+            lbl = body.reporter_label.strip().replace("]", "").replace("[", "")
+            if lbl:
+                meta_prefix += f"[LABEL:{lbl}]"
+            meta_prefix += " "
+        stored_reason = (meta_prefix + (clean_reason or "飞书身份绑定"))[:240]
+
         key = hmac.new(base64.b64decode(relay["feishu_identity_key"]),
-                       canonical([settings["feishu_app_id"], body.chat_id, body.sender_open_id]), hashlib.sha256)
+                       canonical([settings["feishu_app_id"], body.chat_id, sender_key_val]), hashlib.sha256)
         result = conn.execute("""
             INSERT INTO feishu_bindings AS old
                 (binding_key, version, enabled, relay_id, expected_bot_open_id, project_id,
@@ -1332,8 +1446,15 @@ def product_feishu_binding(body: FeishuBindingRequest):
                                  excluded.gitlab_user_id,excluded.gitlab_username,excluded.reason)
             RETURNING version
         """, (key.hexdigest(), body.enabled, body.bot_open_id, body.project_id,
-              body.gitlab_user_id, name, body.reason)).fetchone()
-    return {"ok": True, "changed": result is not None, "project_id": body.project_id}
+              resolved_uid, name, stored_reason)).fetchone()
+    return {
+        "ok": True,
+        "changed": result is not None,
+        "project_id": body.project_id,
+        "binding_role": body.binding_role,
+        "allow_all_chat_members": allow_all_members,
+        "mapped_gitlab_user": name,
+    }
 
 
 GL_STATE_COOKIE = "fde_gl_oauth_state"
@@ -1742,6 +1863,9 @@ def product_task_review_action(task_id: UUID, body: TaskReviewActionRequest, req
             d_st, d_list = _gitlab_user_api("GET", f"/api/v4/projects/{gpid}/repository/commits/{mr_sha}/diff", token)
             if d_st == 200 and isinstance(d_list, list):
                 changed_paths = [f.get("new_path") or f.get("old_path") for f in d_list if isinstance(f, dict) and (f.get("new_path") or f.get("old_path"))]
+        task_policy = task.get("policy") or {}
+        is_reporter = task_policy.get("reporter_role") in ("reporter", "group_reporter")
+        reporter_label = str(task_policy.get("reporter_label") or "").strip()
         task_actor = (
             {"id": task.get("creator_id"), "username": task.get("creator_name")}
             if task.get("creator_id") else None
@@ -1752,6 +1876,8 @@ def product_task_review_action(task_id: UUID, body: TaskReviewActionRequest, req
             title=task.get("title") or "",
             description=task.get("description") or "",
             actor=task_actor,
+            actor_is_reporter=is_reporter,
+            reporter_label=reporter_label,
         )
         assign_body = {}
         if assignment["assignee_ids"]:
@@ -1839,6 +1965,8 @@ class RoutePreviewRequest(BaseModel):
     description: str = Field(default="", max_length=4000)
     changed_paths: list[str] = Field(default_factory=list, max_length=50)
     actor: ModulePersonPayload | None = None
+    actor_is_reporter: bool = False
+    reporter_label: str = Field(default="", max_length=80)
     modules_override: list[ModuleRulePayload] | None = None
 
 
@@ -2007,6 +2135,8 @@ def product_route_preview(project_id: int, body: RoutePreviewRequest):
         title=body.title,
         description=body.description,
         actor=body.actor.model_dump() if body.actor else None,
+        actor_is_reporter=body.actor_is_reporter,
+        reporter_label=body.reporter_label,
     )
 
 

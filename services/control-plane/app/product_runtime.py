@@ -104,6 +104,7 @@ def defaults():
         "feishu_app_id": "",
         "feishu_allowed_chats": "",
         "feishu_allowed_users": "",
+        "feishu_allow_all_chat_members": False,
         "model_base_url": "https://api.openai.com/v1",
         "model_name": "gpt-4o",
         "model_reasoning_effort": "",
@@ -241,7 +242,11 @@ def render(settings):
         app_secret = settings.get("feishu_app_secret", "")
         if app_id or app_secret:
             chats = _allowlist(settings.get("feishu_allowed_chats", ""), "oc_")
-            users = _allowlist(settings.get("feishu_allowed_users", ""), "ou_")
+            allow_all_members = bool(settings.get("feishu_allow_all_chat_members"))
+            if allow_all_members:
+                users = "*"
+            else:
+                users = _allowlist(settings.get("feishu_allowed_users", ""), "ou_")
             if not re.fullmatch(r"cli_[a-zA-Z0-9]+", app_id) or not app_secret:
                 raise ValueError("启用飞书长连接须配置 App ID 和 App Secret")
             keys = relay.setdefault("feishu_relay_keys", {})

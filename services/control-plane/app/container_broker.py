@@ -152,6 +152,8 @@ def publish(cfg, pool, job, capability, *, recovery_operation_id=None, mr_recove
                 ).fetchone()
             if parent_row:
                 p_policy = parent_row.get('policy') or {}
+                is_reporter = p_policy.get('reporter_role') in ('reporter', 'group_reporter')
+                reporter_label = str(p_policy.get('reporter_label') or '').strip()
                 actor_info = (
                     {'id': parent_row.get('creator_id'), 'username': parent_row.get('creator_name')}
                     if parent_row.get('creator_id') else None
@@ -162,6 +164,8 @@ def publish(cfg, pool, job, capability, *, recovery_operation_id=None, mr_recove
                     title=parent_row.get('title') or '',
                     description=parent_row.get('description') or '',
                     actor=actor_info,
+                    actor_is_reporter=is_reporter,
+                    reporter_label=reporter_label,
                     fallback_owner=actor_info or ({'id': cfg.get('creator_id'), 'username': cfg.get('creator_name')} if cfg.get('creator_id') else None),
                 )
                 mr_assign = http.assign_merge_request(

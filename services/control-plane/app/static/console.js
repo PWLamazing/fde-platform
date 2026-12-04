@@ -983,7 +983,8 @@ function renderModuleMatrix() {
   if (simActorSel) {
     const prevActor = simActorSel.value;
     simActorSel.innerHTML = '<option value="">— 不指定（使用模块默认负责人）—</option>'
-      + state.matrixMembers.map(m => `<option value="${esc(m.id)}|${esc(m.username)}|${esc(m.name)}">${esc(m.name)} (@${esc(m.username)} · UID:${esc(m.id)})</option>`).join('');
+      + '<option value="__REPORTER__|测试 / 运营提单人">🙋 测试 / 运营提单（非研发岗，无 GitLab 账号）</option>'
+      + state.matrixMembers.map(m => `<option value="${esc(m.id)}|${esc(m.username)}|${esc(m.name)}">研发：${esc(m.name)} (@${esc(m.username)} · UID:${esc(m.id)})</option>`).join('');
     if (prevActor) simActorSel.value = prevActor;
   }
 
@@ -1352,7 +1353,12 @@ $('btn-run-route-sim').addEventListener('click', async () => {
     const rawPaths = ($('sim-changed-paths').value || '').split(/[,，\n]+/).map(s => s.trim()).filter(Boolean);
     const actorVal = $('sim-actor-select')?.value || '';
     let actorObj = null;
-    if (actorVal) {
+    let actorIsReporter = false;
+    let reporterLabel = '';
+    if (actorVal.startsWith('__REPORTER__|')) {
+      actorIsReporter = true;
+      reporterLabel = actorVal.split('|')[1] || '测试 / 运营提单人';
+    } else if (actorVal) {
       const [uid, uname, name] = actorVal.split('|');
       actorObj = { id: Number(uid), username: uname, name: name || uname, feishu_open_id: '' };
     }
@@ -1361,6 +1367,8 @@ $('btn-run-route-sim').addEventListener('click', async () => {
       description: '',
       changed_paths: rawPaths,
       actor: actorObj,
+      actor_is_reporter: actorIsReporter,
+      reporter_label: reporterLabel,
       modules_override: collectModulesFromUI(),
     });
     const stageLabels = {
@@ -1376,6 +1384,9 @@ $('btn-run-route-sim').addEventListener('click', async () => {
         <span style="font-size:12px;color:var(--ink-secondary);margin-left:6px;">${esc((m.reasons || []).join('；'))}</span>
       </div>
     `).join('');
+    const reporterHtml = res.actor_is_reporter
+      ? `<div style="margin-bottom:8px;font-size:12px;color:#08979c;background:#e6fffb;border:1px solid #87e8de;border-radius:6px;padding:6px 10px;">🙋 非研发岗提单（${esc(res.reporter_label || '测试 / 运营')}）：专属模块指派给专属研发，公共模块自动转派给兜底研发，绝不错派给测试/运营。</div>`
+      : '';
     const ownersTxt = (res.owners || []).map(p => `@${esc(p.username || ('UID:' + p.id))}${p.feishu_open_id ? ' (' + esc(p.feishu_open_id) + ')' : ''}`).join('、') || '未配置';
     const revsTxt = (res.reviewers || []).map(p => `@${esc(p.username || ('UID:' + p.id))}`).join('、') || '未配置';
     out.innerHTML = `
@@ -1383,6 +1394,7 @@ $('btn-run-route-sim').addEventListener('click', async () => {
         <div style="margin-bottom:8px;">
           <span class="pill pill-ok">${esc(stageLabels[res.stage] || res.stage)}</span>
         </div>
+        ${reporterHtml}
         ${modsHtml}
         <div class="proj-meta" style="margin-top:8px;border-top:1px solid #d6e4ff;padding-top:8px;">
           <div>自动指派负责人 (MR Assignee): <strong>${ownersTxt}</strong> <span class="mono">(IDs: ${esc(JSON.stringify(res.assignee_ids))})</span></div>
@@ -1471,19 +1483,32 @@ async function loadKnowledgeAndBindings() {
     ]);
 
     // Feishu bindings table
+    state.feishuBindingMeta = {
+      allowed_chats: bd.allowed_chats || [],
+      allow_all_chat_members: Boolean(bd.allow_all_chat_members),
+      known_bot_open_id: bd.known_bot_open_id || '',
+    };
     const bindings = bd.bindings || [];
     const bWrap = $('feishu-bindings-wrap');
     if (!bindings.length) {
-      bWrap.innerHTML = '<div class="empty-state" style="padding:28px 12px;"><h4>尚未配置飞书群与成员绑定</h4><p>点击右上角「＋ 新增身份绑定」即可将授权飞书群成员映射至 GitLab 账号。</p></div>';
+      bWrap.innerHTML = '<div class="empty-state" style="padding:28px 12px;"><h4>尚未配置飞书群与成员绑定</h4><p>点击右上角「＋ 新增身份绑定」，可一键开启「群内测试/运营/产品全员提单（免配 GitLab 账号）」或绑定研发成员。</p></div>';
     } else {
-      let html = '<table><thead><tr><th>状态</th><th>目标项目</th><th>GitLab 成员</th><th>绑定版本</th><th>说明</th><th>更新时间</th></tr></thead><tbody>';
+      const roleBadges = {
+        group_reporter: '<span class="pill pill-nodot mode-badge-shared">群内全员提单 (测试/运营)</span>',
+        reporter: '<span class="pill pill-nodot mode-badge-shared">非研发提单人</span>',
+        developer: '<span class="pill pill-nodot mode-badge-exclusive">研发人员</span>',
+      };
+      let html = '<table><thead><tr><th>状态</th><th>提单角色</th><th>目标默认项目</th><th>挂靠/映射 GitLab 研发</th><th>版本</th><th>说明</th><th>更新时间</th></tr></thead><tbody>';
       for (const b of bindings) {
+        const rKey = b.binding_role || 'developer';
+        const lblTag = b.reporter_label ? ` <span class="kv-chip">${esc(b.reporter_label)}</span>` : '';
         html += `<tr>
           <td>${b.enabled ? '<span class="pill pill-ok">启用</span>' : '<span class="pill pill-warn">停用</span>'}</td>
+          <td>${roleBadges[rKey] || roleBadges.developer}${lblTag}</td>
           <td><strong>${esc(b.project_label || '项目 #' + b.project_id)}</strong> <code class="mono">${esc(b.project_path || '')}</code></td>
           <td>${esc(b.gitlab_username)} <span class="mono" style="color:var(--ink-muted);">(UID: ${esc(b.gitlab_user_id)})</span></td>
           <td class="mono">v${esc(b.version)}</td>
-          <td>${esc(b.reason || '—')}</td>
+          <td>${esc(b.display_reason || b.reason || '—')}</td>
           <td class="mono">${esc(String(b.updated_at || '').slice(0, 19))}</td>
         </tr>`;
       }
@@ -1522,8 +1547,58 @@ $('btn-sync-knowledge').addEventListener('click', async () => {
 });
 
 // Binding modal
+function syncBindingModalMode() {
+  const form = $('form-feishu-binding');
+  const role = $('binding-role-select')?.value || 'group_reporter';
+  const senderWrap = $('binding-sender-wrap');
+  const labelWrap = $('binding-reporter-label-wrap');
+  const uidWrap = $('binding-gitlab-uid-wrap');
+  const autoAllowWrap = $('binding-auto-allow-all-wrap');
+  const hint = $('binding-role-hint');
+
+  if (role === 'group_reporter') {
+    if (senderWrap) senderWrap.hidden = true;
+    form.elements.sender_open_id.required = false;
+    if (labelWrap) labelWrap.hidden = false;
+    if (uidWrap) uidWrap.hidden = false;
+    form.elements.gitlab_user_id.required = false;
+    if (autoAllowWrap) autoAllowWrap.hidden = false;
+    if (hint) hint.textContent = '推荐：该授权群内任何测试/运营/产品同学无需 GitLab 账号，直接在群里 @机器人 提问题；系统按模块矩阵自动路由给专属研发，公共模块自动指派给兜底研发，且非研发无法取消他人任务。';
+    if (!form.elements.reporter_label.value) form.elements.reporter_label.value = '测试与运营团队';
+    form.elements.reason.value = '授权群内测试与运营全员提单（自动路由至研发负责人）';
+  } else if (role === 'reporter') {
+    if (senderWrap) senderWrap.hidden = false;
+    form.elements.sender_open_id.required = true;
+    if (labelWrap) labelWrap.hidden = false;
+    if (uidWrap) uidWrap.hidden = false;
+    form.elements.gitlab_user_id.required = false;
+    if (autoAllowWrap) autoAllowWrap.hidden = false;
+    if (hint) hint.textContent = '为单个测试/运营/产品同事绑定飞书 Open ID（无需 GitLab 账号），任务卡片与 MR 说明将显示其岗位称呼，公共模块自动转派给兜底研发。';
+    if (form.elements.reporter_label.value === '测试与运营团队') form.elements.reporter_label.value = '';
+    form.elements.reason.value = '绑定非研发提单人（测试/运营/产品）';
+  } else {
+    if (senderWrap) senderWrap.hidden = false;
+    form.elements.sender_open_id.required = true;
+    if (labelWrap) labelWrap.hidden = true;
+    if (uidWrap) uidWrap.hidden = false;
+    form.elements.gitlab_user_id.required = true;
+    if (autoAllowWrap) autoAllowWrap.hidden = true;
+    if (hint) hint.textContent = '绑定研发成员本人的 GitLab Developer (30+) 账号；其在群里发起公共模块修改时，MR 将直接指派给该研发本人跟进。';
+    form.elements.reason.value = '绑定研发成员个人 GitLab 身份';
+  }
+}
+
+$('binding-role-select')?.addEventListener('change', syncBindingModalMode);
+
 $('btn-open-binding-modal').addEventListener('click', () => {
-  $('form-feishu-binding').reset();
+  const form = $('form-feishu-binding');
+  form.reset();
+  const meta = state.feishuBindingMeta || {};
+  if (meta.allowed_chats?.length) form.elements.chat_id.value = meta.allowed_chats[0];
+  if (meta.known_bot_open_id) form.elements.bot_open_id.value = meta.known_bot_open_id;
+  form.elements.binding_role.value = 'group_reporter';
+  form.elements.enable_group_allow_all.checked = true;
+  syncBindingModalMode();
   $('modal-feishu-binding').showModal();
 });
 $('btn-close-binding').addEventListener('click', () => $('modal-feishu-binding').close());
@@ -1531,20 +1606,28 @@ $('btn-cancel-binding').addEventListener('click', () => $('modal-feishu-binding'
 $('form-feishu-binding').addEventListener('submit', async e => {
   e.preventDefault();
   const fd = new FormData(e.target);
+  const role = String(fd.get('binding_role') || 'developer');
+  const uidRaw = String(fd.get('gitlab_user_id') || '').trim();
   try {
-    await apiPost('/api/product/settings/feishu-binding', {
+    const res = await apiPost('/api/product/settings/feishu-binding', {
+      binding_role: role,
       chat_id: String(fd.get('chat_id') || '').trim(),
-      sender_open_id: String(fd.get('sender_open_id') || '').trim(),
+      sender_open_id: role === 'group_reporter' ? '' : String(fd.get('sender_open_id') || '').trim(),
       bot_open_id: String(fd.get('bot_open_id') || '').trim(),
       project_id: Number(fd.get('project_id')),
-      gitlab_user_id: Number(fd.get('gitlab_user_id')),
+      gitlab_user_id: uidRaw ? Number(uidRaw) : null,
+      reporter_label: String(fd.get('reporter_label') || '').trim(),
+      enable_group_allow_all: Boolean(e.target.elements.enable_group_allow_all?.checked && role !== 'developer'),
       enabled: true,
       reason: String(fd.get('reason') || '').trim(),
     });
-    showToast('飞书身份绑定已验证并保存');
+    showToast(role === 'group_reporter'
+      ? `群内全员提单已开启（兜底挂靠研发 @${res.mapped_gitlab_user || ''}，飞书桥接 3 秒生效）`
+      : '飞书身份绑定已验证并保存');
     $('modal-feishu-binding').close();
     loadKnowledgeAndBindings();
     loadOnboarding();
+    loadSettings();
   } catch (err) {
     showToast(err.message, true);
   }
@@ -1659,6 +1742,9 @@ async function loadSettings() {
     }
     state.chipEditors.chats.setValues(d.settings?.feishu_allowed_chats || '');
     state.chipEditors.users.setValues(d.settings?.feishu_allowed_users || '');
+    if ($('toggle-feishu-allow-all')) {
+      $('toggle-feishu-allow-all').checked = Boolean(d.settings?.feishu_allow_all_chat_members);
+    }
 
     const sr = d.structured_runtime || {};
     $('toggle-feishu-intake').checked = Boolean(sr.feishu_intake_enabled);
@@ -1682,6 +1768,9 @@ $('settings-form').addEventListener('submit', async e => {
   payload.context_sync_interval_seconds = Number(payload.context_sync_interval_seconds || 60);
   payload.feishu_allowed_chats = state.chipEditors.chats.getValues().join(',');
   payload.feishu_allowed_users = state.chipEditors.users.getValues().join(',');
+  if ($('toggle-feishu-allow-all')) {
+    payload.feishu_allow_all_chat_members = $('toggle-feishu-allow-all').checked;
+  }
 
   if (state.managedProduct) {
     payload.feishu_intake_enabled = $('toggle-feishu-intake').checked;

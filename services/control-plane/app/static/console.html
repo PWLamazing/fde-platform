@@ -665,9 +665,19 @@
                     <input type="hidden" name="feishu_allowed_chats">
                   </div>
                   <div class="field-label">
-                    <span>授权飞书成员 Open ID 白名单 <span class="hint">（以 ou_ 开头，回车添加）</span></span>
+                    <span>授权飞书成员 Open ID 白名单 <span class="hint">（以 ou_ 开头，回车添加；开启下方“授权群内全员提单”后可留空）</span></span>
                     <div id="users-chip-editor" class="chip-editor"></div>
                     <input type="hidden" name="feishu_allowed_users">
+                  </div>
+                  <div class="toggle-row" style="margin-bottom:10px;">
+                    <div class="toggle-info">
+                      <strong>允许授权群内所有成员 @机器人 提问题（适合测试 / 运营 / 产品）</strong>
+                      <span>开启后飞书桥接将放行上述授权群内任意成员（仅限授权群），测试/运营无需逐一加入个人白名单或拥有 GitLab 账号</span>
+                    </div>
+                    <label class="switch">
+                      <input id="toggle-feishu-allow-all" type="checkbox">
+                      <span class="slider"></span>
+                    </label>
                   </div>
                   <div id="managed-feishu-toggle-row" class="toggle-row" hidden>
                     <div class="toggle-info">
@@ -822,39 +832,63 @@
   </dialog>
 
   <!-- MODAL: ADD FEISHU BINDING -->
-  <dialog id="modal-feishu-binding" class="modal">
+  <dialog id="modal-feishu-binding" class="modal" style="width:600px;">
     <form id="form-feishu-binding" class="stack-form">
       <div class="card-header" style="margin-bottom:4px;">
         <div>
-          <h3>新增飞书群与成员身份绑定</h3>
-          <p class="card-sub">确保填写的群 ID 与成员 Open ID 已加入系统白名单</p>
+          <h3>新增飞书提单与身份绑定</h3>
+          <p class="card-sub">支持「群内测试/运营/产品全员免配账号提单」与「研发个人 GitLab 账号绑定」</p>
         </div>
         <button type="button" id="btn-close-binding" class="btn btn-ghost btn-sm">✕</button>
       </div>
+
+      <label class="field-label">绑定模式（提单人角色）
+        <select id="binding-role-select" name="binding_role">
+          <option value="group_reporter">群内全员提单（测试 / 运营 / 产品免配 GitLab 账号，推荐）</option>
+          <option value="reporter">单个测试 / 运营 / 产品提单人（无需 GitLab 账号）</option>
+          <option value="developer">研发人员（绑定个人 GitLab Developer 账号）</option>
+        </select>
+      </label>
+      <div id="binding-role-hint" class="card-sub" style="margin-top:-6px;padding:8px 10px;background:#f5f8ff;border:1px solid #d6e4ff;border-radius:8px;color:var(--ink-secondary);">
+        该授权群内任何测试/运营/产品同学 @机器人 提缺陷时，系统将自动按模块矩阵路由给对应研发负责人（公共模块自动指派给兜底研发，且测试/运营无法取消他人任务）。
+      </div>
+
       <div class="form-row-2">
-        <label class="field-label">飞书群 Chat ID
+        <label class="field-label">授权飞书群 Chat ID
           <input type="text" name="chat_id" required pattern="^oc_[a-zA-Z0-9]+$" placeholder="oc_...">
         </label>
-        <label class="field-label">发送者 Open ID
-          <input type="text" name="sender_open_id" required pattern="^ou_[a-zA-Z0-9]+$" placeholder="ou_...">
-        </label>
-      </div>
-      <div class="form-row-2">
         <label class="field-label">机器人 Bot Open ID
           <input type="text" name="bot_open_id" required pattern="^ou_[a-zA-Z0-9]+$" placeholder="ou_...">
         </label>
+      </div>
+
+      <div class="form-row-2">
+        <label id="binding-sender-wrap" class="field-label">飞书成员 Open ID
+          <input type="text" name="sender_open_id" placeholder="ou_...">
+        </label>
+        <label id="binding-reporter-label-wrap" class="field-label">提单人岗位 / 称呼（展示在任务与 MR 说明中）
+          <input type="text" name="reporter_label" placeholder="例如：测试与运营团队 / 测试-张三">
+        </label>
+      </div>
+
+      <div class="form-row-2">
         <label class="field-label">目标默认项目
           <select id="binding-project-select" name="project_id" required></select>
         </label>
-      </div>
-      <div class="form-row-2">
-        <label class="field-label">映射的 GitLab 用户 ID
-          <input type="number" name="gitlab_user_id" min="1" required placeholder="例如 2">
-        </label>
-        <label class="field-label">绑定说明
-          <input type="text" name="reason" value="通过管理后台添加飞书成员身份绑定" required>
+        <label id="binding-gitlab-uid-wrap" class="field-label">映射的 GitLab 用户 ID（非研发模式可留空自动挂靠兜底研发）
+          <input type="number" name="gitlab_user_id" min="1" placeholder="留空自动使用项目兜底研发 UID">
         </label>
       </div>
+
+      <label id="binding-auto-allow-all-wrap" style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--ink-primary);cursor:pointer;">
+        <input type="checkbox" name="enable_group_allow_all" checked style="width:auto;">
+        <span>保存时同步开启「允许授权群内所有成员 @机器人 提问题」（飞书桥接 3 秒自动生效）</span>
+      </label>
+
+      <label class="field-label">绑定说明
+        <input type="text" name="reason" value="授权群内测试与运营全员提单（自动路由至研发负责人）" required>
+      </label>
+
       <div style="display:flex;justify-content:flex-end;gap:8px;">
         <button type="button" id="btn-cancel-binding" class="btn btn-outline">取消</button>
         <button type="submit" class="btn btn-primary">验证并保存绑定</button>

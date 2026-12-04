@@ -19,8 +19,9 @@ def repair(value):
 
 
 class P3Supervisor:
-    def __init__(self, pool, *, key, resources):
+    def __init__(self, pool, *, key, resources, default_test_image=''):
         self.pool, self.key, self.resources = pool, key, resources
+        self.default_test_image = default_test_image
         self.journal = PostgresMRJournal(pool)
 
     def policy(self, conn, request, worker_id):
@@ -33,6 +34,19 @@ class P3Supervisor:
         # Owner/reviewer/version always come from captured current P3 task state.
         value = {**resource, 'worker_id': worker_id, 'owner_id': (module.get('owner') or {}).get('id'),
                  'reviewer_id': (module.get('reviewer') or {}).get('id'), 'revision': snapshot.get('version')}
+        repo = value.get('repository') or snapshot.get('repository') or ''
+        slug = repo.replace('/', '-') or f"project-{task.get('project_id')}"
+        value.setdefault('work_dir', snapshot.get('work_dir') or f'/var/lib/fde-agent/workspaces/{slug}')
+        if 'allowed_paths' not in value and snapshot.get('allowed_paths'):
+            value['allowed_paths'] = list(snapshot['allowed_paths'])
+        if 'command' not in value:
+            cmd = snapshot.get('command') or snapshot.get('test_command')
+            if cmd:
+                value['command'] = list(cmd)
+        value.setdefault('timeout_seconds', int(snapshot.get('timeout_seconds') or 180))
+        value.setdefault('concurrency', 1)
+        if not value.get('image_digest'):
+            value['image_digest'] = snapshot.get('image_digest') or self.default_test_image
         policy = ResourcePolicy.model_validate_json(json.dumps(value))
         check_resource_context(policy, snapshot, worker_id)
         if snapshot.get('mode') == 'controlled-supplied-patch':

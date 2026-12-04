@@ -1032,7 +1032,8 @@ def supervisor_coordinator():
         raise HTTPException(503, '监督连接配置无效') from None
     resources = (cfg.get('resident', {}).get('resources')
                  or cfg.get('supervisor_resources', {}))
-    return P3Supervisor(app.state.pool, key=key, resources=resources)
+    return P3Supervisor(app.state.pool, key=key, resources=resources,
+                        default_test_image=cfg.get('default_test_image', ''))
 
 
 @app.post('/internal/worker/leases/{lease_id}/supervisor')

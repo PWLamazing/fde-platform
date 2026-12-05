@@ -29,6 +29,21 @@ def _resolve_binding_module(modules, binding_module_key, parent_module_key=None)
     return None
 
 
+def _creator_matches_binding(binding, parent, modules):
+    if not binding or not parent:
+        return False
+    if binding['gitlab_user_id'] == parent['creator_id'] and binding['gitlab_username'] == parent['creator_name']:
+        return True
+    from .feishu_intake import parse_binding_role
+    role, _ = parse_binding_role(binding.get('reason'))
+    if role in ('group_reporter', 'reporter') and int(parent['project_id']) != int(binding['project_id']):
+        items = [m for m in (modules or []) if isinstance(m, dict)]
+        default_mod = next((m for m in items if m.get('is_default')), None) or (items[0] if items else None)
+        owner = (default_mod or {}).get('owner') or {}
+        return owner.get('id') == parent['creator_id'] and owner.get('username') == parent['creator_name']
+    return False
+
+
 def check_link(conn, task):
     if task['source'] != SOURCE:
         return
@@ -52,8 +67,7 @@ def check_link(conn, task):
     if (not parent or parent['source'] != 'feishu-intake' or parent['state'] != 'new'
             or parent['execution_id'] is not None or parent['version'] != link['parent_version']
             or not binding or not binding['enabled'] or binding['version'] != link['binding_version']
-            or binding['gitlab_user_id'] != parent['creator_id']
-            or binding['gitlab_username'] != parent['creator_name']
+            or not _creator_matches_binding(binding, parent, task['policy'].get('modules'))
             or not binding_module_ok
             or not control or control['frozen'] or control['generation'] != link['control_generation']
             or not head or head['version'] != link['config_version']
@@ -109,8 +123,7 @@ class IntakeExecution:
             receipt = conn.execute('SELECT * FROM feishu_receipts WHERE task_id=%s',(parent_id,)).fetchone()
             module = _resolve_binding_module(revision['modules'], before['module_key'], parent['policy'].get('module_key'))
             if (not control or control['frozen'] or current != before or not current['enabled']
-                    or current['gitlab_user_id'] != parent['creator_id']
-                    or current['gitlab_username'] != parent['creator_name'] or locked != parent
+                    or not _creator_matches_binding(current, parent, revision.get('modules')) or locked != parent
                     or locked['state'] != 'new' or locked['execution_id'] is not None
                     or not receipt or receipt['binding_key'] != key
                     or receipt['binding_version'] != current['version']

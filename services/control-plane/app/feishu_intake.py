@@ -222,25 +222,49 @@ class PostgresIntake:
             raise
 
     @staticmethod
+    def _resolve_project_actor(conn, binding, project_id):
+        role, _ = parse_binding_role(binding.get('reason'))
+        if role in ('group_reporter', 'reporter') and int(project_id) != int(binding['project_id']):
+            rev = conn.execute(
+                'SELECT r.config FROM project_config_heads h '
+                'JOIN project_config_revisions r ON r.project_id=h.project_id AND r.version=h.version '
+                'WHERE h.project_id=%s',
+                (project_id,),
+            ).fetchone()
+            mods = (rev['config'].get('modules') or []) if rev and isinstance(rev.get('config'), dict) else []
+            default_mod = next((m for m in mods if isinstance(m, dict) and m.get('is_default')), None)
+            if default_mod is None and mods:
+                default_mod = mods[0]
+            owner = (default_mod or {}).get('owner') or {}
+            oid, uname = owner.get('id'), owner.get('username')
+            if isinstance(oid, int) and oid > 0 and isinstance(uname, str) and uname:
+                return oid, uname
+        return binding['gitlab_user_id'], binding['gitlab_username']
+
+    @staticmethod
     def _task_scope(conn,task_id,binding):
+        role, _ = parse_binding_role(binding.get('reason'))
+        allow_cross_project = role in ('group_reporter', 'reporter')
         row=conn.execute("""
-            SELECT t.project_id,p.id AS parent_id
+            SELECT t.project_id,p.id AS parent_id,p.creator_id,p.creator_name
               FROM tasks t
          LEFT JOIN intake_execution_links l ON l.task_id=t.id
               JOIN tasks p ON p.id=CASE WHEN t.source='feishu-intake' THEN t.id ELSE l.parent_id END
                            AND p.project_id=t.project_id AND p.source='feishu-intake'
               JOIN feishu_receipts r ON r.task_id=p.id AND r.binding_key=%s
-             WHERE t.id=%s AND p.creator_id=%s
+             WHERE t.id=%s AND (%s OR p.creator_id=%s)
                AND t.source IN ('feishu-intake','feishu-linked-execution')
-        """,(binding['binding_key'],task_id,binding['gitlab_user_id'])).fetchone()
+        """,(binding['binding_key'],task_id,allow_cross_project,binding['gitlab_user_id'])).fetchone()
         if not row:
             raise IntakeError(404,'task-not-found-or-not-visible')
         return row
 
-    def _check_member(self,binding,project_id):
-        member=self.member_provider(project_id,binding['gitlab_user_id'])
-        if (not isinstance(member,dict) or member.get('id')!=binding['gitlab_user_id']
-                or member.get('username')!=binding['gitlab_username']
+    def _check_member(self,binding,project_id,*,actor_id=None,actor_username=None):
+        uid=actor_id if actor_id is not None else binding['gitlab_user_id']
+        uname=actor_username if actor_username is not None else binding['gitlab_username']
+        member=self.member_provider(project_id,uid)
+        if (not isinstance(member,dict) or member.get('id')!=uid
+                or member.get('username')!=uname
                 or member.get('state')!='active' or member.get('bot',False)
                 or member.get('username') in ('fde-bot','fde-ci')
                 or type(member.get('access_level')) is not int or member['access_level']<30):
@@ -264,7 +288,7 @@ class PostgresIntake:
         with self.pool.connection() as conn:
             _,binding=self._resolve_binding(conn,relay,message)
             scope=self._task_scope(conn,task_id,binding)
-        self._check_member(binding,scope['project_id'])
+        self._check_member(binding,scope['project_id'],actor_id=scope['creator_id'],actor_username=scope['creator_name'])
         return binding,scope
 
     def status(self,relay,message):
@@ -320,7 +344,7 @@ class PostgresIntake:
                 raise IntakeError(403,'reporter-cannot-cancel-others')
         event_key=ref_hash(message.app_id,message.event_id)
         with self.pool.connection() as conn:
-            args=(binding['gitlab_user_id'],event_key,binding['binding_key'],binding['version'])
+            args=(scope['creator_id'],event_key,binding['binding_key'],binding['version'])
             if scope['project_id']==1:
                 row=conn.execute('SELECT * FROM feishu_cancel_task(%s,%s::bigint,%s,%s,%s::integer)',
                                  (task_id,*args)).fetchone()
@@ -381,8 +405,9 @@ class PostgresIntake:
         with self.pool.connection() as conn:
             key,binding=self._resolve_binding(conn,relay,message)
             project=self._project(conn,title,description,binding['project_id'])
+            actor_id,actor_username=self._resolve_project_actor(conn,binding,project['id'])
         project_id=project['id']
-        self._check_member(binding,project_id)
+        self._check_member(binding,project_id,actor_id=actor_id,actor_username=actor_username)
         baseline=self.baseline_provider(project_id)
         if not isinstance(baseline,str) or not re.fullmatch(r'[0-9a-f]{40}',baseline):
             raise IntakeError(503,'baseline-unavailable')
@@ -401,6 +426,8 @@ class PostgresIntake:
                 conn.execute('SELECT version FROM feishu_lock_config()').fetchone()
             if self._project(conn,title,description,current['project_id'])!=project:
                 raise IntakeError(409,'project-changed-during-authorization')
+            if self._resolve_project_actor(conn,current,project_id)!=(actor_id,actor_username):
+                raise IntakeError(409,'binding-changed-during-authorization')
             revision=conn.execute('SELECT * FROM project_config_revisions WHERE project_id=%s AND version=%s',(project_id,project['version'])).fetchone()
             if (not revision or revision['config'].get('gitlab_project_id')!=project['gitlab_project_id']
                     or revision['config'].get('repository')!=project['path']):
@@ -438,7 +465,7 @@ class PostgresIntake:
             is_reporter=reporter_role in ('reporter','group_reporter')
             reporter_label=parsed_label or (f'群内非研发提单人({message.sender_open_id[:10]}...)' if is_reporter else '')
             from .module_router import resolve_mr_assignment
-            actor_info={'id':current['gitlab_user_id'],'username':current['gitlab_username'],'feishu_open_id':message.sender_open_id}
+            actor_info={'id':actor_id,'username':actor_username,'feishu_open_id':message.sender_open_id}
             ai_enabled=bool(self.ai_router_config and self.ai_router_config.get('enabled'))
             routing=resolve_mr_assignment(
                 cfg_modules,
@@ -466,13 +493,13 @@ class PostgresIntake:
                     'routed_feishu_mentions':routing['feishu_mentions'],
                     'origin':origin}
             conn.execute("INSERT INTO tasks(id,project_id,creator_id,creator_name,title,description,state,base_sha,source,policy) VALUES(%s,%s,%s,%s,%s,%s,'new',%s,'feishu-intake',%s)",
-                (task_id,project_id,current['gitlab_user_id'],current['gitlab_username'],title,description,baseline,Jsonb(policy)))
+                (task_id,project_id,actor_id,actor_username,title,description,baseline,Jsonb(policy)))
             conn.execute('INSERT INTO feishu_receipts(message_key,semantic_digest,binding_key,binding_version,control_generation,task_id,source_created_at_ms) VALUES(%s,%s,%s,%s,%s,%s,%s)',
                 (message_key,semantic_digest,key,current['version'],control['generation'],task_id,message.created_at_ms))
             conn.execute('INSERT INTO feishu_event_ids(event_key,message_key) VALUES(%s,%s)',(event_key,message_key))
             conn.execute("INSERT INTO task_events(task_id,event_key,payload_hash,actor_id,actor_name,action,new_state,version,data) VALUES(%s,%s,%s,%s,%s,'feishu.create','new',1,%s)",
-                (task_id,'feishu-'+message_key,semantic_digest,current['gitlab_user_id'],current['gitlab_username'],Jsonb({'source':'feishu-intake','message_key':message_key,'execution_started':False,'module_key':selected_module,'reporter_role':reporter_role})))
-            self._audit(conn,current,project_id,'created',task_id,message_key)
+                (task_id,'feishu-'+message_key,semantic_digest,actor_id,actor_username,Jsonb({'source':'feishu-intake','message_key':message_key,'execution_started':False,'module_key':selected_module,'reporter_role':reporter_role})))
+            self._audit(conn,{**current,'gitlab_user_id':actor_id,'gitlab_username':actor_username},project_id,'created',task_id,message_key)
             compact_modules=[
                 {
                     'key':m.get('key',''),

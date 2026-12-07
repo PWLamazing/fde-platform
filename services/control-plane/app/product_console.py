@@ -2363,7 +2363,7 @@ class SubmitDefectRequest(BaseModel):
     description: str = Field(min_length=2, max_length=6000)
     severity: str = Field(default="normal", pattern=r"^(blocker|high|normal|low)$")
     target_subtask_ids: list[str] = Field(default_factory=list, max_length=20)
-    auto_trigger_ai: bool = True
+    auto_trigger_ai: bool = False
 
 
 class QaPassRequest(BaseModel):
@@ -2589,7 +2589,7 @@ def v2_submit_defect(req_id: UUID, body: SubmitDefectRequest, request: Request):
     from . import requirement_engine
     actor = getattr(request.state, "console_user", None) or "qa"
     try:
-        detail = requirement_engine.submit_qa_defect(
+        requirement_engine.submit_qa_defect(
             str(req_id),
             title=body.title,
             description=body.description,
@@ -2600,7 +2600,19 @@ def v2_submit_defect(req_id: UUID, body: SubmitDefectRequest, request: Request):
         )
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
-    return {"ok": True, "detail": detail, "message": "测试 Bug 已记录，AI 已自动判责并启动同分支修复"}
+    msg = "测试 Bug 已提交，AI 已在后台启动自动判责与修复" if body.auto_trigger_ai else "测试 Bug 已暂存至待修复清单，可继续添加或一键打包交由 AI 统一修复"
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": msg}
+
+
+@router.post("/requirements/{req_id}/defects/dispatch-ai")
+def v2_dispatch_open_defects(req_id: UUID, request: Request):
+    from . import requirement_engine
+    actor = getattr(request.state, "console_user", None) or "qa"
+    try:
+        _, count = requirement_engine.dispatch_open_defects_to_ai(str(req_id), actor_name=str(actor))
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": f"已打包 {count} 个测试 Bug，AI 正在后台批量判责并一次性修复"}
 
 
 @router.post("/requirements/{req_id}/defects/{defect_id}/close")
@@ -2608,10 +2620,20 @@ def v2_close_defect(req_id: UUID, defect_id: UUID, request: Request):
     from . import requirement_engine
     actor = getattr(request.state, "console_user", None) or "qa"
     try:
-        detail = requirement_engine.close_qa_defect(str(req_id), str(defect_id), actor_name=str(actor))
+        requirement_engine.close_qa_defect(str(req_id), str(defect_id), actor_name=str(actor))
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from None
-    return {"ok": True, "detail": detail, "message": "缺陷已标记为已关闭"}
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "缺陷已标记为已关闭"}
+
+
+@router.post("/requirements/{req_id}/defects/{defect_id}/delete")
+def v2_delete_defect(req_id: UUID, defect_id: UUID, request: Request):
+    from . import requirement_engine
+    try:
+        requirement_engine.delete_qa_defect(str(req_id), str(defect_id))
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from None
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已删除该缺陷记录"}
 
 
 @router.post("/requirements/{req_id}/qa-pass")

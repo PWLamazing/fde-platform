@@ -2175,7 +2175,8 @@ async function selectRequirement(reqId, silent = false) {
   try {
     const detail = await apiGet(`/api/product/requirements/${encodeURIComponent(reqId)}`);
     renderRequirementDetail(detail);
-    const hasWorking = (detail.subtasks || []).some(s => s.status === 'ai_working');
+    const hasWorking = (detail.subtasks || []).some(s => s.status === 'ai_working')
+      || (detail.defects || []).some(d => d.status === 'fixing' && String(d.triage_reason || '').includes('正在后台'));
     if (hasWorking && !$('tab-requirements').hidden && state.selectedReqId === reqId) {
       state.reqPollTimer = setTimeout(() => selectRequirement(reqId, true), 5000);
     }
@@ -2252,7 +2253,7 @@ function renderRequirementDetail(detail) {
     const perms = activeSub.user_permissions || {};
     const ownerTag = activeSub.execution_owner === 'human'
       ? `<span class="pill pill-warn pill-nodot">🧑‍💻 人工接管 (${esc(activeSub.takeover_by || '研发')})</span>`
-      : `<span class="pill pill-info pill-nodot">🤖 AI 执行中/待命 (第 ${esc(activeSub.iteration_count)}/${esc(activeSub.max_iterations)} 轮)</span>`;
+      : `<span class="pill pill-info pill-nodot">🤖 AI 已迭代 ${esc(activeSub.iteration_count)} 轮（上限 ${esc(activeSub.max_iterations)} 轮）</span>`;
 
     const driftHtml = activeSub.human_drift ? `
       <div class="v2-alert-banner">
@@ -2397,7 +2398,9 @@ function renderRequirementDetail(detail) {
 
   // Whole-platform Testing & Defect Panel
   const canDeployTest = ['ready_for_test_deploy', 'testing'].includes(req.status);
-  const canQaActions = ['testing', 'ready_for_test_deploy'].includes(req.status);
+  const canQaPass = ['testing', 'ready_for_test_deploy'].includes(req.status);
+  const canLogBugs = ['testing', 'ready_for_test_deploy', 'in_dev'].includes(req.status);
+  const openDefectsCount = defects.filter(d => d.status === 'open').length;
   const deployInfo = req.test_deploy_info || {};
   const deploySummary = deployInfo.deployed_at
     ? `<div class="card-sub" style="margin-bottom:8px;">最近测试环境部署：<strong>${esc(deployInfo.deployed_by)}</strong> (${esc(deployInfo.deployed_role)}) · ${esc(String(deployInfo.deployed_at).slice(0, 19))}</div>`
@@ -2406,18 +2409,27 @@ function renderRequirementDetail(detail) {
     ? `<div class="v2-alert-banner ok"><div>✅ <strong>整平台测试已签收通过</strong>：${esc(req.qa_signoff.actor_name)} (${esc(String(req.qa_signoff.signed_at).slice(0, 19))}) · ${esc(req.qa_signoff.comment || '无遗留 Bug')}</div></div>`
     : '';
 
+  const batchDispatchBanner = openDefectsCount > 0 ? `
+    <div class="v2-alert-banner">
+      <div><strong>📦 已有 ${esc(openDefectsCount)} 个待修复 Bug 已暂存</strong> — 您可以继续登记更多 Bug，测完本轮后一键打包交由 AI 一次性修复（只占 1 轮迭代）。</div>
+      <button id="btn-v2-dispatch-defects" type="button" class="btn btn-primary btn-sm">🤖 打包全部 ${esc(openDefectsCount)} 个 Bug 一次性修复</button>
+    </div>` : '';
+
   const defectsHtml = defects.length
     ? defects.map(d => {
-        const stCls = d.status === 'closed' ? 'pill-ok' : (d.status === 'resolved' ? 'pill-info' : 'pill-err');
-        const stTxt = { open: '待修复', fixing: 'AI 修复中', resolved: '已修复待复测', closed: '已关闭' }[d.status] || d.status;
+        const stCls = d.status === 'closed' ? 'pill-ok' : (d.status === 'resolved' ? 'pill-info' : (d.status === 'open' ? 'pill-warn' : 'pill-err'));
+        const stTxt = { open: '待打包修复', fixing: 'AI 修复中', resolved: '已修复待复测', closed: '已关闭' }[d.status] || d.status;
         return `<div class="v2-defect-item">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
             <div>
               <span class="pill ${stCls} pill-nodot">${esc(stTxt)}</span>
               <strong style="margin-left:6px;">${esc(d.title)}</strong>
               <span class="card-sub" style="margin-left:6px;">[${esc(d.severity)}] by ${esc(d.reporter_name)}</span>
             </div>
-            ${d.status !== 'closed' ? `<button type="button" class="btn btn-outline btn-sm btn-v2-close-defect" data-defect-id="${esc(d.id)}">确认关闭</button>` : ''}
+            <div style="display:flex;gap:6px;">
+              ${d.status !== 'closed' ? `<button type="button" class="btn btn-outline btn-sm btn-v2-close-defect" data-defect-id="${esc(d.id)}">确认关闭</button>` : ''}
+              <button type="button" class="btn btn-ghost btn-sm btn-v2-del-defect" data-defect-id="${esc(d.id)}" style="color:var(--ink-muted);">删除</button>
+            </div>
           </div>
           <div class="card-sub" style="margin-top:6px;">${esc(d.description)}</div>
           ${d.triage_reason ? `<div class="card-sub" style="margin-top:4px;color:var(--lark-blue);">AI 自动判责归因：${esc(d.triage_reason)}</div>` : ''}
@@ -2434,14 +2446,14 @@ function renderRequirementDetail(detail) {
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button id="btn-v2-deploy-test" type="button" class="btn btn-secondary btn-sm" ${canDeployTest ? '' : 'disabled'}>🚀 部署测试环境 (dev)</button>
-          <button id="btn-v2-qa-pass" type="button" class="btn btn-primary btn-sm" ${canQaActions ? '' : 'disabled'}>✅ 整平台测试通过，申请合入 main</button>
+          <button id="btn-v2-qa-pass" type="button" class="btn btn-primary btn-sm" ${canQaPass ? '' : 'disabled'}>✅ 整平台测试通过，申请合入 main</button>
         </div>
       </div>
       ${deploySummary}
       ${qaSignoffSummary}
-      ${canQaActions ? `
-        <details style="margin-bottom:10px;">
-          <summary class="btn btn-outline btn-sm" style="display:inline-flex;cursor:pointer;">🐞 提交测试 Bug（驱动 AI 自动判责并同分支修复）</summary>
+      ${canLogBugs ? `
+        <details style="margin-bottom:10px;" ${openDefectsCount > 0 ? 'open' : ''}>
+          <summary class="btn btn-outline btn-sm" style="display:inline-flex;cursor:pointer;">🐞 登记测试 Bug（支持连续添加多条，再一键打包交由 AI 统一修复）</summary>
           <form id="form-v2-defect" class="stack-form" style="margin-top:10px;padding:12px;border:1px solid var(--border-card);border-radius:8px;background:#fff;">
             <div class="form-row-2">
               <label class="field-label">Bug 简述标题
@@ -2459,11 +2471,13 @@ function renderRequirementDetail(detail) {
             <label class="field-label">现象、复现步骤与期望结果（无需猜测前后端归属，AI 自动判责路由）
               <textarea name="description" rows="3" required placeholder="描述在测试环境看到的现象、接口报错或页面行为..."></textarea>
             </label>
-            <div style="display:flex;justify-content:flex-end;">
-              <button type="submit" class="btn btn-primary btn-sm">提交 Bug 并自动驱动 AI 修复</button>
+            <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
+              <button id="btn-v2-bug-stage" type="submit" data-trigger-ai="false" class="btn btn-primary btn-sm">＋ 保存到待修复清单（可继续登记多条）</button>
+              <button id="btn-v2-bug-now" type="button" data-trigger-ai="true" class="btn btn-outline btn-sm">保存并立即驱动 AI 修复</button>
             </div>
           </form>
         </details>` : ''}
+      ${batchDispatchBanner}
       ${defectsHtml}
     </div>
   `;
@@ -2605,52 +2619,109 @@ function renderRequirementDetail(detail) {
     }
   }
 
+  async function withBtnLoading(btn, loadingText, fn) {
+    if (!btn || btn.disabled) return;
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = loadingText;
+    try {
+      await fn();
+    } finally {
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    }
+  }
+
   if ($('btn-v2-deploy-test')) {
-    $('btn-v2-deploy-test').onclick = async () => {
+    $('btn-v2-deploy-test').onclick = () => withBtnLoading($('btn-v2-deploy-test'), '⏳ 正在触发部署...', async () => {
       try {
         const res = await apiPost(`/api/product/requirements/${req.id}/deploy-test`, { note: '通过 FDE 需求协同看板部署测试环境' });
         showToast(res.message);
         renderRequirementDetail(res.detail);
         loadRequirements();
       } catch (err) { showToast(err.message, true); }
-    };
+    });
   }
   if ($('btn-v2-qa-pass')) {
-    $('btn-v2-qa-pass').onclick = async () => {
+    $('btn-v2-qa-pass').onclick = () => {
       const note = window.prompt('填写整平台验收签收备注（可选）：', '整平台测试通过，申请生成干净分支合入 main 的正式发布 MR');
       if (note === null) return;
-      try {
-        const res = await apiPost(`/api/product/requirements/${req.id}/qa-pass`, { comment: note });
-        showToast(res.message);
-        renderRequirementDetail(res.detail);
-        loadRequirements();
-      } catch (err) { showToast(err.message, true); }
+      withBtnLoading($('btn-v2-qa-pass'), '⏳ 正在生成 main 发布 MR...', async () => {
+        try {
+          const res = await apiPost(`/api/product/requirements/${req.id}/qa-pass`, { comment: note });
+          showToast(res.message);
+          renderRequirementDetail(res.detail);
+          loadRequirements();
+        } catch (err) { showToast(err.message, true); }
+      });
     };
   }
-  if ($('form-v2-defect')) {
-    $('form-v2-defect').addEventListener('submit', async e => {
-      e.preventDefault();
-      const fd = new FormData(e.target);
+  async function submitDefectForm(autoTriggerAi, btn) {
+    const form = $('form-v2-defect');
+    if (!form) return;
+    const fd = new FormData(form);
+    const title = String(fd.get('title') || '').trim();
+    const desc = String(fd.get('description') || '').trim();
+    if (!title || !desc) {
+      showToast('请填写 Bug 标题和详细现象', true);
+      return;
+    }
+    await withBtnLoading(btn, autoTriggerAi ? '⏳ 正在提交并通知 AI...' : '⏳ 正在保存 Bug...', async () => {
       try {
         const res = await apiPost(`/api/product/requirements/${req.id}/defects`, {
-          title: String(fd.get('title') || ''),
-          description: String(fd.get('description') || ''),
+          title,
+          description: desc,
           severity: String(fd.get('severity') || 'normal'),
-          auto_trigger_ai: true,
+          auto_trigger_ai: autoTriggerAi,
         });
         showToast(res.message);
-        selectRequirement(req.id);
+        form.reset();
+        renderRequirementDetail(res.detail);
+        loadRequirements();
+        if (autoTriggerAi) selectRequirement(req.id, true);
+      } catch (err) { showToast(err.message, true); }
+    });
+  }
+  if ($('form-v2-defect')) {
+    $('form-v2-defect').addEventListener('submit', e => {
+      e.preventDefault();
+      submitDefectForm(false, $('btn-v2-bug-stage'));
+    });
+  }
+  if ($('btn-v2-bug-now')) {
+    $('btn-v2-bug-now').onclick = () => submitDefectForm(true, $('btn-v2-bug-now'));
+  }
+  if ($('btn-v2-dispatch-defects')) {
+    $('btn-v2-dispatch-defects').onclick = () => withBtnLoading($('btn-v2-dispatch-defects'), '⏳ 正在打包下发给 AI...', async () => {
+      try {
+        const res = await apiPost(`/api/product/requirements/${req.id}/defects/dispatch-ai`, {});
+        showToast(res.message);
+        selectRequirement(req.id, true);
         loadRequirements();
       } catch (err) { showToast(err.message, true); }
     });
   }
   panel.querySelectorAll('.btn-v2-close-defect').forEach(btn => {
-    btn.onclick = async () => {
+    btn.onclick = () => withBtnLoading(btn, '处理中...', async () => {
       try {
         const res = await apiPost(`/api/product/requirements/${req.id}/defects/${btn.dataset.defectId}/close`, {});
         showToast(res.message);
         renderRequirementDetail(res.detail);
       } catch (err) { showToast(err.message, true); }
+    });
+  });
+  panel.querySelectorAll('.btn-v2-del-defect').forEach(btn => {
+    btn.onclick = () => {
+      if (!window.confirm('确认删除这条测试 Bug 记录吗？')) return;
+      withBtnLoading(btn, '删除中...', async () => {
+        try {
+          const res = await apiPost(`/api/product/requirements/${req.id}/defects/${btn.dataset.defectId}/delete`, {});
+          showToast(res.message);
+          renderRequirementDetail(res.detail);
+        } catch (err) { showToast(err.message, true); }
+      });
     };
   });
 }

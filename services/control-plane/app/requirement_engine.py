@@ -1476,6 +1476,77 @@ def _triage_bug_subtasks(req: dict[str, Any], subs: list[dict[str, Any]], bug_ti
     return list(valid.keys()), "默认路由至全部相关子仓协同排查"
 
 
+def _dispatch_defects_background(req_id: str, defect_ids: list[str], actor_name: str) -> None:
+    """Background batch triage & single-round AI fix for 1 or more QA defects."""
+    try:
+        with _db("console") as conn:
+            req = conn.execute("SELECT * FROM requirements WHERE id = %s", (req_id,)).fetchone()
+            subs = conn.execute(
+                """
+                SELECT s.*, p.label AS project_label, p.path AS project_path, rev.config AS project_config
+                FROM requirement_subtasks s
+                JOIN projects p ON p.id = s.project_id
+                LEFT JOIN project_config_heads h ON h.project_id = p.id
+                LEFT JOIN project_config_revisions rev ON rev.project_id = p.id AND rev.version = h.version
+                WHERE s.requirement_id = %s
+                ORDER BY s.deploy_order ASC
+                """,
+                (req_id,),
+            ).fetchall()
+            defects = conn.execute(
+                "SELECT * FROM requirement_defects WHERE id = ANY(%s) ORDER BY created_at ASC",
+                (defect_ids,),
+            ).fetchall()
+        if not req or not subs or not defects:
+            return
+        sub_list = [dict(s) for s in subs]
+        sub_map = {str(s["id"]): s for s in sub_list}
+
+        # Group defects by target subtasks (single triage per defect, combined into ONE AI round per subtask!)
+        bugs_by_subtask: dict[str, list[dict[str, Any]]] = {}
+        for d in defects:
+            explicit = d.get("target_subtask_ids") if isinstance(d.get("target_subtask_ids"), list) else []
+            picked_ids, reason = _triage_bug_subtasks(req, sub_list, d["title"], d["description"], explicit or None)
+            with _db("control") as conn:
+                conn.execute(
+                    "UPDATE requirement_defects SET target_subtask_ids = %s, triage_reason = %s, status = 'fixing', updated_at = now() WHERE id = %s",
+                    (Jsonb(picked_ids), reason, str(d["id"])),
+                )
+            for sid in picked_ids:
+                bugs_by_subtask.setdefault(sid, []).append({**dict(d), "triage_reason": reason})
+
+        if not bugs_by_subtask:
+            return
+
+        with _db("control") as conn:
+            conn.execute("UPDATE requirements SET status = 'in_dev', updated_at = now() WHERE id = %s", (req_id,))
+            for sid in bugs_by_subtask:
+                conn.execute(
+                    "UPDATE requirement_subtasks SET execution_owner = 'ai', status = 'ai_working', last_error = '', updated_at = now() WHERE id = %s",
+                    (sid,),
+                )
+
+        mentions: list[tuple[str, str]] = []
+        for sid, bug_items in bugs_by_subtask.items():
+            mentions.extend(_project_people_mentions(sub_map[sid].get("project_config") or {}, "owner"))
+            lines = [f"本轮打包修复共 {len(bug_items)} 个 QA 测试 Bug（请一次性全部修复并补充回归单测）："]
+            for idx, b in enumerate(bug_items, 1):
+                lines.append(f"\n### Bug {idx} [{b['severity']}]：{b['title']}\n现象与复现：{b['description']}\n归因说明：{b['triage_reason']}")
+            combined_feedback = "\n".join(lines)
+            launch_subtask_ai_async(sid, trigger_type="qa_bug", actor_name=actor_name, feedback_text=combined_feedback)
+
+        bug_titles = "；".join(d["title"] for d in defects[:5])
+        _feishu_notify(
+            req.get("source_chat_id") or "",
+            f"🐞 [FDE {req['code']}] 测试人员 `{actor_name}` 已打包提交 {len(defects)} 个测试 Bug 交由 AI 一次性修复：{bug_titles}\n"
+            f"- 判责命中仓库：{', '.join(sub_map[sid]['project_label'] for sid in bugs_by_subtask)}\n"
+            f"- AI 已在原分支启动单轮批量修复，修完并通过单测后将通知负责人复审合入 `dev`。",
+            mentions=mentions,
+        )
+    except Exception:
+        pass
+
+
 def submit_qa_defect(
     req_id: str,
     *,
@@ -1484,7 +1555,7 @@ def submit_qa_defect(
     severity: str = "normal",
     reporter_name: str = "qa",
     target_subtask_ids: list[str] | None = None,
-    auto_trigger_ai: bool = True,
+    auto_trigger_ai: bool = False,
 ) -> dict[str, Any]:
     with _db("console") as conn:
         req = conn.execute("SELECT * FROM requirements WHERE id = %s", (req_id,)).fetchone()
@@ -1492,22 +1563,22 @@ def submit_qa_defect(
             raise ValueError("需求单不存在")
         if req["status"] not in ("testing", "ready_for_test_deploy", "in_dev"):
             raise RuntimeError(f"当前状态 ({req['status']}) 不支持提交测试 Bug")
-        subs = conn.execute(
+        # 30-second idempotency guard against accidental double clicks
+        dup = conn.execute(
             """
-            SELECT s.*, p.label AS project_label, p.path AS project_path, rev.config AS project_config
-            FROM requirement_subtasks s
-            JOIN projects p ON p.id = s.project_id
-            LEFT JOIN project_config_heads h ON h.project_id = p.id
-            LEFT JOIN project_config_revisions rev ON rev.project_id = p.id AND rev.version = h.version
-            WHERE s.requirement_id = %s
+            SELECT id FROM requirement_defects
+            WHERE requirement_id = %s AND title = %s AND description = %s
+              AND status IN ('open', 'fixing')
+              AND created_at > now() - interval '30 seconds'
+            LIMIT 1
             """,
-            (req_id,),
-        ).fetchall()
-    if not subs:
-        raise ValueError("需求单缺少关联子仓")
+            (req_id, title.strip()[:200], description.strip()),
+        ).fetchone()
+    if dup:
+        return get_requirement_detail(req_id)
 
-    picked_ids, reason = _triage_bug_subtasks(req, [dict(s) for s in subs], title, description, target_subtask_ids)
     defect_id = str(uuid4())
+    sev = severity if severity in ("blocker", "high", "normal", "low") else "normal"
     with _db("control") as conn:
         conn.execute(
             """
@@ -1518,43 +1589,59 @@ def submit_qa_defect(
             (
                 defect_id,
                 req_id,
-                Jsonb(picked_ids),
-                reason,
+                Jsonb(target_subtask_ids or []),
+                "AI 正在后台自动判责归因..." if auto_trigger_ai else "待打包提交给 AI 统一判责修复",
                 title.strip()[:200],
                 description.strip(),
-                severity if severity in ("blocker", "high", "normal", "low") else "normal",
+                sev,
                 "fixing" if auto_trigger_ai else "open",
                 reporter_name,
             ),
         )
-        conn.execute(
-            "UPDATE requirements SET status = 'in_dev', updated_at = now() WHERE id = %s",
-            (req_id,),
-        )
-        for sid in picked_ids:
-            conn.execute(
-                "UPDATE requirement_subtasks SET execution_owner = 'ai', status = %s, last_error = '', updated_at = now() WHERE id = %s",
-                ("ai_working" if auto_trigger_ai else "owner_review", sid),
-            )
+        if auto_trigger_ai:
+            conn.execute("UPDATE requirements SET status = 'in_dev', updated_at = now() WHERE id = %s", (req_id,))
 
-    sub_map = {str(s["id"]): s for s in subs}
-    mentions: list[tuple[str, str]] = []
-    for sid in picked_ids:
-        mentions.extend(_project_people_mentions(sub_map[sid].get("project_config") or {}, "owner"))
-
-    feedback = f"[QA 测试 Bug · {severity}] {title.strip()}\n\n详细现象与复现：\n{description.strip()}\n\n归因判定：{reason}"
     if auto_trigger_ai:
-        for sid in picked_ids:
-            launch_subtask_ai_async(sid, trigger_type="qa_bug", actor_name=reporter_name, feedback_text=feedback)
+        threading.Thread(
+            target=_dispatch_defects_background,
+            args=(req_id, [defect_id], reporter_name),
+            daemon=True,
+        ).start()
+    return get_requirement_detail(req_id)
 
-    _feishu_notify(
-        req.get("source_chat_id") or "",
-        f"🐞 [FDE {req['code']}] 测试人员 `{reporter_name}` 提交测试 Bug：{title}\n"
-        f"- 判责命中仓库：{', '.join(sub_map[sid]['project_label'] for sid in picked_ids)}\n"
-        f"- 归因说明：{reason}\n"
-        f"- AI 已在原分支上自动启动增量修复，修完并通过单测后将通知负责人复审合入 `dev`。",
-        mentions=mentions,
-    )
+
+def dispatch_open_defects_to_ai(req_id: str, *, actor_name: str) -> tuple[dict[str, Any], int]:
+    """Batch-dispatch all `open` QA defects for a requirement into ONE AI fix round."""
+    with _db("console") as conn:
+        rows = conn.execute(
+            "SELECT id FROM requirement_defects WHERE requirement_id = %s AND status = 'open' ORDER BY created_at ASC",
+            (req_id,),
+        ).fetchall()
+    if not rows:
+        raise RuntimeError("当前没有「待打包修复 (open)」状态的测试 Bug")
+    defect_ids = [str(r["id"]) for r in rows]
+    with _db("control") as conn:
+        conn.execute(
+            "UPDATE requirement_defects SET status = 'fixing', triage_reason = 'AI 正在后台批量判责归因...', updated_at = now() WHERE id = ANY(%s)",
+            (defect_ids,),
+        )
+        conn.execute("UPDATE requirements SET status = 'in_dev', updated_at = now() WHERE id = %s", (req_id,))
+    threading.Thread(
+        target=_dispatch_defects_background,
+        args=(req_id, defect_ids, actor_name),
+        daemon=True,
+    ).start()
+    return get_requirement_detail(req_id), len(defect_ids)
+
+
+def delete_qa_defect(req_id: str, defect_id: str) -> dict[str, Any]:
+    with _db("control") as conn:
+        row = conn.execute(
+            "DELETE FROM requirement_defects WHERE id = %s AND requirement_id = %s RETURNING id",
+            (defect_id, req_id),
+        ).fetchone()
+    if not row:
+        raise ValueError("缺陷记录不存在")
     return get_requirement_detail(req_id)
 
 

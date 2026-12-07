@@ -122,6 +122,8 @@ def command(message):
         field=re.search(r'\s+(?=(?:仓库|复现|期望|描述)[：:])',content)
         if field:title,description=content[:field.start()],content[field.end():]
     title=title.strip();description=description.strip()
+    title=re.sub(r'^(?:(?:FDE\s+)?(?:创建缺陷|创建任务|提单)\s+)+','',title,flags=re.I)
+    title=re.sub(r'^\[FDE-AUTO\]\s+','FDE-AUTO ',title)
     if not 1<=len(title)<=160:raise IntakeError(422,'task-title-size')
     if len(description)>8000:raise IntakeError(422,'task-description-size')
     if any(ord(c)<32 and c not in '\n\t' for c in content):raise IntakeError(422,'invalid-task-text')

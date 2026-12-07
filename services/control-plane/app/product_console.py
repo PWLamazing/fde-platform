@@ -375,7 +375,7 @@ def product_tasks(project_id: int | None = Query(default=None)):
 
 
 @router.get("/tasks/{task_id}/detail")
-def product_task_detail(task_id: UUID):
+def product_task_detail(task_id: UUID, request: Request):
     """Return full task timeline, executions, external actions, and live GitLab MR & commit diff."""
     tid = str(task_id)
     tasks = _db_query(
@@ -468,6 +468,43 @@ def product_task_detail(task_id: UUID):
         reporter_label=reporter_label,
     )
 
+    reviewer_permissions = {
+        "connected": False,
+        "access_level": 0,
+        "role_label": "",
+        "can_comment": False,
+        "can_approve": False,
+        "can_merge": False,
+        "can_close": False,
+        "can_assign": False,
+    }
+    sess = _current_gitlab_session(request)
+    if sess and gpid:
+        reviewer_permissions["connected"] = True
+        u = sess.get("user") or {}
+        level = 0
+        if u.get("is_admin"):
+            level = 50
+        else:
+            try:
+                m_st, member = _gitlab_user_api(
+                    "GET", f"/api/v4/projects/{gpid}/members/all/{u['id']}", sess["access_token"]
+                )
+                if m_st == 200 and isinstance(member, dict):
+                    level = int(member.get("access_level") or 0)
+            except Exception:
+                level = 0
+        role_names = {10: "Guest", 20: "Reporter", 30: "Developer", 40: "Maintainer", 50: "Owner"}
+        reviewer_permissions.update({
+            "access_level": level,
+            "role_label": f"{role_names.get(level, '成员')} ({level})" if level else "非本项目成员",
+            "can_comment": level >= 30,
+            "can_approve": level >= 40,
+            "can_merge": level >= 40,
+            "can_close": level >= 40,
+            "can_assign": level >= 40,
+        })
+
     return {
         "task": task,
         "links": links,
@@ -478,6 +515,7 @@ def product_task_detail(task_id: UUID):
         "gitlab_diffs": gitlab_diffs,
         "gitlab_notes": gitlab_notes,
         "routing_preview": routing_preview,
+        "reviewer_permissions": reviewer_permissions,
     }
 
 

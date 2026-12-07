@@ -802,31 +802,50 @@ async function selectProductTask(taskId) {
         : '<div class="card-sub" style="margin-top:8px;">暂无人工评审评论记录</div>';
 
       if (gl.connected && gl.user) {
+        const perms = d.reviewer_permissions || {};
+        const hasPermInfo = perms.connected === true;
+        const canComment = hasPermInfo ? Boolean(perms.can_comment) : true;
+        const canApprove = hasPermInfo ? Boolean(perms.can_approve) : true;
+        const canMerge = hasPermInfo ? Boolean(perms.can_merge) : true;
+        const canClose = hasPermInfo ? Boolean(perms.can_close) : true;
+        const canAssign = hasPermInfo ? Boolean(perms.can_assign) : true;
+        const hasMaintainerActions = canApprove || canMerge || canClose || canAssign;
+        const roleBadge = perms.role_label
+          ? `<span class="pill ${hasMaintainerActions ? 'pill-ok' : (canComment ? 'pill-info' : 'pill-nodot')} pill-nodot" style="margin-left:6px;">${esc(perms.role_label)}</span>`
+          : '';
+        const actionAreaHtml = (!canComment && !hasMaintainerActions)
+          ? `<div class="card-sub" style="padding:10px 12px;background:#f7f8fa;border:1px solid var(--border);border-radius:8px;margin-top:8px;">当前账号 <strong>@${esc(gl.user.username)}</strong> 在该项目为「${esc(perms.role_label || '无评审权限')}」，仅支持只读查看代码 Diff 与评审记录。</div>`
+          : `
+            <textarea id="review-comment-input" rows="3" placeholder="${hasMaintainerActions ? '填写代码评审意见、验证结论或驳回原因（发表评论和驳回时必填，批准/合入时选填）...' : '填写您的代码自查或评审意见（必填）...'}"></textarea>
+            <div class="review-actions-bar">
+              ${hasMaintainerActions && isOpen ? `
+                <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--ink-secondary);cursor:pointer;">
+                  <input id="review-remove-draft" type="checkbox" checked style="width:auto;">
+                  <span>合入时自动解除 Draft / WIP 草稿标记</span>
+                </label>
+              ` : `<span class="card-sub">${!isOpen ? `MR 当前状态：${esc(mr.state)}` : '当前为项目开发者权限，仅支持发表评审意见；批准与合入由项目审核人 (Maintainer) 操作'}</span>`}
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                ${canComment ? '<button type="button" class="btn btn-outline btn-sm" data-review-action="comment">仅发表评审评论</button>' : ''}
+                ${isOpen && hasMaintainerActions ? `
+                  ${canAssign ? '<button type="button" class="btn btn-secondary btn-sm" data-review-action="assign_owners">按命中模块指派 MR</button>' : ''}
+                  ${canApprove ? '<button type="button" class="btn btn-success btn-sm" data-review-action="approve">✓ 批准 MR</button>' : ''}
+                  ${canMerge ? '<button type="button" class="btn btn-primary btn-sm" data-review-action="merge">批准并合入 MR</button>' : ''}
+                  ${canClose ? '<button type="button" class="btn btn-danger-outline btn-sm" data-review-action="close">驳回并关闭 MR</button>' : ''}
+                ` : (!isOpen && hasMaintainerActions ? `<span class="pill pill-nodot">MR 当前状态：${esc(mr.state)}</span>` : '')}
+              </div>
+            </div>
+          `;
         reviewHtml = `
           <div class="review-box">
             <div class="review-box-head">
               <div>
                 <strong style="font-size:14px;">在线代码审核工作台</strong>
-                <span class="pill pill-ok" style="margin-left:8px;">当前审核人: @${esc(gl.user.username)} (${esc(gl.user.name)})</span>
+                <span class="pill pill-ok" style="margin-left:8px;">当前账号: @${esc(gl.user.username)} (${esc(gl.user.name)})</span>
+                ${roleBadge}
               </div>
-              <span class="card-sub">所有批准、评论与合入均以您的真实 GitLab 账号直接提交并写入审计账本</span>
+              <span class="card-sub">按您在本项目的实时 GitLab 权限动态展示可执行操作</span>
             </div>
-            <textarea id="review-comment-input" rows="3" placeholder="填写代码评审意见、验证结论或驳回原因（发表评论和驳回时必填，批准/合入时选填）..."></textarea>
-            <div class="review-actions-bar">
-              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--ink-secondary);cursor:pointer;">
-                <input id="review-remove-draft" type="checkbox" checked style="width:auto;">
-                <span>合入时自动解除 Draft / WIP 草稿标记</span>
-              </label>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button type="button" class="btn btn-outline btn-sm" data-review-action="comment">仅发表评审评论</button>
-                ${isOpen ? `
-                  <button type="button" class="btn btn-secondary btn-sm" data-review-action="assign_owners">按命中模块指派 MR</button>
-                  <button type="button" class="btn btn-success btn-sm" data-review-action="approve">✓ 批准 MR</button>
-                  <button type="button" class="btn btn-primary btn-sm" data-review-action="merge">批准并合入 MR</button>
-                  <button type="button" class="btn btn-danger-outline btn-sm" data-review-action="close">驳回并关闭 MR</button>
-                ` : `<span class="pill pill-nodot">MR 当前状态：${esc(mr.state)}</span>`}
-              </div>
-            </div>
+            ${actionAreaHtml}
             <div style="margin-top:12px;">
               <div style="font-size:12.5px;font-weight:600;color:var(--ink-secondary);">GitLab MR 评审与批准记录 (${notes.length})</div>
               ${notesHtml}

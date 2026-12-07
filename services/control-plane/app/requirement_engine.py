@@ -1,0 +1,2013 @@
+"""FDE v2 Multi-Repo Collaborative Requirement Engine.
+
+Implements:
+- Cross-repo requirement planning & locked API contract generation
+- Optional contract-approval gate (controlled by system setting `require_contract_approval`)
+- Fixed-branch (`fde/req-...`) multi-round incremental AI coding & isolated sandbox unit testing
+- Human takeover (`manual_takeover`), live GitLab commit drift detection, and human commit sandbox verification
+- Dual-target MR lifecycle:
+  1. `fde/req-... -> dev` (`should_remove_source_branch=false`) merged by Code Owner (Developer 30+)
+  2. Test environment Jenkins deployment (QA / Dev / Admin) + AI QA bug triage & rework loop
+  3. Clean `fde/req-... -> main` Release MR merged in order by Maintainer (40+)
+- Native Feishu group `<at user_id="...">` notifications across every handoff
+"""
+from __future__ import annotations
+
+import base64
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import threading
+import time
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
+from uuid import UUID, uuid4
+
+from psycopg.types.json import Jsonb
+
+from . import product_runtime
+from .module_router import resolve_mr_assignment
+from .resident_policy import validate_candidate
+
+
+_SUBTASK_LOCKS_GUARD = threading.Lock()
+_SUBTASK_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _subtask_lock(subtask_id: str) -> threading.Lock:
+    with _SUBTASK_LOCKS_GUARD:
+        lock = _SUBTASK_LOCKS.get(subtask_id)
+        if lock is None:
+            lock = threading.Lock()
+            _SUBTASK_LOCKS[subtask_id] = lock
+        return lock
+
+
+def _db(role: str = "control"):
+    from psycopg import connect
+    from psycopg.rows import dict_row
+
+    cfg = product_runtime.read_role(role)
+    return connect(
+        host=cfg["db_host"],
+        dbname=cfg["db_name"],
+        user=cfg["db_user"],
+        password=cfg["db_password"],
+        connect_timeout=5,
+        row_factory=dict_row,
+    )
+
+
+def _load_settings() -> dict[str, Any]:
+    from .product_console import _load_system_settings
+    return _load_system_settings()
+
+
+def _load_broker_tokens() -> dict[int, dict[str, Any]]:
+    """Read per-project publication_token from broker runtime config."""
+    out: dict[int, dict[str, Any]] = {}
+    if not product_runtime.enabled():
+        return out
+    try:
+        broker_cfg = product_runtime.read_role("broker")
+        for gpid_str, entry in (broker_cfg.get("projects") or {}).items():
+            if isinstance(entry, dict) and str(gpid_str).isdigit():
+                out[int(gpid_str)] = entry
+    except Exception:
+        pass
+    return out
+
+
+def _gitlab_api(
+    method: str,
+    path: str,
+    *,
+    token: str | None = None,
+    use_bearer: bool = False,
+    payload: dict | None = None,
+    timeout: float = 15.0,
+) -> tuple[int, Any]:
+    settings = _load_settings()
+    base = str(settings.get("gitlab_internal_url") or "http://127.0.0.1:8081").rstrip("/")
+    tok = token or str(settings.get("gitlab_read_token") or "")
+    headers = {"Accept": "application/json", "User-Agent": "fde-v2-engine/1.0"}
+    if tok:
+        headers["Authorization" if use_bearer else "PRIVATE-TOKEN"] = (
+            f"Bearer {tok}" if use_bearer else tok
+        )
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(base + path, data=data, headers=headers, method=method.upper())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return resp.status, json.loads(raw) if raw.strip() else {}
+            except ValueError:
+                return resp.status, raw
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            return exc.code, json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            return exc.code, raw
+    except Exception as exc:
+        return 0, {"error": f"{type(exc).__name__}: {exc}"}
+
+
+def _gitlab_raw_file(gpid: int, file_path: str, ref: str, *, token: str | None = None) -> str | None:
+    enc_path = urllib.parse.quote(file_path, safe="")
+    enc_ref = urllib.parse.quote(ref, safe="")
+    status, data = _gitlab_api(
+        "GET", f"/api/v4/projects/{gpid}/repository/files/{enc_path}?ref={enc_ref}", token=token
+    )
+    if status != 200 or not isinstance(data, dict):
+        return None
+    content = data.get("content")
+    if not isinstance(content, str):
+        return None
+    try:
+        return base64.b64decode(content).decode("utf-8")
+    except Exception:
+        return None
+
+
+def _gitlab_repo_files(gpid: int, ref: str, *, allowed_paths: list[str] | None = None, token: str | None = None) -> dict[str, str]:
+    """Fetch text files from GitLab repository at a specific ref/SHA."""
+    from .project_catalog import model_path_allowed
+
+    enc_ref = urllib.parse.quote(ref, safe="")
+    status, tree = _gitlab_api(
+        "GET", f"/api/v4/projects/{gpid}/repository/tree?ref={enc_ref}&recursive=true&per_page=100", token=token
+    )
+    if status != 200 or not isinstance(tree, list):
+        return {}
+    files: dict[str, str] = {}
+    for item in tree:
+        if not isinstance(item, dict) or item.get("type") != "blob":
+            continue
+        fpath = str(item.get("path") or "")
+        if not fpath:
+            continue
+        if allowed_paths and not model_path_allowed(fpath, allowed_paths):
+            continue
+        text = _gitlab_raw_file(gpid, fpath, ref, token=token)
+        if text is not None and len(text.encode("utf-8")) <= 128 * 1024:
+            files[fpath] = text
+    return files
+
+
+def _strip_json_response(raw_text: str) -> dict[str, Any]:
+    text = str(raw_text or "").strip()
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            parsed = json.loads(text[start : end + 1])
+        else:
+            raise
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM output must be a JSON object")
+    return parsed
+
+
+def _call_llm_json(system_prompt: str, user_prompt: str, *, timeout: float = 120.0) -> dict[str, Any]:
+    settings = _load_settings()
+    base_url = str(settings.get("model_base_url") or "").strip().rstrip("/")
+    model_name = str(settings.get("model_name") or "").strip()
+    api_key = str(settings.get("model_api_key") or "").strip()
+    if not base_url or not model_name:
+        raise RuntimeError("系统尚未配置 AI 大模型接口或模型名称")
+    url = base_url + "/chat/completions"
+    body = {
+        "model": model_name,
+        "temperature": 0.1,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    choices = data.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        raise RuntimeError("AI 模型返回为空")
+    content = (choices[0].get("message") or {}).get("content") or ""
+    return _strip_json_response(content)
+
+
+def _feishu_notify(chat_id: str, text: str, mentions: list[tuple[str, str]] | None = None) -> None:
+    """Best-effort native Feishu group message with `<at user_id="...">` mentions."""
+    try:
+        settings = _load_settings()
+        app_id = str(settings.get("feishu_app_id") or "").strip()
+        app_secret = str(settings.get("feishu_app_secret") or "").strip()
+        if not app_id or not app_secret:
+            return
+        target_chat = (chat_id or "").strip()
+        if not target_chat:
+            chats = [c.strip() for c in str(settings.get("feishu_allowed_chats") or "").split(",") if c.strip()]
+            # Prefer the latest configured group (e.g. external test group) if present
+            target_chat = chats[-1] if chats else ""
+        if not target_chat:
+            return
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        tok_req = urllib.request.Request(
+            "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+            data=json.dumps({"app_id": app_id, "app_secret": app_secret}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(tok_req, timeout=5) as resp:
+            token = json.loads(resp.read().decode("utf-8")).get("tenant_access_token")
+        if not token:
+            return
+        mention_prefix = ""
+        if mentions:
+            seen: set[str] = set()
+            tags = []
+            for oid, label in mentions:
+                oid_s = str(oid or "").strip()
+                if oid_s and oid_s.startswith("ou_") and oid_s not in seen:
+                    seen.add(oid_s)
+                    tags.append(f'<at user_id="{oid_s}">{label or oid_s}</at>')
+            if tags:
+                mention_prefix = " ".join(tags) + "\n"
+        msg_body = {
+            "receive_id": target_chat,
+            "msg_type": "text",
+            "content": json.dumps({"text": mention_prefix + text}, ensure_ascii=False),
+        }
+        send_req = urllib.request.Request(
+            "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
+            data=json.dumps(msg_body, ensure_ascii=False).encode("utf-8"),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(send_req, timeout=6):
+            pass
+    except Exception:
+        pass
+
+
+def _project_people_mentions(project_config: dict[str, Any], role_key: str = "owner") -> list[tuple[str, str]]:
+    """Collect (feishu_open_id, username) from project modules."""
+    out: list[tuple[str, str]] = []
+    for mod in (project_config.get("modules") or []):
+        if not isinstance(mod, dict):
+            continue
+        person = mod.get(role_key) or {}
+        if isinstance(person, dict) and person.get("feishu_open_id"):
+            out.append((str(person["feishu_open_id"]), str(person.get("username") or person.get("name") or "")))
+    return out
+
+
+def _qa_mentions() -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    if not product_runtime.enabled():
+        return out
+    try:
+        with _db("console") as conn:
+            rows = conn.execute(
+                "SELECT display_name, username, feishu_open_id FROM console_users "
+                "WHERE role = 'qa' AND enabled = true AND feishu_open_id <> ''"
+            ).fetchall()
+        for r in rows:
+            out.append((str(r["feishu_open_id"]), str(r["display_name"] or r["username"])))
+    except Exception:
+        pass
+    return out
+
+
+def _load_registered_projects() -> list[dict[str, Any]]:
+    with _db("console") as conn:
+        rows = conn.execute(
+            """
+            SELECT p.id, p.gitlab_project_id, p.path, p.label,
+                   h.version AS config_version, r.config AS current_config
+            FROM projects p
+            LEFT JOIN project_config_heads h ON h.project_id = p.id
+            LEFT JOIN project_config_revisions r ON r.project_id = p.id AND r.version = h.version
+            ORDER BY p.id ASC
+            """
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _infer_deploy_order(project: dict[str, Any]) -> int:
+    cfg = project.get("current_config") or {}
+    if isinstance(cfg.get("deploy_order"), int):
+        return int(cfg["deploy_order"])
+    hint = f"{project.get('path', '')} {project.get('label', '')}".lower()
+    if any(k in hint for k in ("back", "api", "server", "backend", "后端")):
+        return 10
+    if any(k in hint for k in ("front", "web", "ui", "vue", "react", "前端")):
+        return 20
+    return 15
+
+
+def _generate_requirement_code() -> str:
+    today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime("%Y%m%d")
+    prefix = f"REQ-{today}-"
+    with _db("console") as conn:
+        rows = conn.execute(
+            "SELECT code FROM requirements WHERE code LIKE %s ORDER BY code DESC LIMIT 1",
+            (prefix + "%",),
+        ).fetchall()
+    seq = 1
+    if rows:
+        tail = str(rows[0]["code"]).rsplit("-", 1)[-1]
+        if tail.isdigit():
+            seq = int(tail) + 1
+    return f"{prefix}{seq:03d}"
+
+
+def _plan_with_llm(title: str, description: str, projects: list[dict[str, Any]], selected_project_ids: list[int] | None) -> dict[str, Any]:
+    """Use LLM to split requirement into repo subtasks and generate locked api_contract."""
+    repo_summaries = []
+    for p in projects:
+        cfg = p.get("current_config") or {}
+        files = _gitlab_repo_files(int(p["gitlab_project_id"]), cfg.get("default_branch") or "main", allowed_paths=cfg.get("allowed_paths") or [])
+        repo_summaries.append({
+            "project_id": int(p["id"]),
+            "path": p["path"],
+            "label": p["label"],
+            "allowed_paths": cfg.get("allowed_paths") or [],
+            "files": list(files.keys()),
+            "snippets": {k: v[:1800] for k, v in list(files.items())[:4]},
+        })
+
+    if selected_project_ids:
+        target_hint = f"用户已显式指定涉及的项目 ID 列表：{selected_project_ids}（请严格围绕这些项目制定方案与契约）。"
+    else:
+        target_hint = "请根据业务需求与仓库代码，自动判断需要修改哪些项目（单仓或前后端多仓联动）。"
+
+    system_prompt = (
+        "你是企业级研发架构师。请将业务需求拆解为跨仓库执行计划，并锁定前后端接口契约（api_contract）。\n"
+        "严格输出 JSON 对象，不要包含 Markdown 解释文字。JSON 结构如下：\n"
+        "{\n"
+        '  "summary": "整体实现方案一句话摘要",\n'
+        '  "api_contract": {\n'
+        '    "summary": "前后端约定概要（纯单仓需求可写无接口变更）",\n'
+        '    "endpoints": [{"method": "GET/POST", "path": "/api/...", "request": {}, "response": {}, "notes": ""}],\n'
+        '    "shared_conventions": ["字段名、错误码、编码等共同约定"]\n'
+        "  },\n"
+        '  "subtasks": [\n'
+        '    {"project_id": 2, "deploy_order": 10, "spec": "该仓库具体修改要点、接口实现要求与测试验收标准"}\n'
+        "  ]\n"
+        "}"
+    )
+    user_prompt = json.dumps(
+        {
+            "requirement_title": title,
+            "requirement_description": description,
+            "instruction": target_hint,
+            "registered_projects": repo_summaries,
+        },
+        ensure_ascii=False,
+    )
+    try:
+        plan = _call_llm_json(system_prompt, user_prompt, timeout=90.0)
+        valid_pids = {int(p["id"]) for p in projects}
+        raw_subs = plan.get("subtasks") or []
+        subs = []
+        seen_pids: set[int] = set()
+        for item in raw_subs:
+            if not isinstance(item, dict):
+                continue
+            pid = item.get("project_id")
+            if isinstance(pid, int) and pid in valid_pids and pid not in seen_pids:
+                if selected_project_ids and pid not in selected_project_ids:
+                    continue
+                seen_pids.add(pid)
+                subs.append({
+                    "project_id": pid,
+                    "deploy_order": int(item.get("deploy_order") or _infer_deploy_order(next(p for p in projects if int(p["id"]) == pid))),
+                    "spec": str(item.get("spec") or f"根据需求「{title}」完成本仓代码修改并补充单元测试。"),
+                })
+        if selected_project_ids:
+            for pid in selected_project_ids:
+                if pid in valid_pids and pid not in seen_pids:
+                    proj = next(p for p in projects if int(p["id"]) == pid)
+                    subs.append({
+                        "project_id": pid,
+                        "deploy_order": _infer_deploy_order(proj),
+                        "spec": f"根据需求「{title}」及接口契约完成「{proj['label']}」修改与单元测试。",
+                    })
+        if not subs:
+            raise ValueError("empty subtasks from planner")
+        contract = plan.get("api_contract") if isinstance(plan.get("api_contract"), dict) else {}
+        contract.setdefault("summary", str(plan.get("summary") or title))
+        contract.setdefault("endpoints", [])
+        contract.setdefault("shared_conventions", [])
+        return {"api_contract": contract, "subtasks": subs}
+    except Exception as exc:
+        chosen = [p for p in projects if (not selected_project_ids or int(p["id"]) in selected_project_ids)]
+        if not chosen:
+            chosen = projects[:1]
+        return {
+            "api_contract": {
+                "summary": f"{title}（自动规划降级模式：{type(exc).__name__}）",
+                "endpoints": [],
+                "shared_conventions": ["保持现有 API 向后兼容，所有变更附带单元测试"],
+            },
+            "subtasks": [
+                {
+                    "project_id": int(p["id"]),
+                    "deploy_order": _infer_deploy_order(p),
+                    "spec": f"结合需求「{title}」与说明：\n{description}\n完成「{p['label']}」仓库改造并补充自动化单测。",
+                }
+                for p in chosen
+            ],
+        }
+
+
+def create_requirement(
+    *,
+    title: str,
+    description: str,
+    project_ids: list[int] | None = None,
+    reporter_name: str = "admin",
+    reporter_open_id: str = "",
+    source_chat_id: str = "",
+) -> dict[str, Any]:
+    projects = _load_registered_projects()
+    enabled_projects = [p for p in projects if (p.get("current_config") or {}).get("enabled", True)]
+    if not enabled_projects:
+        enabled_projects = projects
+    if not enabled_projects:
+        raise ValueError("尚未登记任何 GitLab 代码仓库，请先在「项目管理」中接入仓库")
+
+    req_id = str(uuid4())
+    code = _generate_requirement_code()
+    branch_name = f"fde/{code.lower()}"
+    settings = _load_settings()
+    require_approval = bool(settings.get("require_contract_approval", False))
+    max_iters = max(1, min(15, int(settings.get("max_ai_iterations") or 5)))
+
+    plan = _plan_with_llm(title, description, enabled_projects, project_ids or None)
+    initial_status = "contract_review" if require_approval else "in_dev"
+
+    subtask_ids: list[str] = []
+    proj_map = {int(p["id"]): p for p in enabled_projects}
+    with _db("control") as conn:
+        conn.execute(
+            """
+            INSERT INTO requirements
+                (id, code, title, description, status, api_contract,
+                 contract_approved_by, contract_approved_at,
+                 source_chat_id, reporter_name, reporter_open_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                req_id,
+                code,
+                title.strip()[:200],
+                description.strip(),
+                initial_status,
+                Jsonb(plan["api_contract"]),
+                "" if require_approval else "auto-approved",
+                None if require_approval else datetime.datetime.now(datetime.timezone.utc),
+                source_chat_id,
+                reporter_name,
+                reporter_open_id,
+            ),
+        )
+        for sub in plan["subtasks"]:
+            sid = str(uuid4())
+            subtask_ids.append(sid)
+            proj = proj_map[sub["project_id"]]
+            cfg = proj.get("current_config") or {}
+            default_branch = cfg.get("default_branch") or "main"
+            st_b, b_data = _gitlab_api(
+                "GET",
+                f"/api/v4/projects/{proj['gitlab_project_id']}/repository/branches/{urllib.parse.quote(default_branch, safe='')}",
+            )
+            base_sha = str((b_data.get("commit") or {}).get("id") or "") if st_b == 200 and isinstance(b_data, dict) else ""
+            conn.execute(
+                """
+                INSERT INTO requirement_subtasks
+                    (id, requirement_id, project_id, branch_name, base_main_sha,
+                     current_head_sha, execution_owner, iteration_count, max_iterations,
+                     subtask_spec, status, deploy_order)
+                VALUES (%s, %s, %s, %s, %s, '', 'ai', 0, %s, %s, %s, %s)
+                """,
+                (
+                    sid,
+                    req_id,
+                    sub["project_id"],
+                    branch_name,
+                    base_sha,
+                    max_iters,
+                    sub["spec"],
+                    "queued" if require_approval else "ai_working",
+                    sub["deploy_order"],
+                ),
+            )
+        conn.execute(
+            "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(0,%s,%s,'v2.requirement.create','ok',%s)",
+            (
+                reporter_name,
+                plan["subtasks"][0]["project_id"],
+                Jsonb({"requirement_id": req_id, "code": code, "subtask_count": len(subtask_ids), "require_contract_approval": require_approval}),
+            ),
+        )
+
+    if require_approval:
+        mentions: list[tuple[str, str]] = []
+        for sub in plan["subtasks"]:
+            mentions.extend(_project_people_mentions(proj_map[sub["project_id"]].get("current_config") or {}, "owner"))
+        _feishu_notify(
+            source_chat_id,
+            f"📋 [FDE 需求单 {code}] 已完成跨仓规划与接口契约生成：{title}\n"
+            f"涉及仓库：{', '.join(proj_map[s['project_id']]['label'] for s in plan['subtasks'])}\n"
+            f"当前处于「待确认接口契约」状态，请代码负责人登录 FDE 需求协同看板确认契约后启动 AI 开发。",
+            mentions=mentions,
+        )
+    else:
+        for sid in subtask_ids:
+            launch_subtask_ai_async(sid, trigger_type="initial", actor_name=reporter_name, feedback_text="")
+
+    return get_requirement_detail(req_id)
+
+
+def approve_contract_and_start(
+    req_id: str,
+    *,
+    actor_name: str,
+    api_contract: dict[str, Any] | None = None,
+    subtask_specs: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    with _db("control") as conn:
+        req = conn.execute("SELECT * FROM requirements WHERE id = %s", (req_id,)).fetchone()
+        if not req:
+            raise ValueError("需求单不存在")
+        if req["status"] != "contract_review":
+            raise ValueError(f"当前状态为 {req['status']}，仅「待确认契约 (contract_review)」状态可执行确认开工")
+        new_contract = api_contract if isinstance(api_contract, dict) else (req.get("api_contract") or {})
+        conn.execute(
+            """
+            UPDATE requirements
+            SET status = 'in_dev', api_contract = %s,
+                contract_approved_by = %s, contract_approved_at = now(), updated_at = now()
+            WHERE id = %s
+            """,
+            (Jsonb(new_contract), actor_name, req_id),
+        )
+        subs = conn.execute("SELECT id FROM requirement_subtasks WHERE requirement_id = %s", (req_id,)).fetchall()
+        sub_ids = [str(r["id"]) for r in subs]
+        for sid in sub_ids:
+            extra_spec = (subtask_specs or {}).get(sid)
+            if extra_spec is not None:
+                conn.execute(
+                    "UPDATE requirement_subtasks SET subtask_spec = %s, status = 'ai_working', updated_at = now() WHERE id = %s",
+                    (extra_spec.strip(), sid),
+                )
+            else:
+                conn.execute(
+                    "UPDATE requirement_subtasks SET status = 'ai_working', updated_at = now() WHERE id = %s",
+                    (sid,),
+                )
+    for sid in sub_ids:
+        launch_subtask_ai_async(sid, trigger_type="initial", actor_name=actor_name, feedback_text="")
+    return get_requirement_detail(req_id)
+
+
+def _run_isolated_tests(files: dict[str, str], command: list[str], *, timeout_seconds: int = 45) -> tuple[bool, str]:
+    """Execute project unit tests in a clean /tmp directory with zero secret env vars."""
+    if not command:
+        return True, "未配置测试命令（跳过）"
+    safe_env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/tmp",
+        "LANG": "C.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    with tempfile.TemporaryDirectory(prefix="fde-v2-sandbox-") as tmp:
+        root = Path(tmp)
+        for rel_path, content in files.items():
+            target = (root / rel_path).resolve()
+            if not target.is_relative_to(root.resolve()):
+                return False, f"非法文件路径: {rel_path}"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        try:
+            proc = subprocess.run(
+                command,
+                cwd=str(root),
+                env=safe_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(10, min(90, int(timeout_seconds))),
+            )
+            combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            return proc.returncode == 0, combined[-2500:] if combined else f"exit_code={proc.returncode}"
+        except subprocess.TimeoutExpired:
+            return False, f"单元测试超时 ({timeout_seconds}s)"
+        except Exception as exc:
+            return False, f"测试执行异常: {type(exc).__name__}: {exc}"
+
+
+def _ensure_dev_branch(gpid: int, main_sha: str, pub_token: str) -> str:
+    """Ensure `dev` branch exists on GitLab; create from main_sha if missing."""
+    st, data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/dev", token=pub_token)
+    if st == 200 and isinstance(data, dict) and data.get("name") == "dev":
+        return str((data.get("commit") or {}).get("id") or "")
+    st2, data2 = _gitlab_api(
+        "POST",
+        f"/api/v4/projects/{gpid}/repository/branches",
+        token=pub_token,
+        payload={"branch": "dev", "ref": main_sha},
+    )
+    if st2 in (200, 201) and isinstance(data2, dict):
+        return str((data2.get("commit") or {}).get("id") or main_sha)
+    raise RuntimeError(f"仓库 {gpid} 缺少 dev 分支且自动创建失败 (HTTP {st2}): {data2}")
+
+
+def _ensure_feature_branch(gpid: int, branch_name: str, base_main_sha: str, pub_token: str) -> tuple[str, bool]:
+    """Return (current_head_sha, existed). Creates branch from base_main_sha if absent."""
+    enc = urllib.parse.quote(branch_name, safe="")
+    st, data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/{enc}", token=pub_token)
+    if st == 200 and isinstance(data, dict) and (data.get("commit") or {}).get("id"):
+        return str(data["commit"]["id"]), True
+    st2, data2 = _gitlab_api(
+        "POST",
+        f"/api/v4/projects/{gpid}/repository/branches",
+        token=pub_token,
+        payload={"branch": branch_name, "ref": base_main_sha},
+    )
+    if st2 in (200, 201) and isinstance(data2, dict):
+        return str((data2.get("commit") or {}).get("id") or base_main_sha), False
+    raise RuntimeError(f"创建功能分支 {branch_name} 失败 (HTTP {st2}): {data2}")
+
+
+def _ensure_dev_mr(
+    *,
+    gpid: int,
+    branch_name: str,
+    req_code: str,
+    req_title: str,
+    api_contract: dict[str, Any],
+    changed_paths: list[str],
+    project_cfg: dict[str, Any],
+    pub_token: str,
+    round_no: int,
+    feedback_text: str,
+    sandbox_summary: str,
+) -> tuple[int, str]:
+    """Find an open `fde/req-... -> dev` MR or create one (never deleting source branch!)."""
+    enc_src = urllib.parse.quote(branch_name, safe="")
+    st, existing = _gitlab_api(
+        "GET",
+        f"/api/v4/projects/{gpid}/merge_requests?state=opened&source_branch={enc_src}&target_branch=dev",
+        token=pub_token,
+    )
+    mr_iid = None
+    mr_url = ""
+    if st == 200 and isinstance(existing, list) and existing:
+        mr_iid = int(existing[0]["iid"])
+        mr_url = str(existing[0].get("web_url") or "")
+        # Post incremental update note
+        note = (
+            f"🤖 **[FDE AI 第 {round_no} 轮增量修复已推送]**\n\n"
+            f"- 变更文件：{', '.join(f'`{p}`' for p in changed_paths) or '无'}\n"
+            f"- 沙盒单元测试：✅ PASSED\n"
+        )
+        if feedback_text:
+            note += f"- 响应意见：{feedback_text[:600]}\n"
+        _gitlab_api(
+            "POST",
+            f"/api/v4/projects/{gpid}/merge_requests/{mr_iid}/notes",
+            token=pub_token,
+            payload={"body": note},
+        )
+    else:
+        assignment = resolve_mr_assignment(
+            project_cfg.get("modules") or [],
+            changed_paths=changed_paths,
+            title=req_title,
+            description=feedback_text or req_title,
+        )
+        contract_summary = str((api_contract or {}).get("summary") or "")
+        mr_desc = (
+            f"### 关联业务需求单：`{req_code}`\n\n"
+            f"**需求标题**：{req_title}\n\n"
+            f"**接口契约摘要**：{contract_summary}\n\n"
+            f"**本轮改动（Round {round_no}）**：{', '.join(f'`{p}`' for p in changed_paths)}\n\n"
+            f"**沙盒测试摘要**：\n```\n{sandbox_summary[:800]}\n```\n\n"
+            f"> ⚠️ 本 MR 合入 `dev` 联调环境，**已锁定保留源分支 `{branch_name}`**；测试通过后将用干净的 `{branch_name}` 直接向 `main` 提正式发布 MR。\n\n"
+            f"{assignment.get('summary_markdown') or ''}"
+        )
+        payload: dict[str, Any] = {
+            "source_branch": branch_name,
+            "target_branch": "dev",
+            "title": f"[{req_code}] {req_title} (合并至 dev 联调)",
+            "description": mr_desc,
+            "remove_source_branch": False,
+        }
+        if assignment.get("assignee_ids"):
+            payload["assignee_ids"] = assignment["assignee_ids"]
+        if assignment.get("reviewer_ids"):
+            payload["reviewer_ids"] = assignment["reviewer_ids"]
+        st_c, created = _gitlab_api("POST", f"/api/v4/projects/{gpid}/merge_requests", token=pub_token, payload=payload)
+        if st_c not in (200, 201) or not isinstance(created, dict):
+            raise RuntimeError(f"创建 dev 联调 MR 失败 (HTTP {st_c}): {created}")
+        mr_iid = int(created["iid"])
+        mr_url = str(created.get("web_url") or "")
+    # Rewrite internal origin to public origin for clickable links
+    settings = _load_settings()
+    internal = str(settings.get("gitlab_internal_url") or "").rstrip("/")
+    public = str(settings.get("gitlab_public_url") or "").rstrip("/")
+    if internal and public and mr_url.startswith(internal):
+        mr_url = public + mr_url[len(internal):]
+    return mr_iid, mr_url
+
+
+def run_subtask_ai_round(
+    subtask_id: str,
+    *,
+    trigger_type: str = "initial",
+    actor_name: str = "system",
+    feedback_text: str = "",
+) -> dict[str, Any]:
+    """Execute one AI coding + sandbox testing + fixed-branch commit round for a subtask."""
+    lock = _subtask_lock(subtask_id)
+    with lock:
+        with _db("console") as conn:
+            row = conn.execute(
+                """
+                SELECT s.*, r.code AS req_code, r.title AS req_title, r.description AS req_description,
+                       r.api_contract, r.source_chat_id,
+                       p.gitlab_project_id, p.path AS project_path, p.label AS project_label,
+                       rev.config AS project_config
+                FROM requirement_subtasks s
+                JOIN requirements r ON r.id = s.requirement_id
+                JOIN projects p ON p.id = s.project_id
+                LEFT JOIN project_config_heads h ON h.project_id = p.id
+                LEFT JOIN project_config_revisions rev ON rev.project_id = p.id AND rev.version = h.version
+                WHERE s.id = %s
+                """,
+                (subtask_id,),
+            ).fetchone()
+        if not row:
+            raise ValueError("子任务不存在")
+        if row["execution_owner"] == "human":
+            raise RuntimeError("当前子任务已由研发人工接管，AI 已自动暂停以避免覆盖人工提交")
+        round_no = int(row["iteration_count"] or 0) + 1
+        max_iters = int(row["max_iterations"] or 5)
+        if round_no > max_iters:
+            msg = f"已达到最大 AI 自动迭代轮次上限（{max_iters} 轮），请代码负责人点击「我来接管修改」人工介入"
+            with _db("control") as conn:
+                conn.execute(
+                    "UPDATE requirement_subtasks SET status='failed', last_error=%s, updated_at=now() WHERE id=%s",
+                    (msg, subtask_id),
+                )
+            raise RuntimeError(msg)
+
+        gpid = int(row["gitlab_project_id"])
+        project_cfg = row.get("project_config") or {}
+        allowed_paths = list(project_cfg.get("allowed_paths") or [])
+        test_command = list(project_cfg.get("command") or project_cfg.get("test_command") or [])
+        default_branch = str(project_cfg.get("default_branch") or "main")
+        branch_name = str(row["branch_name"])
+        broker_projects = _load_broker_tokens()
+        pub_entry = broker_projects.get(gpid) or {}
+        pub_token = str(pub_entry.get("publication_token") or "")
+        if not pub_token:
+            raise RuntimeError(f"GitLab 项目 {gpid} 未配置 publication_token，无法向分支 {branch_name} 推送提交")
+
+        try:
+            # 1. Resolve latest main SHA & ensure dev + fixed feature branch exist
+            st_m, m_data = _gitlab_api(
+                "GET", f"/api/v4/projects/{gpid}/repository/branches/{urllib.parse.quote(default_branch, safe='')}", token=pub_token
+            )
+            if st_m != 200 or not isinstance(m_data, dict):
+                raise RuntimeError(f"读取基线分支 {default_branch} 失败 (HTTP {st_m})")
+            main_sha = str((m_data.get("commit") or {}).get("id") or "")
+            base_main_sha = str(row.get("base_main_sha") or main_sha)
+            _ensure_dev_branch(gpid, main_sha, pub_token)
+            live_head_sha, branch_existed = _ensure_feature_branch(gpid, branch_name, base_main_sha, pub_token)
+
+            # 2. Read ALL files from live_head_sha (preserving any previous AI or human commits!)
+            all_files = _gitlab_repo_files(gpid, live_head_sha, allowed_paths=None, token=pub_token)
+            editable_files = _gitlab_repo_files(gpid, live_head_sha, allowed_paths=allowed_paths, token=pub_token)
+
+            # 3. Call LLM (with 1 automatic self-heal retry if unit tests fail)
+            last_test_error = ""
+            final_patch = None
+            final_merged_files = None
+            test_passed = False
+            test_output = ""
+            for attempt in range(2):
+                sys_prompt = (
+                    "你是 FDE 企业级自动研发工程师。请严格按业务需求、锁定版接口契约（api_contract）和当前最新代码生成精准代码补丁。\n"
+                    "【强制要求】\n"
+                    "1. 只能修改或新增 `scope`（allowed_paths）允许范围内的文件，严禁触碰范围外文件。\n"
+                    "2. 必须确保项目单元测试全部通过；如有新功能或 Bug 修复，请在 `tests/` 下新增或更新 `test_*.py` 回归测试。\n"
+                    "3. 返回严格 JSON，格式如下（files 中为完整文件内容，不要省略代码）：\n"
+                    '{"base_sha": "<原样返回传入的base_sha>", "summary": "改动说明", "files": [{"path": "相对路径", "content": "完整UTF-8文件内容"}]}'
+                )
+                usr_payload: dict[str, Any] = {
+                    "requirement_code": row["req_code"],
+                    "requirement_title": row["req_title"],
+                    "requirement_description": row["req_description"],
+                    "api_contract": row.get("api_contract") or {},
+                    "repo_label": row["project_label"],
+                    "repo_path": row["project_path"],
+                    "subtask_spec": row.get("subtask_spec") or "",
+                    "round_no": round_no,
+                    "trigger_type": trigger_type,
+                    "feedback_from_human": feedback_text,
+                    "base_sha": live_head_sha,
+                    "scope": allowed_paths,
+                    "files": editable_files,
+                }
+                if last_test_error:
+                    usr_payload["previous_test_failure_to_fix"] = last_test_error
+                llm_obj = _call_llm_json(sys_prompt, json.dumps(usr_payload, ensure_ascii=False), timeout=150.0)
+                llm_obj["base_sha"] = live_head_sha
+                patch = validate_candidate(
+                    llm_obj,
+                    base_sha=live_head_sha,
+                    baseline={k: v.encode("utf-8") for k, v in editable_files.items()},
+                    allowed_paths=allowed_paths,
+                )
+                merged_files = dict(all_files)
+                for item in patch.files:
+                    merged_files[item.path] = item.content.decode("utf-8")
+                ok, out = _run_isolated_tests(merged_files, test_command)
+                final_patch = patch
+                final_merged_files = merged_files
+                test_passed = ok
+                test_output = out
+                if ok:
+                    break
+                last_test_error = out
+
+            if not final_patch or not test_passed:
+                raise RuntimeError(f"沙盒单元测试未通过：\n{test_output}")
+
+            # 4. Atomic commit onto fixed branch `fde/req-...` via GitLab Commits API
+            actions = []
+            changed_paths = []
+            for item in final_patch.files:
+                act = "update" if item.path in all_files else "create"
+                actions.append({"action": act, "file_path": item.path, "content": item.content.decode("utf-8")})
+                changed_paths.append(item.path)
+
+            commit_msg = (
+                f"feat({row['req_code']}): AI Round {round_no} ({trigger_type})\n\n"
+                f"Requirement: {row['req_title']}\n"
+                f"Actor: {actor_name}\n"
+            )
+            if feedback_text:
+                commit_msg += f"Feedback: {feedback_text[:300]}\n"
+            st_c, commit_resp = _gitlab_api(
+                "POST",
+                f"/api/v4/projects/{gpid}/repository/commits",
+                token=pub_token,
+                payload={
+                    "branch": branch_name,
+                    "commit_message": commit_msg,
+                    "actions": actions,
+                    "author_name": "FDE AI Worker",
+                    "author_email": "fde-ai-worker@fde.local",
+                },
+            )
+            if st_c not in (200, 201) or not isinstance(commit_resp, dict) or not commit_resp.get("id"):
+                raise RuntimeError(f"提交代码到分支 {branch_name} 失败 (HTTP {st_c}): {commit_resp}")
+            new_head_sha = str(commit_resp["id"])
+
+            # 5. Ensure `fde/req-... -> dev` MR exists (remove_source_branch=false!)
+            dev_mr_iid, dev_mr_url = _ensure_dev_mr(
+                gpid=gpid,
+                branch_name=branch_name,
+                req_code=row["req_code"],
+                req_title=row["req_title"],
+                api_contract=row.get("api_contract") or {},
+                changed_paths=changed_paths,
+                project_cfg=project_cfg,
+                pub_token=pub_token,
+                round_no=round_no,
+                feedback_text=feedback_text,
+                sandbox_summary=test_output,
+            )
+
+            receipt_digest = hashlib.sha256(
+                json.dumps(
+                    {
+                        "subtask_id": subtask_id,
+                        "round_no": round_no,
+                        "base_sha": live_head_sha,
+                        "head_sha": new_head_sha,
+                        "changed_paths": changed_paths,
+                        "sandbox_passed": True,
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()
+
+            with _db("control") as conn:
+                conn.execute(
+                    """
+                    UPDATE requirement_subtasks
+                    SET base_main_sha = %s,
+                        current_head_sha = %s,
+                        last_verified_sha = %s,
+                        iteration_count = %s,
+                        status = 'owner_review',
+                        dev_mr_iid = %s,
+                        dev_mr_url = %s,
+                        last_error = '',
+                        updated_at = now()
+                    WHERE id = %s
+                    """,
+                    (base_main_sha, new_head_sha, new_head_sha, round_no, dev_mr_iid, dev_mr_url, subtask_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO requirement_iterations
+                        (subtask_id, round_no, trigger_type, actor_name, feedback_text,
+                         base_sha, head_sha, changed_paths, sandbox_passed, sandbox_summary, receipt_digest)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, true, %s, %s)
+                    """,
+                    (
+                        subtask_id,
+                        round_no,
+                        trigger_type,
+                        "FDE AI Worker",
+                        feedback_text,
+                        live_head_sha,
+                        new_head_sha,
+                        Jsonb(changed_paths),
+                        test_output[:2000],
+                        receipt_digest,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE requirements SET updated_at = now() WHERE id = %s",
+                    (str(row["requirement_id"]),),
+                )
+
+            mentions = _project_people_mentions(project_cfg, "owner")
+            _feishu_notify(
+                row.get("source_chat_id") or "",
+                f"🤖 [FDE {row['req_code']}] 「{row['project_label']}」第 {round_no} 轮代码已完成并通过沙盒单测！\n"
+                f"- 分支：`{branch_name}` (Commit `{new_head_sha[:8]}`)\n"
+                f"- 联调 MR (!{dev_mr_iid} → dev)：{dev_mr_url}\n"
+                f"请代码负责人前往 FDE 需求协同看板进行初审（通过合入 dev / 驳回重改 / 我来接管修改）。",
+                mentions=mentions,
+            )
+            return {"ok": True, "head_sha": new_head_sha, "round_no": round_no, "dev_mr_iid": dev_mr_iid}
+
+        except Exception as exc:
+            err_msg = str(exc)[:1500]
+            with _db("control") as conn:
+                conn.execute(
+                    "UPDATE requirement_subtasks SET status = 'failed', last_error = %s, updated_at = now() WHERE id = %s",
+                    (err_msg, subtask_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO requirement_iterations
+                        (subtask_id, round_no, trigger_type, actor_name, feedback_text,
+                         base_sha, head_sha, changed_paths, sandbox_passed, sandbox_summary, receipt_digest)
+                    VALUES (%s, %s, %s, %s, %s, %s, '', '[]'::jsonb, false, %s, '')
+                    """,
+                    (subtask_id, round_no, trigger_type, "FDE AI Worker", feedback_text, str(row.get("current_head_sha") or ""), err_msg),
+                )
+            return {"ok": False, "error": err_msg}
+
+
+def launch_subtask_ai_async(subtask_id: str, *, trigger_type: str, actor_name: str, feedback_text: str) -> None:
+    t = threading.Thread(
+        target=run_subtask_ai_round,
+        kwargs={
+            "subtask_id": subtask_id,
+            "trigger_type": trigger_type,
+            "actor_name": actor_name,
+            "feedback_text": feedback_text,
+        },
+        daemon=True,
+    )
+    t.start()
+
+
+def takeover_subtask(subtask_id: str, *, actor_name: str) -> dict[str, Any]:
+    with _db("control") as conn:
+        sub = conn.execute("SELECT * FROM requirement_subtasks WHERE id = %s", (subtask_id,)).fetchone()
+        if not sub:
+            raise ValueError("子任务不存在")
+        if sub["status"] == "ai_working":
+            raise RuntimeError("AI 正在生成本轮补丁，请等待数秒完成后再接管")
+        conn.execute(
+            """
+            UPDATE requirement_subtasks
+            SET execution_owner = 'human', takeover_by = %s, status = 'manual_takeover',
+                last_error = '', updated_at = now()
+            WHERE id = %s
+            """,
+            (actor_name, subtask_id),
+        )
+        req_id = str(sub["requirement_id"])
+    return get_requirement_detail(req_id)
+
+
+def sync_human_commits(subtask_id: str, *, actor_name: str, note: str = "") -> dict[str, Any]:
+    """Fetch latest commits pushed by a developer onto `fde/req-...`, run sandbox unit tests, and unlock review."""
+    with _db("console") as conn:
+        row = conn.execute(
+            """
+            SELECT s.*, r.code AS req_code, r.title AS req_title, r.api_contract,
+                   p.gitlab_project_id, p.label AS project_label,
+                   rev.config AS project_config
+            FROM requirement_subtasks s
+            JOIN requirements r ON r.id = s.requirement_id
+            JOIN projects p ON p.id = s.project_id
+            LEFT JOIN project_config_heads h ON h.project_id = p.id
+            LEFT JOIN project_config_revisions rev ON rev.project_id = p.id AND rev.version = h.version
+            WHERE s.id = %s
+            """,
+            (subtask_id,),
+        ).fetchone()
+    if not row:
+        raise ValueError("子任务不存在")
+
+    gpid = int(row["gitlab_project_id"])
+    project_cfg = row.get("project_config") or {}
+    test_command = list(project_cfg.get("command") or project_cfg.get("test_command") or [])
+    branch_name = str(row["branch_name"])
+    pub_token = str((_load_broker_tokens().get(gpid) or {}).get("publication_token") or "")
+
+    enc_b = urllib.parse.quote(branch_name, safe="")
+    st, b_data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/{enc_b}", token=pub_token or None)
+    if st != 200 or not isinstance(b_data, dict):
+        raise RuntimeError(f"无法读取 GitLab 分支 {branch_name} (HTTP {st})")
+    commit = b_data.get("commit") or {}
+    live_sha = str(commit.get("id") or "")
+    author = str(commit.get("author_name") or actor_name)
+    commit_title = str(commit.get("title") or "")
+    if not live_sha:
+        raise RuntimeError("未能获取到分支最新提交 SHA")
+
+    all_files = _gitlab_repo_files(gpid, live_sha, allowed_paths=None, token=pub_token or None)
+    ok, test_out = _run_isolated_tests(all_files, test_command)
+
+    # Read cumulative changed paths from main..branch
+    default_branch = str(project_cfg.get("default_branch") or "main")
+    st_cmp, cmp_data = _gitlab_api(
+        "GET",
+        f"/api/v4/projects/{gpid}/repository/compare?from={urllib.parse.quote(default_branch, safe='')}&to={enc_b}",
+        token=pub_token or None,
+    )
+    changed_paths = []
+    if st_cmp == 200 and isinstance(cmp_data, dict):
+        changed_paths = [
+            str(d.get("new_path") or d.get("old_path"))
+            for d in (cmp_data.get("diffs") or [])
+            if isinstance(d, dict) and (d.get("new_path") or d.get("old_path"))
+        ]
+
+    round_no = int(row["iteration_count"] or 0) + 1
+    receipt_digest = hashlib.sha256(
+        f"{subtask_id}:{live_sha}:{ok}".encode("utf-8")
+    ).hexdigest() if ok else ""
+
+    dev_mr_iid = row.get("dev_mr_iid")
+    dev_mr_url = str(row.get("dev_mr_url") or "")
+    if ok and pub_token:
+        _ensure_dev_branch(gpid, str(row.get("base_main_sha") or live_sha), pub_token)
+        dev_mr_iid, dev_mr_url = _ensure_dev_mr(
+            gpid=gpid,
+            branch_name=branch_name,
+            req_code=row["req_code"],
+            req_title=row["req_title"],
+            api_contract=row.get("api_contract") or {},
+            changed_paths=changed_paths,
+            project_cfg=project_cfg,
+            pub_token=pub_token,
+            round_no=round_no,
+            feedback_text=f"人工提交同步 ({author}: {commit_title})",
+            sandbox_summary=test_out,
+        )
+
+    new_status = "owner_review" if ok else "manual_takeover"
+    with _db("control") as conn:
+        conn.execute(
+            """
+            UPDATE requirement_subtasks
+            SET current_head_sha = %s,
+                last_verified_sha = CASE WHEN %s THEN %s ELSE last_verified_sha END,
+                status = %s,
+                dev_mr_iid = %s,
+                dev_mr_url = %s,
+                last_error = %s,
+                updated_at = now()
+            WHERE id = %s
+            """,
+            (live_sha, ok, live_sha, new_status, dev_mr_iid, dev_mr_url, "" if ok else f"人工提交沙盒单测失败：\n{test_out}", subtask_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO requirement_iterations
+                (subtask_id, round_no, trigger_type, actor_name, feedback_text,
+                 base_sha, head_sha, changed_paths, sandbox_passed, sandbox_summary, receipt_digest)
+            VALUES (%s, %s, 'human_push', %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                subtask_id,
+                round_no,
+                author,
+                note or commit_title or "人工本地推送提交",
+                str(row.get("current_head_sha") or ""),
+                live_sha,
+                Jsonb(changed_paths),
+                ok,
+                test_out[:2000],
+                receipt_digest,
+            ),
+        )
+    return get_requirement_detail(str(row["requirement_id"]))
+
+
+def handback_to_ai(subtask_id: str, *, actor_name: str, feedback_text: str) -> dict[str, Any]:
+    with _db("control") as conn:
+        sub = conn.execute("SELECT * FROM requirement_subtasks WHERE id = %s", (subtask_id,)).fetchone()
+        if not sub:
+            raise ValueError("子任务不存在")
+        conn.execute(
+            """
+            UPDATE requirement_subtasks
+            SET execution_owner = 'ai', status = 'ai_working', last_error = '', updated_at = now()
+            WHERE id = %s
+            """,
+            (subtask_id,),
+        )
+        req_id = str(sub["requirement_id"])
+    launch_subtask_ai_async(
+        subtask_id,
+        trigger_type="owner_reject",
+        actor_name=actor_name,
+        feedback_text=feedback_text or "人工接管后交回 AI 基于最新分支提交继续完善",
+    )
+    return get_requirement_detail(req_id)
+
+
+def owner_reject_rework(subtask_id: str, *, gl_token: str, gl_user: dict[str, Any], comment: str) -> dict[str, Any]:
+    if not comment.strip():
+        raise ValueError("驳回给 AI 重改时，请填写具体的修改意见")
+    with _db("console") as conn:
+        row = conn.execute(
+            """
+            SELECT s.*, p.gitlab_project_id
+            FROM requirement_subtasks s JOIN projects p ON p.id = s.project_id
+            WHERE s.id = %s
+            """,
+            (subtask_id,),
+        ).fetchone()
+    if not row:
+        raise ValueError("子任务不存在")
+    gpid = int(row["gitlab_project_id"])
+    # Verify Developer 30+ permission on GitLab
+    if not gl_user.get("is_admin"):
+        m_st, member = _gitlab_api("GET", f"/api/v4/projects/{gpid}/members/all/{gl_user['id']}", token=gl_token, use_bearer=True)
+        if m_st != 200 or int((member or {}).get("access_level") or 0) < 30:
+            raise PermissionError(f"您的 GitLab 账号 ({gl_user['username']}) 在该项目缺少 Developer (30+) 权限")
+    if row.get("dev_mr_iid"):
+        _gitlab_api(
+            "POST",
+            f"/api/v4/projects/{gpid}/merge_requests/{int(row['dev_mr_iid'])}/notes",
+            token=gl_token,
+            use_bearer=True,
+            payload={"body": f"↩️ **[FDE 代码负责人初审驳回 · 触发 AI 自动重改]**\n\n审批人：`@{gl_user['username']}`\n\n修改意见：{comment.strip()}"},
+        )
+    with _db("control") as conn:
+        conn.execute(
+            """
+            UPDATE requirement_subtasks
+            SET execution_owner = 'ai', status = 'ai_working', last_error = '', updated_at = now()
+            WHERE id = %s
+            """,
+            (subtask_id,),
+        )
+        conn.execute(
+            "UPDATE requirements SET status = 'in_dev', updated_at = now() WHERE id = %s",
+            (str(row["requirement_id"]),),
+        )
+        conn.execute(
+            "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(%s,%s,%s,'v2.subtask.owner_reject','ok',%s)",
+            (int(gl_user["id"]), str(gl_user["username"]), int(row["project_id"]), Jsonb({"subtask_id": subtask_id, "comment": comment[:300]})),
+        )
+    launch_subtask_ai_async(
+        subtask_id,
+        trigger_type="owner_reject",
+        actor_name=str(gl_user["username"]),
+        feedback_text=comment.strip(),
+    )
+    return get_requirement_detail(str(row["requirement_id"]))
+
+
+def owner_approve_merge_dev(subtask_id: str, *, gl_token: str, gl_user: dict[str, Any], comment: str = "") -> dict[str, Any]:
+    """Code Owner approves and merges `fde/req-... -> dev` keeping source branch intact."""
+    with _db("console") as conn:
+        row = conn.execute(
+            """
+            SELECT s.*, r.code AS req_code, r.title AS req_title, r.source_chat_id,
+                   p.gitlab_project_id, p.label AS project_label
+            FROM requirement_subtasks s
+            JOIN requirements r ON r.id = s.requirement_id
+            JOIN projects p ON p.id = s.project_id
+            WHERE s.id = %s
+            """,
+            (subtask_id,),
+        ).fetchone()
+    if not row:
+        raise ValueError("子任务不存在")
+    gpid = int(row["gitlab_project_id"])
+    if not gl_user.get("is_admin"):
+        m_st, member = _gitlab_api("GET", f"/api/v4/projects/{gpid}/members/all/{gl_user['id']}", token=gl_token, use_bearer=True)
+        if m_st != 200 or int((member or {}).get("access_level") or 0) < 30:
+            raise PermissionError(f"您的 GitLab 账号 ({gl_user['username']}) 在该项目缺少 Developer (30+) 权限")
+    mr_iid = row.get("dev_mr_iid")
+    if not mr_iid:
+        raise RuntimeError("尚未生成指向 dev 的联调 MR")
+
+    # Verify live branch head matches verified SHA (no unsynced human pushes)
+    enc_b = urllib.parse.quote(str(row["branch_name"]), safe="")
+    st_b, b_data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/{enc_b}", token=gl_token, use_bearer=True)
+    if st_b == 200 and isinstance(b_data, dict):
+        live_sha = str((b_data.get("commit") or {}).get("id") or "")
+        if live_sha and row.get("last_verified_sha") and live_sha != row["last_verified_sha"]:
+            raise RuntimeError("检测到分支上有尚未复测的新提交，请先点击「同步提交并重跑沙盒测试」后再合入 dev")
+
+    st_mr, mr = _gitlab_api("GET", f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}", token=gl_token, use_bearer=True)
+    if st_mr != 200 or not isinstance(mr, dict):
+        raise RuntimeError(f"读取 dev 联调 MR !{mr_iid} 失败 (HTTP {st_mr})")
+    if mr.get("state") == "opened":
+        title = str(mr.get("title") or "")
+        if mr.get("draft") or re.match(r"^(Draft|WIP):\s*", title, re.I):
+            clean = re.sub(r"^(Draft|WIP):\s*", "", title, flags=re.I).strip()
+            _gitlab_api("PUT", f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}", token=gl_token, use_bearer=True, payload={"title": clean})
+        note = f"✅ **[FDE 代码负责人初审通过 · 合入 dev 联调]** 审批人：`@{gl_user['username']}`"
+        if comment.strip():
+            note += f"\n\n{comment.strip()}"
+        _gitlab_api("POST", f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}/notes", token=gl_token, use_bearer=True, payload={"body": note})
+        # CRITICAL: should_remove_source_branch MUST be False so clean fde/req-... survives for main MR!
+        m_st, m_resp = _gitlab_api(
+            "PUT",
+            f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}/merge",
+            token=gl_token,
+            use_bearer=True,
+            payload={"should_remove_source_branch": False},
+        )
+        if m_st not in (200, 201):
+            msg = m_resp.get("message") if isinstance(m_resp, dict) else str(m_resp)
+            raise RuntimeError(f"合入 dev 失败 (HTTP {m_st})：{msg}（请确认 GitLab 仓库的 dev 分支已允许 Developers 合并且无冲突）")
+    elif mr.get("state") != "merged":
+        raise RuntimeError(f"MR !{mr_iid} 状态为 {mr.get('state')}，无法合入")
+
+    req_id = str(row["requirement_id"])
+    approval_obj = {
+        "actor_id": int(gl_user["id"]),
+        "actor_name": str(gl_user["username"]),
+        "comment": comment.strip(),
+        "approved_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    all_ready = False
+    with _db("control") as conn:
+        conn.execute(
+            "UPDATE requirement_subtasks SET status = 'merged_to_dev', owner_approval = %s, updated_at = now() WHERE id = %s",
+            (Jsonb(approval_obj), subtask_id),
+        )
+        subs = conn.execute("SELECT status FROM requirement_subtasks WHERE requirement_id = %s", (req_id,)).fetchall()
+        if subs and all(s["status"] in ("merged_to_dev", "main_mr_open", "merged_to_main") for s in subs):
+            conn.execute(
+                "UPDATE requirements SET status = 'ready_for_test_deploy', updated_at = now() WHERE id = %s",
+                (req_id,),
+            )
+            all_ready = True
+        conn.execute(
+            "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(%s,%s,%s,'v2.subtask.merge_dev','ok',%s)",
+            (int(gl_user["id"]), str(gl_user["username"]), int(row["project_id"]), Jsonb({"subtask_id": subtask_id, "dev_mr_iid": mr_iid})),
+        )
+
+    if all_ready:
+        _feishu_notify(
+            row.get("source_chat_id") or "",
+            f"🎯 [FDE {row['req_code']}] 全部关联仓库均已初审通过并合入 `dev` 联调分支！\n"
+            f"- 需求：{row['req_title']}\n"
+            f"请测试人员 / 代码负责人前往 FDE 需求协同看板点击「🚀 部署测试环境」并开展整平台人工测试。",
+            mentions=_qa_mentions(),
+        )
+    return get_requirement_detail(req_id)
+
+
+def _trigger_jenkins_job(job_name: str, params: dict[str, str]) -> dict[str, Any]:
+    settings = _load_settings()
+    base = str(settings.get("jenkins_url") or "").strip().rstrip("/")
+    j_user = str(settings.get("jenkins_user") or "").strip()
+    j_token = str(settings.get("jenkins_api_token") or "").strip()
+    if not base or not job_name:
+        return {"triggered": False, "mode": "unconfigured", "message": "未配置 Jenkins 测试环境 Job（已记为人工确认部署）"}
+    headers = {"User-Agent": "fde-v2-engine/1.0"}
+    if j_user and j_token:
+        headers["Authorization"] = "Basic " + base64.b64encode(f"{j_user}:{j_token}".encode("utf-8")).decode("ascii")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # Fetch CSRF crumb if enabled
+    try:
+        crumb_req = urllib.request.Request(base + "/crumbIssuer/api/json", headers=headers, method="GET")
+        with opener.open(crumb_req, timeout=5) as cresp:
+            cdata = json.loads(cresp.read().decode("utf-8"))
+            if cdata.get("crumbRequestField") and cdata.get("crumb"):
+                headers[cdata["crumbRequestField"]] = cdata["crumb"]
+    except Exception:
+        pass
+    enc_job = urllib.parse.quote(job_name, safe="/")
+    query = urllib.parse.urlencode(params)
+    url = f"{base}/job/{enc_job}/buildWithParameters?{query}" if params else f"{base}/job/{enc_job}/build"
+    try:
+        req = urllib.request.Request(url, data=b"", headers=headers, method="POST")
+        with opener.open(req, timeout=10) as resp:
+            return {"triggered": True, "mode": "jenkins", "job": job_name, "http_status": resp.status, "queue_url": resp.headers.get("Location", "")}
+    except urllib.error.HTTPError as exc:
+        if exc.code == 400 and params:
+            # Fallback to non-parameterized build
+            try:
+                req2 = urllib.request.Request(f"{base}/job/{enc_job}/build", data=b"", headers=headers, method="POST")
+                with opener.open(req2, timeout=10) as resp2:
+                    return {"triggered": True, "mode": "jenkins", "job": job_name, "http_status": resp2.status, "queue_url": resp2.headers.get("Location", "")}
+            except Exception as exc2:
+                return {"triggered": False, "mode": "jenkins_error", "job": job_name, "message": str(exc2)}
+        return {"triggered": False, "mode": "jenkins_error", "job": job_name, "http_status": exc.code, "message": f"Jenkins 返回 HTTP {exc.code}"}
+    except Exception as exc:
+        return {"triggered": False, "mode": "jenkins_error", "job": job_name, "message": str(exc)}
+
+
+def deploy_test_environment(req_id: str, *, actor_name: str, actor_role: str, jenkins_jobs_override: dict[str, str] | None = None, note: str = "") -> dict[str, Any]:
+    with _db("console") as conn:
+        req = conn.execute("SELECT * FROM requirements WHERE id = %s", (req_id,)).fetchone()
+        if not req:
+            raise ValueError("需求单不存在")
+        if req["status"] not in ("ready_for_test_deploy", "testing"):
+            raise RuntimeError(f"当前需求状态为 {req['status']}，须所有子仓均已合入 dev 后才可部署测试环境")
+        subs = conn.execute(
+            """
+            SELECT s.*, p.label AS project_label, p.path AS project_path, rev.config AS project_config
+            FROM requirement_subtasks s
+            JOIN projects p ON p.id = s.project_id
+            LEFT JOIN project_config_heads h ON h.project_id = p.id
+            LEFT JOIN project_config_revisions rev ON rev.project_id = p.id AND rev.version = h.version
+            WHERE s.requirement_id = %s
+            ORDER BY s.deploy_order ASC, s.project_id ASC
+            """,
+            (req_id,),
+        ).fetchall()
+
+    results = []
+    for sub in subs:
+        cfg = sub.get("project_config") or {}
+        job_name = (jenkins_jobs_override or {}).get(str(sub["project_id"])) or str(cfg.get("test_jenkins_job") or "").strip()
+        res = _trigger_jenkins_job(
+            job_name,
+            {"BRANCH": "dev", "REQ_CODE": str(req["code"]), "SUBTASK_SHA": str(sub.get("current_head_sha") or "")},
+        )
+        results.append({"project_id": int(sub["project_id"]), "project_label": sub["project_label"], **res})
+
+    deploy_info = {
+        "deployed_by": actor_name,
+        "deployed_role": actor_role,
+        "deployed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "note": note.strip(),
+        "jobs": results,
+    }
+    with _db("control") as conn:
+        conn.execute(
+            "UPDATE requirements SET status = 'testing', test_deploy_info = %s, updated_at = now() WHERE id = %s",
+            (Jsonb(deploy_info), req_id),
+        )
+        # Mark defects under fixing as resolved so QA can verify them in test env
+        conn.execute(
+            "UPDATE requirement_defects SET status = 'resolved', updated_at = now() WHERE requirement_id = %s AND status = 'fixing'",
+            (req_id,),
+        )
+        conn.execute(
+            "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(0,%s,%s,'v2.requirement.deploy_test','ok',%s)",
+            (actor_name, int(subs[0]["project_id"]) if subs else 1, Jsonb({"requirement_id": req_id, "jobs": results})),
+        )
+
+    _feishu_notify(
+        req.get("source_chat_id") or "",
+        f"🚀 [FDE {req['code']}] 测试环境已触发部署，进入「整平台人工测试」阶段！\n"
+        f"- 操作人：{actor_name} ({actor_role})\n"
+        f"- 若测出问题请在需求看板提交测试 Bug（AI 自动判责修复）；验收无误请点击「✅ 测试通过，申请合入 main」。",
+        mentions=_qa_mentions(),
+    )
+    return get_requirement_detail(req_id)
+
+
+def _triage_bug_subtasks(req: dict[str, Any], subs: list[dict[str, Any]], bug_title: str, bug_desc: str, explicit_subtask_ids: list[str] | None) -> tuple[list[str], str]:
+    valid = {str(s["id"]): s for s in subs}
+    if explicit_subtask_ids:
+        chosen = [sid for sid in explicit_subtask_ids if sid in valid]
+        if chosen:
+            return chosen, "测试/研发已手动指定修复目标仓库"
+    if len(subs) == 1:
+        return [str(subs[0]["id"])], "单仓需求自动命中唯一子仓"
+    try:
+        sys_prompt = (
+            "你是资深全栈测试与研发归因专家。根据测试 Bug 描述、前后端接口契约以及各仓库信息，判断应由哪个（或哪些）仓库修复该 Bug。\n"
+            '严格输出 JSON：{"subtask_ids": ["uuid1"], "reason": "简明归因说明"}'
+        )
+        usr_prompt = json.dumps(
+            {
+                "requirement_title": req["title"],
+                "api_contract": req.get("api_contract") or {},
+                "bug_title": bug_title,
+                "bug_description": bug_desc,
+                "subtasks": [
+                    {"subtask_id": str(s["id"]), "project_label": s["project_label"], "project_path": s["project_path"], "spec": s["subtask_spec"]}
+                    for s in subs
+                ],
+            },
+            ensure_ascii=False,
+        )
+        res = _call_llm_json(sys_prompt, usr_prompt, timeout=45.0)
+        picked = [str(x) for x in (res.get("subtask_ids") or []) if str(x) in valid]
+        if picked:
+            return picked, str(res.get("reason") or "AI 自动判责归因")
+    except Exception:
+        pass
+    return list(valid.keys()), "默认路由至全部相关子仓协同排查"
+
+
+def submit_qa_defect(
+    req_id: str,
+    *,
+    title: str,
+    description: str,
+    severity: str = "normal",
+    reporter_name: str = "qa",
+    target_subtask_ids: list[str] | None = None,
+    auto_trigger_ai: bool = True,
+) -> dict[str, Any]:
+    with _db("console") as conn:
+        req = conn.execute("SELECT * FROM requirements WHERE id = %s", (req_id,)).fetchone()
+        if not req:
+            raise ValueError("需求单不存在")
+        if req["status"] not in ("testing", "ready_for_test_deploy", "in_dev"):
+            raise RuntimeError(f"当前状态 ({req['status']}) 不支持提交测试 Bug")
+        subs = conn.execute(
+            """
+            SELECT s.*, p.label AS project_label, p.path AS project_path, rev.config AS project_config
+            FROM requirement_subtasks s
+            JOIN projects p ON p.id = s.project_id
+            LEFT JOIN project_config_heads h ON h.project_id = p.id
+            LEFT JOIN project_config_revisions rev ON rev.project_id = p.id AND rev.version = h.version
+            WHERE s.requirement_id = %s
+            """,
+            (req_id,),
+        ).fetchall()
+    if not subs:
+        raise ValueError("需求单缺少关联子仓")
+
+    picked_ids, reason = _triage_bug_subtasks(req, [dict(s) for s in subs], title, description, target_subtask_ids)
+    defect_id = str(uuid4())
+    with _db("control") as conn:
+        conn.execute(
+            """
+            INSERT INTO requirement_defects
+                (id, requirement_id, target_subtask_ids, triage_reason, title, description, severity, status, reporter_name)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                defect_id,
+                req_id,
+                Jsonb(picked_ids),
+                reason,
+                title.strip()[:200],
+                description.strip(),
+                severity if severity in ("blocker", "high", "normal", "low") else "normal",
+                "fixing" if auto_trigger_ai else "open",
+                reporter_name,
+            ),
+        )
+        conn.execute(
+            "UPDATE requirements SET status = 'in_dev', updated_at = now() WHERE id = %s",
+            (req_id,),
+        )
+        for sid in picked_ids:
+            conn.execute(
+                "UPDATE requirement_subtasks SET execution_owner = 'ai', status = %s, last_error = '', updated_at = now() WHERE id = %s",
+                ("ai_working" if auto_trigger_ai else "owner_review", sid),
+            )
+
+    sub_map = {str(s["id"]): s for s in subs}
+    mentions: list[tuple[str, str]] = []
+    for sid in picked_ids:
+        mentions.extend(_project_people_mentions(sub_map[sid].get("project_config") or {}, "owner"))
+
+    feedback = f"[QA 测试 Bug · {severity}] {title.strip()}\n\n详细现象与复现：\n{description.strip()}\n\n归因判定：{reason}"
+    if auto_trigger_ai:
+        for sid in picked_ids:
+            launch_subtask_ai_async(sid, trigger_type="qa_bug", actor_name=reporter_name, feedback_text=feedback)
+
+    _feishu_notify(
+        req.get("source_chat_id") or "",
+        f"🐞 [FDE {req['code']}] 测试人员 `{reporter_name}` 提交测试 Bug：{title}\n"
+        f"- 判责命中仓库：{', '.join(sub_map[sid]['project_label'] for sid in picked_ids)}\n"
+        f"- 归因说明：{reason}\n"
+        f"- AI 已在原分支上自动启动增量修复，修完并通过单测后将通知负责人复审合入 `dev`。",
+        mentions=mentions,
+    )
+    return get_requirement_detail(req_id)
+
+
+def close_qa_defect(req_id: str, defect_id: str, *, actor_name: str) -> dict[str, Any]:
+    with _db("control") as conn:
+        row = conn.execute(
+            "UPDATE requirement_defects SET status = 'closed', updated_at = now() WHERE id = %s AND requirement_id = %s RETURNING id",
+            (defect_id, req_id),
+        ).fetchone()
+    if not row:
+        raise ValueError("缺陷记录不存在")
+    return get_requirement_detail(req_id)
+
+
+def qa_pass_and_open_main_mrs(req_id: str, *, actor_name: str, actor_role: str, comment: str = "") -> dict[str, Any]:
+    """QA signs off whole-platform testing; creates clean `fde/req-... -> main` Release MRs for Maintainers."""
+    with _db("console") as conn:
+        req = conn.execute("SELECT * FROM requirements WHERE id = %s", (req_id,)).fetchone()
+        if not req:
+            raise ValueError("需求单不存在")
+        if req["status"] not in ("testing", "ready_for_test_deploy"):
+            raise RuntimeError(f"当前状态为 {req['status']}，须完成测试环境部署与验证后才可签收申请合入 main")
+        open_bugs = conn.execute(
+            "SELECT title, status FROM requirement_defects WHERE requirement_id = %s AND status IN ('open', 'fixing')",
+            (req_id,),
+        ).fetchall()
+        if open_bugs:
+            titles = "；".join(b["title"] for b in open_bugs[:5])
+            raise RuntimeError(f"尚有 {len(open_bugs)} 个未修复/未关闭的测试 Bug，暂不可申请合入 main：{titles}")
+        subs = conn.execute(
+            """
+            SELECT s.*, p.gitlab_project_id, p.path AS project_path, p.label AS project_label,
+                   rev.config AS project_config
+            FROM requirement_subtasks s
+            JOIN projects p ON p.id = s.project_id
+            LEFT JOIN project_config_heads h ON h.project_id = p.id
+            LEFT JOIN project_config_revisions rev ON rev.project_id = p.id AND rev.version = h.version
+            WHERE s.requirement_id = %s
+            ORDER BY s.deploy_order ASC, s.project_id ASC
+            """,
+            (req_id,),
+        ).fetchall()
+        iters_all = conn.execute(
+            "SELECT * FROM requirement_iterations WHERE subtask_id = ANY(%s) ORDER BY round_no ASC, id ASC",
+            ([str(s["id"]) for s in subs],),
+        ).fetchall() if subs else []
+
+    broker_tokens = _load_broker_tokens()
+    settings = _load_settings()
+    internal = str(settings.get("gitlab_internal_url") or "").rstrip("/")
+    public = str(settings.get("gitlab_public_url") or "").rstrip("/")
+
+    batch_items = []
+    reviewer_mentions: list[tuple[str, str]] = []
+    signoff_obj = {
+        "actor_name": actor_name,
+        "actor_role": actor_role,
+        "comment": comment.strip(),
+        "signed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+
+    for sub in subs:
+        gpid = int(sub["gitlab_project_id"])
+        cfg = sub.get("project_config") or {}
+        default_branch = str(cfg.get("default_branch") or "main")
+        branch_name = str(sub["branch_name"])
+        pub_token = str((broker_tokens.get(gpid) or {}).get("publication_token") or "")
+        if not pub_token:
+            raise RuntimeError(f"仓库 {sub['project_label']} 未配置 publication_token，无法创建 main 发布 MR")
+
+        enc_src = urllib.parse.quote(branch_name, safe="")
+        enc_tgt = urllib.parse.quote(default_branch, safe="")
+        st_ex, ex_list = _gitlab_api(
+            "GET",
+            f"/api/v4/projects/{gpid}/merge_requests?state=opened&source_branch={enc_src}&target_branch={enc_tgt}",
+            token=pub_token,
+        )
+        if st_ex == 200 and isinstance(ex_list, list) and ex_list:
+            main_mr_iid = int(ex_list[0]["iid"])
+            main_mr_url = str(ex_list[0].get("web_url") or "")
+        else:
+            sub_iters = [it for it in iters_all if str(it["subtask_id"]) == str(sub["id"])]
+            iter_lines = "\n".join(
+                f"- Round {it['round_no']} (`{it['trigger_type']}` · {it['actor_name']}): `{str(it['head_sha'])[:8]}` · 单测 {'✅' if it['sandbox_passed'] else '❌'}"
+                for it in sub_iters[-8:]
+            ) or "- 沙盒验证通过"
+            assignment = resolve_mr_assignment(cfg.get("modules") or [], title=req["title"], description=req["description"])
+            mr_desc = (
+                f"### 🚀 正式发布申请（干净功能分支 → `{default_branch}`）\n\n"
+                f"- **需求单号**：`{req['code']}`\n"
+                f"- **需求标题**：{req['title']}\n"
+                f"- **干净源分支**：`{branch_name}`（绝不经过 `dev` 合入 `main`）\n"
+                f"- **代码负责人初审**：✅ `{(sub.get('owner_approval') or {}).get('actor_name') or '已通过'}`\n"
+                f"- **QA 整平台验收签收**：✅ `{actor_name}` ({comment.strip() or '整平台测试通过，无遗留缺陷'})\n\n"
+                f"#### 迭代与人机提交证据链\n{iter_lines}\n"
+            )
+            payload: dict[str, Any] = {
+                "source_branch": branch_name,
+                "target_branch": default_branch,
+                "title": f"[Release {req['code']}] {req['title']}",
+                "description": mr_desc,
+                "remove_source_branch": False,
+            }
+            if assignment.get("reviewer_ids"):
+                payload["reviewer_ids"] = assignment["reviewer_ids"]
+            if assignment.get("assignee_ids"):
+                payload["assignee_ids"] = assignment["assignee_ids"]
+            st_c, created = _gitlab_api("POST", f"/api/v4/projects/{gpid}/merge_requests", token=pub_token, payload=payload)
+            if st_c not in (200, 201) or not isinstance(created, dict):
+                raise RuntimeError(f"为「{sub['project_label']}」创建 main 发布 MR 失败 (HTTP {st_c}): {created}")
+            main_mr_iid = int(created["iid"])
+            main_mr_url = str(created.get("web_url") or "")
+
+        if internal and public and main_mr_url.startswith(internal):
+            main_mr_url = public + main_mr_url[len(internal):]
+
+        with _db("control") as conn:
+            conn.execute(
+                "UPDATE requirement_subtasks SET main_mr_iid = %s, main_mr_url = %s, status = 'main_mr_open', updated_at = now() WHERE id = %s",
+                (main_mr_iid, main_mr_url, str(sub["id"])),
+            )
+        batch_items.append({
+            "subtask_id": str(sub["id"]),
+            "project_id": int(sub["project_id"]),
+            "project_label": sub["project_label"],
+            "deploy_order": int(sub["deploy_order"]),
+            "main_mr_iid": main_mr_iid,
+            "main_mr_url": main_mr_url,
+            "merged": False,
+        })
+        reviewer_mentions.extend(_project_people_mentions(cfg, "reviewer"))
+
+    batch_id = str(uuid4())
+    with _db("control") as conn:
+        conn.execute(
+            "UPDATE requirement_defects SET status = 'closed', updated_at = now() WHERE requirement_id = %s AND status = 'resolved'",
+            (req_id,),
+        )
+        conn.execute(
+            "UPDATE requirements SET status = 'release_pending', qa_signoff = %s, updated_at = now() WHERE id = %s",
+            (Jsonb(signoff_obj), req_id),
+        )
+        conn.execute(
+            "INSERT INTO release_batches (id, requirement_id, status, ordered_subtasks) VALUES (%s, %s, 'pending_approvals', %s)",
+            (batch_id, req_id, Jsonb(batch_items)),
+        )
+        conn.execute(
+            "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(0,%s,%s,'v2.requirement.qa_pass','ok',%s)",
+            (actor_name, int(subs[0]["project_id"]) if subs else 1, Jsonb({"requirement_id": req_id, "batch_id": batch_id, "mrs": batch_items})),
+        )
+
+    mr_summary = "\n".join(f"- {b['project_label']} (顺位 {b['deploy_order']}): !{b['main_mr_iid']} {b['main_mr_url']}" for b in batch_items)
+    _feishu_notify(
+        req.get("source_chat_id") or "",
+        f"✅ [FDE {req['code']}] 整平台测试验收通过！已自动生成干净分支 → `main` 正式发布 MR：\n"
+        f"{mr_summary}\n"
+        f"请各仓代码审核人（Maintainer）登录 FDE 需求协同看板完成终审并合入 `main`。",
+        mentions=reviewer_mentions,
+    )
+    return get_requirement_detail(req_id)
+
+
+def maintainer_merge_main(
+    subtask_id: str,
+    *,
+    gl_token: str,
+    gl_user: dict[str, Any],
+    comment: str = "",
+    trigger_prod_jenkins: bool = False,
+) -> dict[str, Any]:
+    """Maintainer (40+) performs final review and merges clean `fde/req-... -> main`."""
+    with _db("console") as conn:
+        row = conn.execute(
+            """
+            SELECT s.*, r.code AS req_code, r.title AS req_title, r.source_chat_id,
+                   p.gitlab_project_id, p.label AS project_label, rev.config AS project_config
+            FROM requirement_subtasks s
+            JOIN requirements r ON r.id = s.requirement_id
+            JOIN projects p ON p.id = s.project_id
+            LEFT JOIN project_config_heads h ON h.project_id = p.id
+            LEFT JOIN project_config_revisions rev ON rev.project_id = p.id AND rev.version = h.version
+            WHERE s.id = %s
+            """,
+            (subtask_id,),
+        ).fetchone()
+    if not row:
+        raise ValueError("子任务不存在")
+    gpid = int(row["gitlab_project_id"])
+    if not gl_user.get("is_admin"):
+        m_st, member = _gitlab_api("GET", f"/api/v4/projects/{gpid}/members/all/{gl_user['id']}", token=gl_token, use_bearer=True)
+        if m_st != 200 or int((member or {}).get("access_level") or 0) < 40:
+            raise PermissionError(f"您的 GitLab 账号 ({gl_user['username']}) 在该项目缺少 Maintainer (40+) 权限，不可合入 main")
+
+    mr_iid = row.get("main_mr_iid")
+    if not mr_iid:
+        raise RuntimeError("该子仓尚未生成指向 main 的正式发布 MR，请先完成整平台 QA 验收")
+
+    st_mr, mr = _gitlab_api("GET", f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}", token=gl_token, use_bearer=True)
+    if st_mr != 200 or not isinstance(mr, dict):
+        raise RuntimeError(f"读取 main 发布 MR !{mr_iid} 失败 (HTTP {st_mr})")
+    if mr.get("has_conflicts"):
+        raise RuntimeError("检测到 main 分支已前进并与本分支存在合并冲突，请先让代码负责人 Rebase 冲突并重跑沙盒测试后再合入")
+
+    if mr.get("state") == "opened":
+        note = f"🏁 **[FDE 终审批准并合入 main]** 审核人：`@{gl_user['username']}`"
+        if comment.strip():
+            note += f"\n\n{comment.strip()}"
+        _gitlab_api("POST", f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}/notes", token=gl_token, use_bearer=True, payload={"body": note})
+        m_st, m_resp = _gitlab_api(
+            "PUT",
+            f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}/merge",
+            token=gl_token,
+            use_bearer=True,
+            payload={"should_remove_source_branch": False},
+        )
+        if m_st not in (200, 201):
+            msg = m_resp.get("message") if isinstance(m_resp, dict) else str(m_resp)
+            raise RuntimeError(f"合入 main 失败 (HTTP {m_st}): {msg}")
+    elif mr.get("state") != "merged":
+        raise RuntimeError(f"main 发布 MR !{mr_iid} 当前状态为 {mr.get('state')}，无法合入")
+
+    jenkins_result = None
+    if trigger_prod_jenkins:
+        cfg = row.get("project_config") or {}
+        prod_job = str(cfg.get("prod_jenkins_job") or "").strip()
+        if prod_job:
+            jenkins_result = _trigger_jenkins_job(prod_job, {"BRANCH": "main", "REQ_CODE": str(row["req_code"])})
+
+    req_id = str(row["requirement_id"])
+    all_released = False
+    with _db("control") as conn:
+        conn.execute(
+            "UPDATE requirement_subtasks SET status = 'merged_to_main', updated_at = now() WHERE id = %s",
+            (subtask_id,),
+        )
+        subs = conn.execute("SELECT status FROM requirement_subtasks WHERE requirement_id = %s", (req_id,)).fetchall()
+        if subs and all(s["status"] == "merged_to_main" for s in subs):
+            conn.execute("UPDATE requirements SET status = 'released', updated_at = now() WHERE id = %s", (req_id,))
+            conn.execute("UPDATE release_batches SET status = 'released', updated_at = now() WHERE requirement_id = %s", (req_id,))
+            all_released = True
+        conn.execute(
+            "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(%s,%s,%s,'v2.subtask.merge_main','ok',%s)",
+            (
+                int(gl_user["id"]),
+                str(gl_user["username"]),
+                int(row["project_id"]),
+                Jsonb({"subtask_id": subtask_id, "main_mr_iid": mr_iid, "prod_jenkins": jenkins_result}),
+            ),
+        )
+
+    if all_released:
+        _feishu_notify(
+            row.get("source_chat_id") or "",
+            f"🎉 [FDE {row['req_code']}] 全部关联仓库已完成终审并合入 `main` 正式基线！\n"
+            f"- 需求：{row['req_title']}\n"
+            f"- 最终合入审核人：`@{gl_user['username']}`",
+        )
+    return get_requirement_detail(req_id)
+
+
+def maintainer_reject_main(subtask_id: str, *, gl_token: str, gl_user: dict[str, Any], comment: str) -> dict[str, Any]:
+    if not comment.strip():
+        raise ValueError("终审驳回时请填写具体驳回原因")
+    with _db("console") as conn:
+        row = conn.execute(
+            "SELECT s.*, p.gitlab_project_id FROM requirement_subtasks s JOIN projects p ON p.id = s.project_id WHERE s.id = %s",
+            (subtask_id,),
+        ).fetchone()
+    if not row:
+        raise ValueError("子任务不存在")
+    gpid = int(row["gitlab_project_id"])
+    if not gl_user.get("is_admin"):
+        m_st, member = _gitlab_api("GET", f"/api/v4/projects/{gpid}/members/all/{gl_user['id']}", token=gl_token, use_bearer=True)
+        if m_st != 200 or int((member or {}).get("access_level") or 0) < 40:
+            raise PermissionError(f"您的 GitLab 账号 ({gl_user['username']}) 在该项目缺少 Maintainer (40+) 权限")
+    if row.get("main_mr_iid"):
+        _gitlab_api(
+            "POST",
+            f"/api/v4/projects/{gpid}/merge_requests/{int(row['main_mr_iid'])}/notes",
+            token=gl_token,
+            use_bearer=True,
+            payload={"body": f"❌ **[FDE Maintainer 终审驳回]** 审核人：`@{gl_user['username']}`\n\n原因：{comment.strip()}"},
+        )
+        _gitlab_api(
+            "PUT",
+            f"/api/v4/projects/{gpid}/merge_requests/{int(row['main_mr_iid'])}",
+            token=gl_token,
+            use_bearer=True,
+            payload={"state_event": "close"},
+        )
+    req_id = str(row["requirement_id"])
+    with _db("control") as conn:
+        conn.execute(
+            "UPDATE requirement_subtasks SET execution_owner = 'ai', status = 'ai_working', main_mr_iid = NULL, main_mr_url = '', last_error = '', updated_at = now() WHERE id = %s",
+            (subtask_id,),
+        )
+        conn.execute("UPDATE requirements SET status = 'in_dev', updated_at = now() WHERE id = %s", (req_id,))
+    launch_subtask_ai_async(
+        subtask_id,
+        trigger_type="maintainer_reject",
+        actor_name=str(gl_user["username"]),
+        feedback_text=comment.strip(),
+    )
+    return get_requirement_detail(req_id)
+
+
+def list_requirements(status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    clauses = []
+    params: list[Any] = []
+    if status:
+        clauses.append("r.status = %s")
+        params.append(status)
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(int(limit))
+    with _db("console") as conn:
+        reqs = conn.execute(
+            f"""
+            SELECT r.*,
+                   (SELECT count(*) FROM requirement_subtasks s WHERE s.requirement_id = r.id) AS subtask_count,
+                   (SELECT count(*) FROM requirement_subtasks s WHERE s.requirement_id = r.id AND s.status IN ('merged_to_dev','main_mr_open','merged_to_main')) AS dev_merged_count,
+                   (SELECT count(*) FROM requirement_subtasks s WHERE s.requirement_id = r.id AND s.status = 'merged_to_main') AS main_merged_count,
+                   (SELECT count(*) FROM requirement_defects d WHERE d.requirement_id = r.id AND d.status IN ('open','fixing')) AS open_defect_count
+            FROM requirements r
+            {where_sql}
+            ORDER BY r.updated_at DESC
+            LIMIT %s
+            """,
+            tuple(params),
+        ).fetchall()
+    return [dict(r) for r in reqs]
+
+
+def get_requirement_detail(req_id: str, *, gl_user: dict[str, Any] | None = None, gl_token: str | None = None) -> dict[str, Any]:
+    with _db("console") as conn:
+        req = conn.execute("SELECT * FROM requirements WHERE id = %s", (req_id,)).fetchone()
+        if not req:
+            raise ValueError("需求单不存在")
+        subs = conn.execute(
+            """
+            SELECT s.*, p.gitlab_project_id, p.path AS project_path, p.label AS project_label,
+                   rev.config AS project_config
+            FROM requirement_subtasks s
+            JOIN projects p ON p.id = s.project_id
+            LEFT JOIN project_config_heads h ON h.project_id = p.id
+            LEFT JOIN project_config_revisions rev ON rev.project_id = p.id AND rev.version = h.version
+            WHERE s.requirement_id = %s
+            ORDER BY s.deploy_order ASC, s.project_id ASC
+            """,
+            (req_id,),
+        ).fetchall()
+        sub_ids = [str(s["id"]) for s in subs]
+        iters = conn.execute(
+            "SELECT * FROM requirement_iterations WHERE subtask_id = ANY(%s) ORDER BY round_no DESC, id DESC",
+            (sub_ids,),
+        ).fetchall() if sub_ids else []
+        defects = conn.execute(
+            "SELECT * FROM requirement_defects WHERE requirement_id = %s ORDER BY created_at DESC",
+            (req_id,),
+        ).fetchall()
+        batches = conn.execute(
+            "SELECT * FROM release_batches WHERE requirement_id = %s ORDER BY created_at DESC LIMIT 3",
+            (req_id,),
+        ).fetchall()
+
+    settings = _load_settings()
+    gl_public = str(settings.get("gitlab_public_url") or "").rstrip("/")
+
+    iters_by_sub: dict[str, list[dict[str, Any]]] = {}
+    for it in iters:
+        iters_by_sub.setdefault(str(it["subtask_id"]), []).append(dict(it))
+
+    enriched_subs = []
+    for raw_s in subs:
+        s = dict(raw_s)
+        gpid = int(s["gitlab_project_id"])
+        cfg = s.pop("project_config", None) or {}
+        default_branch = str(cfg.get("default_branch") or "main")
+        branch_name = str(s["branch_name"])
+        enc_b = urllib.parse.quote(branch_name, safe="")
+
+        # Live GitLab branch inspection: cumulative diff vs main + commit timeline + human drift detection
+        live_head = None
+        human_drift = None
+        diffs: list[dict[str, Any]] = []
+        commits: list[dict[str, Any]] = []
+        st_b, b_data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/{enc_b}")
+        if st_b == 200 and isinstance(b_data, dict):
+            c_obj = b_data.get("commit") or {}
+            live_head = str(c_obj.get("id") or "")
+            if live_head and s.get("current_head_sha") and live_head != s["current_head_sha"]:
+                human_drift = {
+                    "live_sha": live_head,
+                    "recorded_sha": s["current_head_sha"],
+                    "author_name": c_obj.get("author_name") or "",
+                    "commit_title": c_obj.get("title") or "",
+                    "committed_date": c_obj.get("committed_date") or "",
+                }
+            st_cmp, cmp_data = _gitlab_api(
+                "GET",
+                f"/api/v4/projects/{gpid}/repository/compare?from={urllib.parse.quote(default_branch, safe='')}&to={enc_b}",
+            )
+            if st_cmp == 200 and isinstance(cmp_data, dict):
+                diffs = [
+                    {
+                        "old_path": d.get("old_path"),
+                        "new_path": d.get("new_path"),
+                        "new_file": bool(d.get("new_file")),
+                        "deleted_file": bool(d.get("deleted_file")),
+                        "diff": str(d.get("diff") or "")[:16000],
+                    }
+                    for d in (cmp_data.get("diffs") or [])[:30]
+                    if isinstance(d, dict)
+                ]
+                for c in (cmp_data.get("commits") or [])[:30]:
+                    if isinstance(c, dict):
+                        aname = str(c.get("author_name") or "")
+                        commits.append({
+                            "id": str(c.get("id") or ""),
+                            "short_id": str(c.get("short_id") or str(c.get("id") or "")[:8]),
+                            "title": str(c.get("title") or ""),
+                            "author_name": aname,
+                            "is_ai": aname.lower().startswith("fde"),
+                            "created_at": c.get("created_at") or "",
+                        })
+
+        # Compute current user's live GitLab access level on this repo
+        user_level = 0
+        if gl_user and gl_token:
+            if gl_user.get("is_admin"):
+                user_level = 50
+            else:
+                m_st, member = _gitlab_api("GET", f"/api/v4/projects/{gpid}/members/all/{gl_user['id']}", token=gl_token, use_bearer=True)
+                if m_st == 200 and isinstance(member, dict):
+                    user_level = int(member.get("access_level") or 0)
+
+        s["live_head_sha"] = live_head or s.get("current_head_sha") or ""
+        s["human_drift"] = human_drift
+        s["diffs"] = diffs
+        s["commits"] = commits
+        s["iterations"] = iters_by_sub.get(str(s["id"]), [])
+        s["clone_url_http"] = f"{gl_public}/{s['project_path']}.git" if gl_public else ""
+        s["takeover_commands"] = (
+            f"git fetch origin\n"
+            f"git checkout -B {branch_name} origin/{branch_name}\n"
+            f"# 修改代码并自测后提交推送：\n"
+            f"git add . && git commit -m \"fix({req['code']}): 人工调整\" && git push origin {branch_name}"
+        )
+        s["user_permissions"] = {
+            "access_level": user_level,
+            "can_owner_review": user_level >= 30,
+            "can_takeover": user_level >= 30,
+            "can_maintainer_merge": user_level >= 40,
+        }
+        s["test_jenkins_job"] = str(cfg.get("test_jenkins_job") or "")
+        s["prod_jenkins_job"] = str(cfg.get("prod_jenkins_job") or "")
+        enriched_subs.append(s)
+
+    return {
+        "requirement": dict(req),
+        "subtasks": enriched_subs,
+        "defects": [dict(d) for d in defects],
+        "release_batches": [dict(b) for b in batches],
+        "require_contract_approval": bool(settings.get("require_contract_approval", False)),
+        "zentao_enabled": bool(settings.get("zentao_enabled", False)),
+    }

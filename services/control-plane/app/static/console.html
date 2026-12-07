@@ -38,7 +38,12 @@
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
             <span class="nav-label">工作台概览</span>
           </button>
-          <button class="nav-item" data-tab="tab-tasks" data-title="多项目任务与代码 Diff">
+          <button class="nav-item" data-tab="tab-requirements" data-title="多仓需求协同看板 (v2)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><line x1="8.5" y1="7.5" x2="10.5" y2="15.5"/><line x1="15.5" y1="7.5" x2="13.5" y2="15.5"/></svg>
+            <span class="nav-label">需求协同看板</span>
+            <span id="nav-reqs-count" class="nav-badge num">0</span>
+          </button>
+          <button class="nav-item" data-tab="tab-tasks" data-title="多项目任务与代码 Diff" data-non-qa="true">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
             <span class="nav-label">任务与代码 Diff</span>
             <span id="nav-tasks-count" class="nav-badge num">0</span>
@@ -97,7 +102,8 @@
           <span id="health-pill" class="pill pill-info">状态加载中...</span>
           <button id="btn-gitlab-identity" class="btn btn-outline btn-sm" type="button" title="绑定本人的 GitLab OAuth 审核身份">关联 GitLab 身份</button>
           <button id="btn-refresh-all" class="btn btn-outline btn-sm" type="button">刷新状态</button>
-          <button id="btn-topbar-new-task" class="btn btn-primary btn-sm" type="button">＋ 发起任务</button>
+          <button id="btn-topbar-new-req" class="btn btn-primary btn-sm" type="button">＋ 发起业务需求</button>
+          <button id="btn-topbar-new-task" class="btn btn-outline btn-sm" type="button" data-non-qa="true">飞书单仓指令</button>
           <div class="user-menu-wrap">
             <button id="btn-user-menu" class="user-trigger" type="button" aria-haspopup="menu" aria-expanded="false">
               <span class="user-avatar">A</span>
@@ -109,7 +115,7 @@
                 <div id="user-dropdown-name" class="user-dropdown-name">管理员 (admin)</div>
                 <div id="user-auth-mode-label" class="user-dropdown-role">会话已验证</div>
               </div>
-              <button id="btn-open-change-pw" class="dropdown-item" type="button" data-admin-only="true">修改管理员密码</button>
+              <button id="btn-open-change-pw" class="dropdown-item" type="button" data-password-user="true">修改登录密码</button>
               <button id="btn-logout" class="dropdown-item danger" type="button">退出登录</button>
             </div>
           </div>
@@ -196,6 +202,49 @@
                 <button id="btn-jump-register" class="btn btn-outline btn-sm" type="button">＋ 接入新项目</button>
               </div>
               <div id="projects-overview-list" class="stack-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 1.5: MULTI-REPO REQUIREMENT COLLABORATION BOARD (v2) -->
+        <section id="tab-requirements" class="tab-panel" hidden>
+          <div class="toolbar">
+            <div class="toolbar-left">
+              <select id="req-status-filter" style="width:190px;">
+                <option value="">全部需求状态</option>
+                <option value="contract_review">待确认接口契约</option>
+                <option value="in_dev">AI 开发 / 代码初审中</option>
+                <option value="ready_for_test_deploy">待部署测试环境</option>
+                <option value="testing">整平台人工测试中</option>
+                <option value="release_pending">待 Maintainer 终审合 main</option>
+                <option value="released">已合入 main 完成</option>
+              </select>
+              <button id="btn-reload-reqs" class="btn btn-outline btn-sm" type="button">刷新需求</button>
+              <span id="reqs-total-badge" class="pill pill-info pill-nodot num">0 个需求</span>
+            </div>
+            <div class="toolbar-right">
+              <button id="btn-open-new-req" class="btn btn-primary btn-sm" type="button">＋ 发起多仓业务需求</button>
+            </div>
+          </div>
+
+          <div class="master-detail">
+            <div class="card">
+              <div class="card-header">
+                <h3>业务需求单队列</h3>
+              </div>
+              <div id="v2-req-list" class="task-items">
+                <div class="empty-state" style="padding:36px 12px;">
+                  <h4>暂无业务需求单</h4>
+                  <p>点击右上角「＋ 发起多仓业务需求」，AI 将自动分析前后端影响范围并生成接口契约。</p>
+                </div>
+              </div>
+            </div>
+
+            <div id="v2-req-detail" class="card">
+              <div class="empty-state">
+                <h4>请从左侧点击任意业务需求单</h4>
+                <p>查看跨仓接口契约、前后端并行分支状态、人机接管记录、累计代码 Diff、测试环境部署、QA 报 Bug 闭环及干净合入 main 终审。</p>
+              </div>
             </div>
           </div>
         </section>
@@ -792,6 +841,39 @@
                   </details>
                 </div>
 
+                <!-- 6. FDE v2 Multi-Repo Workflow & ZenTao Reserved -->
+                <div class="form-section">
+                  <h4 class="form-section-title">6. FDE v2 多仓需求协同与缺陷流设置</h4>
+                  <div class="toggle-row">
+                    <div class="toggle-info">
+                      <strong>开启跨仓接口契约人工确认开关（require_contract_approval）</strong>
+                      <span>开启后，AI 拆解多仓需求并生成前后端接口契约（api_contract）后会先暂停在「待确认契约」状态，待代码负责人审核或微调契约并确认后再启动编码；关闭则自动直接开工。</span>
+                    </div>
+                    <label class="switch">
+                      <input id="toggle-require-contract-approval" type="checkbox">
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                  <div class="form-row-2">
+                    <label class="field-label">单仓最大 AI 自动迭代轮次（防死循环）
+                      <input type="number" name="max_ai_iterations" value="5" min="1" max="15" required>
+                    </label>
+                    <label class="field-label">禅道（ZenTao）服务器地址（Phase 3 预留接口）
+                      <input type="text" name="zentao_url" placeholder="例如 http://192.168.x.x:8088（当前使用内置缺陷流）">
+                    </label>
+                  </div>
+                  <div class="toggle-row">
+                    <div class="toggle-info">
+                      <strong>启用禅道（ZenTao）缺陷双向同步（Phase 3 预留）</strong>
+                      <span>当前默认使用内置测试缺陷流；后续部署内网禅道后可一键开启双向同步与关单门禁。</span>
+                    </div>
+                    <label class="switch">
+                      <input id="toggle-zentao-enabled" type="checkbox">
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+
                 <div style="display:flex;gap:10px;align-items:center;">
                   <button type="submit" class="btn btn-primary">保存全部配置并实时生效</button>
                   <span id="settings-check-status" class="card-sub" role="status"></span>
@@ -799,21 +881,83 @@
               </form>
             </div>
 
-            <div class="card">
-              <div class="card-header">
-                <div>
-                  <h3>自动生成的三角色隔离 SSH 公钥</h3>
-                  <p class="card-sub">分别添加到 GitLab 项目的「设置 → 仓库 → 部署密钥」，实现读写职责严格分离。</p>
+            <div class="stack-form">
+              <div class="card">
+                <div class="card-header">
+                  <div>
+                    <h3>独立测试人员（QA）账号管理</h3>
+                    <p class="card-sub">测试人员使用独立平台账号登录，拥有整平台「部署测试环境 / 提 Bug / 测试通过」权限，无需分配 GitLab 写权限。</p>
+                  </div>
+                  <button id="btn-reload-qa-users" class="btn btn-outline btn-sm" type="button">刷新账号</button>
                 </div>
+                <div id="qa-users-list" style="margin-bottom:14px;"></div>
+                <form id="form-create-qa-user" class="form-section">
+                  <h4 class="form-section-title">新增独立 QA 测试账号</h4>
+                  <div class="form-row-2">
+                    <label class="field-label">登录账号
+                      <input type="text" name="username" required pattern="^[a-zA-Z][a-zA-Z0-9_.-]{2,47}$" placeholder="例如 qa_tester">
+                    </label>
+                    <label class="field-label">显示姓名
+                      <input type="text" name="display_name" required placeholder="例如 测试-王芳">
+                    </label>
+                  </div>
+                  <div class="form-row-2">
+                    <label class="field-label">初始密码（不少于 6 位）
+                      <input type="password" name="password" required minlength="6" maxlength="128" placeholder="请设置 QA 登录密码">
+                    </label>
+                    <label class="field-label">飞书 Open ID（可选，用于合入 dev 后自动 @QA）
+                      <input type="text" name="feishu_open_id" placeholder="ou_...（可选）">
+                    </label>
+                  </div>
+                  <div style="display:flex;justify-content:flex-end;">
+                    <button type="submit" class="btn btn-primary btn-sm">＋ 创建 QA 独立账号</button>
+                  </div>
+                </form>
               </div>
-              <div id="ssh-keys-cards"></div>
-              <pre id="settings-ssh-keys" hidden></pre>
+
+              <div class="card">
+                <div class="card-header">
+                  <div>
+                    <h3>自动生成的三角色隔离 SSH 公钥</h3>
+                    <p class="card-sub">分别添加到 GitLab 项目的「设置 → 仓库 → 部署密钥」，实现读写职责严格分离。</p>
+                  </div>
+                </div>
+                <div id="ssh-keys-cards"></div>
+                <pre id="settings-ssh-keys" hidden></pre>
+              </div>
             </div>
           </div>
         </section>
       </main>
     </div>
   </div>
+
+  <!-- MODAL: CREATE MULTI-REPO BUSINESS REQUIREMENT (v2) -->
+  <dialog id="modal-new-req" class="modal" style="width:620px;">
+    <form id="form-new-req" class="stack-form">
+      <div class="card-header" style="margin-bottom:4px;">
+        <div>
+          <h3>发起多仓业务需求（FDE v2）</h3>
+          <p class="card-sub">按业务需求创建唯一父单；AI 自动拆解前后端子任务并锁定接口契约，绝不污染 main 分支。</p>
+        </div>
+        <button type="button" id="btn-close-new-req" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <label class="field-label">业务需求标题
+        <input type="text" name="title" required maxlength="200" placeholder="例如：反馈系统新增按关键词搜索历史反馈记录功能">
+      </label>
+      <label class="field-label">需求详细说明与验收标准
+        <textarea name="description" rows="5" placeholder="描述业务背景、交互预期、边界条件等（无需区分前后端技术细节，AI 会自动生成接口契约并拆单）"></textarea>
+      </label>
+      <div class="field-label">
+        <span>涉及仓库范围 <span class="hint">（不勾选则由 AI 自动分析判断单仓还是前后端联动）</span></span>
+        <div id="req-project-checkboxes" style="display:flex;flex-wrap:wrap;gap:10px;padding:8px 10px;background:var(--bg-subtle);border:1px solid var(--border-card);border-radius:8px;"></div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" id="btn-cancel-new-req" class="btn btn-outline">取消</button>
+        <button type="submit" id="btn-submit-new-req" class="btn btn-primary">创建需求并启动 AI 规划</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- MODAL: CREATE TASK / GENERATE FEISHU COMMAND -->
   <dialog id="modal-new-task" class="modal">

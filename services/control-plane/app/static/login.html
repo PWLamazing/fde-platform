@@ -327,7 +327,7 @@
 
     <main class="login-panel">
       <h2>登录 FDE 研发协同平台</h2>
-      <p class="login-sub">研发与审核人可直接使用 GitLab 账号免密登录；系统管理员请使用管理员密码登录</p>
+      <p class="login-sub">研发与审核人使用 GitLab 一键登录；测试人员（QA）与系统管理员使用独立平台账号密码登录</p>
 
       <div id="err-box" class="err-box" role="alert"></div>
 
@@ -342,23 +342,23 @@
         </a>
       </div>
 
-      <div id="login-divider" class="login-divider" hidden>或使用平台管理员账号登录</div>
+      <div id="login-divider" class="login-divider" hidden>或使用测试人员（QA）/ 管理员独立账号登录</div>
 
       <form id="login-form">
         <div class="field">
-          <label for="username">管理员账号</label>
+          <label for="username">平台账号（管理员 / 测试人员 QA）</label>
           <div class="input-wrap">
-            <input id="username" name="username" type="text" value="admin" autocomplete="username" required>
+            <input id="username" name="username" type="text" placeholder="例如：admin 或测试人员账号（如 qa_tester）" value="" autocomplete="username" required>
           </div>
         </div>
         <div class="field">
-          <label for="password">管理员密码</label>
+          <label for="password">登录密码</label>
           <div class="input-wrap">
-            <input id="password" name="password" type="password" placeholder="请输入初始或自定义管理员密码" autocomplete="current-password" required autofocus>
+            <input id="password" name="password" type="password" placeholder="请输入平台密码" autocomplete="current-password" required autofocus>
             <button type="button" id="toggle-pw" class="toggle-pw">显示</button>
           </div>
         </div>
-        <button type="submit" id="btn-submit" class="btn-submit">登录总控台</button>
+        <button type="submit" id="btn-submit" class="btn-submit">登录 FDE 平台</button>
       </form>
 
       <div class="hint-card">
@@ -380,7 +380,7 @@
       try {
         const st = await fetch('/api/product/auth/status').then(r => r.json());
         if (st.authenticated) {
-          window.location.replace(st.role === 'member' ? '/#tab-tasks' : '/');
+          window.location.replace(st.role === 'qa' ? '/#tab-requirements' : (st.role === 'member' ? '/#tab-requirements' : '/'));
           return;
         }
         if (st.oauth_configured) {
@@ -418,7 +418,7 @@
           if (!resp.ok) {
             throw new Error(data.detail || '登录失败，请检查密码');
           }
-          window.location.replace('/');
+          window.location.replace(data.role === 'qa' ? '/#tab-requirements' : '/');
         } catch (err) {
           errBox.textContent = err.message;
           errBox.classList.add('show');

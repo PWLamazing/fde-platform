@@ -1306,3 +1306,124 @@ details.dev-drawer summary {
   .main-area { margin-left: 0 !important; }
   .kpi-grid, .kpi-grid-3, .onboarding-steps, .form-row-2, .form-row-3 { grid-template-columns: 1fr; }
 }
+
+
+/* ---------------- FDE v2 Multi-Repo Requirement Board ---------------- */
+.v2-stepper {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 6px;
+  margin-bottom: 16px;
+}
+.v2-step {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-card);
+  background: var(--bg-subtle);
+  font-size: 12px;
+  color: var(--ink-muted);
+  text-align: center;
+  font-weight: 500;
+}
+.v2-step.done {
+  background: #e8fff0;
+  border-color: #b7eb8f;
+  color: #137333;
+}
+.v2-step.active {
+  background: #ebf1ff;
+  border-color: var(--lark-blue);
+  color: var(--lark-blue);
+  font-weight: 700;
+}
+.v2-subtabs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border-card);
+  padding-bottom: 10px;
+  margin-bottom: 14px;
+}
+.v2-subtab {
+  border: 1px solid var(--border-line);
+  background: #fff;
+  border-radius: 8px;
+  padding: 7px 12px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-secondary);
+}
+.v2-subtab.active {
+  border-color: var(--lark-blue);
+  background: #ebf1ff;
+  color: var(--lark-blue);
+}
+.v2-alert-banner {
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid #ffd591;
+  background: #fffbe6;
+  color: #874d00;
+  font-size: 12.5px;
+  margin-bottom: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.v2-alert-banner.err {
+  border-color: #ffa39e;
+  background: #fff1f0;
+  color: #a8071a;
+}
+.v2-alert-banner.ok {
+  border-color: #b7eb8f;
+  background: #f6ffed;
+  color: #135200;
+}
+.v2-panel {
+  border: 1px solid var(--border-card);
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: #fff;
+  margin-bottom: 14px;
+}
+.v2-commit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  font-size: 12.5px;
+  margin-bottom: 6px;
+}
+.v2-defect-item {
+  border: 1px solid var(--border-card);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: #fff;
+  margin-bottom: 8px;
+}
+.qa-user-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-card);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+@media (max-width: 960px) {
+  .v2-stepper { grid-template-columns: repeat(3, 1fr); }
+}

@@ -104,6 +104,7 @@ const state = {
   managedProduct: false,
   role: 'admin',
   isAdmin: true,
+  isQa: false,
   authMode: '',
   projects: [],
   tasksData: null,
@@ -115,6 +116,10 @@ const state = {
   gitlabOAuth: { oauth_configured: false, connected: false, user: null, callback_url: '' },
   matrixModules: [],
   matrixMembers: [],
+  reqsItems: [],
+  selectedReqId: null,
+  selectedSubtaskId: null,
+  reqPollTimer: null,
 };
 
 const ADMIN_ONLY_TABS = new Set(['tab-pipeline', 'tab-register', 'tab-audit', 'tab-settings']);
@@ -197,7 +202,10 @@ function createChipEditor(containerId, hiddenInput, placeholder) {
 // ---------------- Navigation & Sidebar ----------------
 function switchTab(tabId) {
   if (!state.isAdmin && ADMIN_ONLY_TABS.has(tabId)) {
-    tabId = 'tab-tasks';
+    tabId = 'tab-requirements';
+  }
+  if (state.isQa && tabId === 'tab-tasks') {
+    tabId = 'tab-requirements';
   }
   document.querySelectorAll('.nav-item').forEach(btn => {
     const active = btn.dataset.tab === tabId;
@@ -211,13 +219,21 @@ function switchTab(tabId) {
     panel.hidden = !show;
     panel.classList.toggle('active', show);
   });
+  if (tabId !== 'tab-requirements' && state.reqPollTimer) {
+    clearTimeout(state.reqPollTimer);
+    state.reqPollTimer = null;
+  }
   if (tabId === 'tab-overview') loadOverview();
+  if (tabId === 'tab-requirements') loadRequirements();
   if (tabId === 'tab-tasks') loadTasks();
   if (tabId === 'tab-pipeline' && state.isAdmin) populatePipelineTaskPicker();
   if (tabId === 'tab-register' && state.isAdmin) loadProjectModules();
   if (tabId === 'tab-knowledge') loadKnowledgeAndBindings();
   if (tabId === 'tab-audit' && state.isAdmin) loadAudit();
-  if (tabId === 'tab-settings' && state.isAdmin) loadSettings();
+  if (tabId === 'tab-settings' && state.isAdmin) {
+    loadSettings();
+    loadQaUsers();
+  }
 }
 
 document.querySelectorAll('.nav-item').forEach(btn => {
@@ -301,6 +317,12 @@ function applyRoleVisibility() {
   document.querySelectorAll('[data-admin-only="true"]').forEach(el => {
     el.hidden = !state.isAdmin;
   });
+  document.querySelectorAll('[data-non-qa="true"]').forEach(el => {
+    el.hidden = state.isQa;
+  });
+  document.querySelectorAll('[data-password-user="true"]').forEach(el => {
+    el.hidden = !(state.isAdmin || state.isQa);
+  });
   const jumpReg = $('btn-jump-register');
   if (jumpReg) jumpReg.hidden = !state.isAdmin;
   const glBtn = $('btn-gitlab-identity');
@@ -312,31 +334,40 @@ async function loadAuthStatus() {
     const auth = await apiGet('/api/product/auth/status');
     state.role = auth.role || (auth.is_admin === false ? 'member' : 'admin');
     state.isAdmin = state.role === 'admin';
+    state.isQa = state.role === 'qa';
     state.authMode = auth.auth_mode || '';
     const displayName = state.isAdmin
       ? (auth.username || 'admin')
-      : `@${auth.username || 'member'}`;
+      : state.isQa
+        ? `QA: ${auth.display_name || auth.username}`
+        : `@${auth.username || 'member'}`;
     $('user-display-name').textContent = displayName;
     const avatar = document.querySelector('#btn-user-menu .user-avatar');
     if (avatar) {
-      avatar.textContent = (auth.username || 'A').charAt(0).toUpperCase();
+      avatar.textContent = state.isQa ? 'Q' : (auth.username || 'A').charAt(0).toUpperCase();
     }
     const ddName = $('user-dropdown-name');
     if (ddName) {
       ddName.textContent = state.isAdmin
         ? `管理员 (${auth.username || 'admin'})`
-        : `${auth.display_name || auth.username} (@${auth.username})`;
+        : state.isQa
+          ? `测试人员 ${auth.display_name || auth.username} (${auth.username})`
+          : `${auth.display_name || auth.username} (@${auth.username})`;
     }
     $('user-auth-mode-label').textContent = !auth.managed_product
       ? '本地联调模式'
       : state.isAdmin
         ? (auth.auth_mode === 'cookie' ? '系统管理员 · 完整管理权限' : '系统管理员 · 凭据已验证')
-        : 'GitLab 成员 · 代码评审与审批权限';
+        : state.isQa
+          ? '独立测试人员 · 整平台验证与提 Bug 权限'
+          : 'GitLab 成员 · 代码评审与审批权限';
     $('runtime-mode-chip').textContent = !auth.managed_product
       ? '本地联调模式'
       : state.isAdmin
         ? 'Docker 独立产品模式 · 管理员'
-        : '研发 / 审核协同工作台';
+        : state.isQa
+          ? 'QA 整平台测试工作台'
+          : '研发 / 审核协同工作台';
     $('btn-logout').hidden = !auth.managed_product;
     applyRoleVisibility();
   } catch (_) {}
@@ -1876,6 +1907,12 @@ async function loadSettings() {
     if ($('toggle-ai-semantic-routing')) {
       $('toggle-ai-semantic-routing').checked = d.settings?.ai_semantic_routing_enabled !== false;
     }
+    if ($('toggle-require-contract-approval')) {
+      $('toggle-require-contract-approval').checked = Boolean(d.settings?.require_contract_approval);
+    }
+    if ($('toggle-zentao-enabled')) {
+      $('toggle-zentao-enabled').checked = Boolean(d.settings?.zentao_enabled);
+    }
 
     const sr = d.structured_runtime || {};
     $('toggle-feishu-intake').checked = Boolean(sr.feishu_intake_enabled);
@@ -1904,6 +1941,15 @@ $('settings-form').addEventListener('submit', async e => {
   }
   if ($('toggle-ai-semantic-routing')) {
     payload.ai_semantic_routing_enabled = $('toggle-ai-semantic-routing').checked;
+  }
+  if ($('toggle-require-contract-approval')) {
+    payload.require_contract_approval = $('toggle-require-contract-approval').checked;
+  }
+  if ($('toggle-zentao-enabled')) {
+    payload.zentao_enabled = $('toggle-zentao-enabled').checked;
+  }
+  if (payload.max_ai_iterations !== undefined) {
+    payload.max_ai_iterations = Number(payload.max_ai_iterations || 5);
   }
 
   if (state.managedProduct) {
@@ -1992,7 +2038,9 @@ state.chipEditors.users = createChipEditor('users-chip-editor', $('settings-form
 
 (async function boot() {
   await loadAuthStatus();
-  await loadGitlabOAuthStatus();
+  if (!state.isQa) {
+    await loadGitlabOAuthStatus();
+  }
   const params = new URLSearchParams(window.location.search);
   if (params.get('gitlab_connected') === '1') {
     const who = state.gitlabOAuth.user ? `@${state.gitlabOAuth.user.username}` : '';
@@ -2012,8 +2060,714 @@ state.chipEditors.users = createChipEditor('users-chip-editor', $('settings-form
     switchTab(hashTab);
   } else if (!state.isAdmin) {
     await loadOverview();
-    switchTab('tab-tasks');
+    switchTab('tab-requirements');
   } else {
     loadOverview();
+    loadRequirementsCountBadge();
   }
 })();
+
+
+// ======================== FDE v2: Multi-Repo Requirement Board & Independent QA Users ========================
+const REQ_STATUS_META = {
+  draft: { label: '草稿', cls: 'pill-info', step: 0 },
+  planning: { label: 'AI 跨仓规划中', cls: 'pill-info', step: 0 },
+  contract_review: { label: '待确认接口契约', cls: 'pill-warn', step: 1 },
+  in_dev: { label: 'AI 开发 / 负责人初审', cls: 'pill-info', step: 2 },
+  ready_for_test_deploy: { label: '已齐合 dev · 待发测试', cls: 'pill-warn', step: 3 },
+  testing: { label: '整平台人工测试中', cls: 'pill-warn', step: 3 },
+  qa_passed: { label: 'QA 已验收', cls: 'pill-ok', step: 4 },
+  release_pending: { label: '待 Maintainer 终审合 main', cls: 'pill-warn', step: 4 },
+  released: { label: '已合入 main 完成', cls: 'pill-ok', step: 5 },
+  cancelled: { label: '已取消', cls: 'pill-err', step: 0 },
+};
+
+const SUBTASK_STATUS_META = {
+  queued: { label: '等待契约确认', cls: 'pill-info' },
+  ai_working: { label: '🤖 AI 编码与单测中...', cls: 'pill-info' },
+  owner_review: { label: '待负责人初审合 dev', cls: 'pill-warn' },
+  manual_takeover: { label: '🧑‍💻 人工接管修改中', cls: 'pill-warn' },
+  merged_to_dev: { label: '✅ 已合入 dev (分支保留)', cls: 'pill-ok' },
+  main_mr_open: { label: '待 Maintainer 终审合 main', cls: 'pill-warn' },
+  merged_to_main: { label: '🏁 已合入 main', cls: 'pill-ok' },
+  failed: { label: '执行异常 / 需介入', cls: 'pill-err' },
+  cancelled: { label: '已取消', cls: 'pill-err' },
+};
+
+function renderPill(meta, fallback) {
+  const m = meta || { label: fallback || '-', cls: 'pill-info' };
+  return `<span class="pill ${m.cls} pill-nodot">${esc(m.label)}</span>`;
+}
+
+async function loadRequirementsCountBadge() {
+  try {
+    const d = await apiGet('/api/product/requirements?limit=50');
+    const items = d.items || [];
+    if ($('nav-reqs-count')) $('nav-reqs-count').textContent = String(items.length);
+  } catch (_) {}
+}
+
+async function loadRequirements() {
+  try {
+    const st = $('req-status-filter') ? $('req-status-filter').value : '';
+    const q = st ? `?status=${encodeURIComponent(st)}` : '';
+    const d = await apiGet('/api/product/requirements' + q);
+    state.reqsItems = d.items || [];
+    if ($('nav-reqs-count')) $('nav-reqs-count').textContent = String(state.reqsItems.length);
+    if ($('reqs-total-badge')) $('reqs-total-badge').textContent = `${state.reqsItems.length} 个需求`;
+
+    const list = $('v2-req-list');
+    if (!state.reqsItems.length) {
+      list.innerHTML = `<div class="empty-state" style="padding:36px 12px;">
+        <h4>暂无业务需求单</h4>
+        <p>点击右上角「＋ 发起多仓业务需求」，体验 AI 跨仓拆单、接口契约锁定与人机接力全流程。</p>
+      </div>`;
+      return;
+    }
+
+    list.innerHTML = '';
+    for (const r of state.reqsItems) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'task-item' + (state.selectedReqId === r.id ? ' active' : '');
+      const bugTag = Number(r.open_defect_count || 0) > 0
+        ? `<span class="pill pill-err pill-nodot">🐞 ${esc(r.open_defect_count)} Bug</span>`
+        : '';
+      btn.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;">
+          <span class="mono" style="font-size:12px;font-weight:700;color:var(--lark-blue);">${esc(r.code)}</span>
+          ${renderPill(REQ_STATUS_META[r.status], r.status)}
+        </div>
+        <h4>${esc(r.title)}</h4>
+        <div class="task-item-sub">
+          <span>dev ${esc(r.dev_merged_count || 0)}/${esc(r.subtask_count || 0)} · main ${esc(r.main_merged_count || 0)}/${esc(r.subtask_count || 0)}</span>
+          ${bugTag || `<span>${esc(String(r.updated_at || '').slice(5, 16))}</span>`}
+        </div>
+      `;
+      btn.onclick = () => selectRequirement(r.id);
+      list.appendChild(btn);
+    }
+
+    if (state.selectedReqId && state.reqsItems.some(x => x.id === state.selectedReqId)) {
+      selectRequirement(state.selectedReqId, true);
+    } else if (!state.selectedReqId && state.reqsItems.length) {
+      selectRequirement(state.reqsItems[0].id);
+    }
+  } catch (e) {
+    showToast('加载需求列表失败: ' + e.message, true);
+  }
+}
+
+async function selectRequirement(reqId, silent = false) {
+  state.selectedReqId = reqId;
+  if (state.reqPollTimer) {
+    clearTimeout(state.reqPollTimer);
+    state.reqPollTimer = null;
+  }
+  document.querySelectorAll('#v2-req-list .task-item').forEach((el, idx) => {
+    const item = state.reqsItems[idx];
+    if (item) el.classList.toggle('active', item.id === reqId);
+  });
+  const panel = $('v2-req-detail');
+  if (!silent) {
+    panel.innerHTML = '<div class="empty-state"><h4>正在加载需求详情与实时分支 Diff...</h4></div>';
+  }
+  try {
+    const detail = await apiGet(`/api/product/requirements/${encodeURIComponent(reqId)}`);
+    renderRequirementDetail(detail);
+    const hasWorking = (detail.subtasks || []).some(s => s.status === 'ai_working');
+    if (hasWorking && !$('tab-requirements').hidden && state.selectedReqId === reqId) {
+      state.reqPollTimer = setTimeout(() => selectRequirement(reqId, true), 5000);
+    }
+  } catch (e) {
+    panel.innerHTML = `<div class="empty-state"><h4>加载失败</h4><p>${esc(e.message)}</p></div>`;
+  }
+}
+
+function renderRequirementDetail(detail) {
+  const req = detail.requirement;
+  const subs = detail.subtasks || [];
+  const defects = detail.defects || [];
+  const panel = $('v2-req-detail');
+  const meta = REQ_STATUS_META[req.status] || { label: req.status, cls: 'pill-info', step: 0 };
+
+  if (!state.selectedSubtaskId || !subs.some(s => s.id === state.selectedSubtaskId)) {
+    state.selectedSubtaskId = subs[0]?.id || null;
+  }
+  const activeSub = subs.find(s => s.id === state.selectedSubtaskId) || subs[0] || null;
+
+  const steps = ['1. 跨仓规划', '2. 接口契约确认', '3. AI开发与初审合dev', '4. 测试部署与QA验收', '5. 终审合main', '6. 正式完成'];
+  const stepperHtml = `<div class="v2-stepper">${steps.map((s, idx) => {
+    const cls = idx < meta.step ? 'done' : (idx === meta.step ? 'active' : '');
+    return `<div class="v2-step ${cls}">${esc(s)}</div>`;
+  }).join('')}</div>`;
+
+  // API Contract card
+  const contractJson = JSON.stringify(req.api_contract || {}, null, 2);
+  let contractHtml = '';
+  if (req.status === 'contract_review') {
+    const canApproveContract = !state.isQa;
+    contractHtml = `
+      <div class="v2-panel" style="border-color:#ffd591;background:#fffdf5;">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+          <strong>📜 待确认：前后端锁定接口契约 (api_contract)</strong>
+          <span class="pill pill-warn pill-nodot">契约确认开关已开启 · 等待研发确认开工</span>
+        </div>
+        <p class="card-sub" style="margin-bottom:8px;">请核对或微调下方 JSON 接口契约，确认后前后端 AI Worker 将严格按此契约并行开发。</p>
+        <textarea id="v2-contract-editor" rows="10" style="font-family:monospace;font-size:12px;">${esc(contractJson)}</textarea>
+        ${canApproveContract ? `
+          <div style="display:flex;justify-content:flex-end;margin-top:10px;">
+            <button id="btn-v2-approve-contract" type="button" class="btn btn-primary btn-sm">✓ 锁定接口契约并启动各仓 AI 开发</button>
+          </div>` : `<div class="card-sub" style="margin-top:8px;">请由研发负责人或管理员确认接口契约。</div>`}
+      </div>`;
+  } else {
+    contractHtml = `
+      <details class="v2-panel" style="padding:10px 14px;">
+        <summary style="cursor:pointer;font-weight:600;font-size:13px;">
+          📜 锁定版接口契约 (api_contract) — ${esc((req.api_contract || {}).summary || '已锁定')}
+          <span style="font-weight:400;color:var(--ink-muted);margin-left:8px;">确认人：${esc(req.contract_approved_by || 'auto')}</span>
+        </summary>
+        <pre class="code-box" style="margin-top:10px;max-height:240px;overflow:auto;">${esc(contractJson)}</pre>
+      </details>`;
+  }
+
+  // Multi-repo Subtask Tabs
+  const subtabsHtml = subs.map(s => {
+    const sm = SUBTASK_STATUS_META[s.status] || { label: s.status, cls: 'pill-info' };
+    const driftDot = s.human_drift ? ' 🔔' : '';
+    return `<button type="button" class="v2-subtab ${activeSub && activeSub.id === s.id ? 'active' : ''}" data-subtask-id="${esc(s.id)}">
+      <span>${esc(s.project_label)}</span>
+      <span class="mono" style="font-size:11px;opacity:0.75;">顺位${esc(s.deploy_order)}</span>
+      ${renderPill(sm, s.status)}${driftDot}
+    </button>`;
+  }).join('');
+
+  // Active Subtask Body
+  let subtaskHtml = '';
+  if (activeSub) {
+    const perms = activeSub.user_permissions || {};
+    const ownerTag = activeSub.execution_owner === 'human'
+      ? `<span class="pill pill-warn pill-nodot">🧑‍💻 人工接管 (${esc(activeSub.takeover_by || '研发')})</span>`
+      : `<span class="pill pill-info pill-nodot">🤖 AI 执行中/待命 (第 ${esc(activeSub.iteration_count)}/${esc(activeSub.max_iterations)} 轮)</span>`;
+
+    const driftHtml = activeSub.human_drift ? `
+      <div class="v2-alert-banner">
+        <div>
+          <strong>🔔 检测到人工新提交（自动漂移保护已触发）</strong><br>
+          分支 <code class="mono">${esc(activeSub.branch_name)}</code> 上存在 <strong>${esc(activeSub.human_drift.author_name)}</strong> 推送的新提交
+          <code class="mono">${esc(activeSub.human_drift.live_sha.slice(0, 8))}</code>：「${esc(activeSub.human_drift.commit_title)}」
+        </div>
+        ${!state.isQa ? `<button id="btn-v2-sync-drift" type="button" class="btn btn-primary btn-sm">🔄 同步提交并重跑沙盒测试</button>` : ''}
+      </div>` : '';
+
+    const errHtml = activeSub.last_error ? `
+      <div class="v2-alert-banner err">
+        <div style="white-space:pre-wrap;"><strong>⚠️ 最近一次执行提示：</strong>${esc(activeSub.last_error)}</div>
+        ${!state.isQa ? `<button id="btn-v2-retry-ai" type="button" class="btn btn-outline btn-sm">🔁 重试 AI 执行</button>` : ''}
+      </div>` : '';
+
+    const workingHtml = activeSub.status === 'ai_working' ? `
+      <div class="v2-alert-banner ok">
+        <div><strong>🤖 AI 正在基于最新分支代码生成本轮补丁并执行隔离单元测试...</strong>（页面每 5 秒自动刷新，完成后将自动推送提交并更新 dev 联调 MR）</div>
+      </div>` : '';
+
+    // Takeover CLI guide when human takeover is active
+    const takeoverGuide = activeSub.execution_owner === 'human' ? `
+      <div class="v2-panel" style="background:#f8faff;border-color:#d6e4ff;">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+          <strong>🧑‍💻 本地接管修改指南（同一分支 ${esc(activeSub.branch_name)}，AI 已暂停锁定）</strong>
+          <button id="btn-v2-copy-cli" type="button" class="btn btn-secondary btn-sm">复制 Git 命令</button>
+        </div>
+        <pre id="v2-takeover-cli" class="code-box" style="margin:0 0 10px;">${esc(activeSub.takeover_commands)}</pre>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="btn-v2-sync-human" type="button" class="btn btn-primary btn-sm">🔄 同步我的最新提交并重跑沙盒测试</button>
+          <button id="btn-v2-handback-ai" type="button" class="btn btn-outline btn-sm">🤖 交回 AI 基于我的提交继续修</button>
+        </div>
+      </div>` : '';
+
+    // Role-tailored action bar for this subtask
+    let actionBarHtml = '';
+    if (!state.isQa) {
+      const needGlTip = !state.gitlabOAuth?.connected
+        ? `<div class="card-sub" style="margin-bottom:8px;color:#b45309;">提示：执行代码初审合入 dev / 终审合入 main 需要您的真实 GitLab OAuth 身份。<a href="/api/product/gitlab/oauth/login" style="color:var(--lark-blue);font-weight:600;">点击此处关联 GitLab 账号</a></div>`
+        : '';
+      const canDevActions = ['owner_review', 'manual_takeover', 'failed'].includes(activeSub.status);
+      const canMainActions = activeSub.status === 'main_mr_open';
+      if (canDevActions) {
+        actionBarHtml = `
+          <div class="v2-panel" style="background:#fafbff;">
+            <div style="font-weight:600;margin-bottom:8px;">👨‍💻 代码负责人初审与人机接力操作（合入 dev 联调，保留干净分支）</div>
+            ${needGlTip}
+            <textarea id="v2-subtask-comment" rows="2" placeholder="填写审核意见（驳回给 AI 重改或交回 AI 时必填修改建议）" style="margin-bottom:10px;"></textarea>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              ${activeSub.status === 'owner_review' ? `<button id="btn-v2-owner-approve" type="button" class="btn btn-primary btn-sm" ${perms.can_owner_review ? '' : 'title="需 GitLab Developer(30+) 权限"'}>✓ 初审通过并合入 dev (保留分支)</button>` : ''}
+              <button id="btn-v2-owner-reject" type="button" class="btn btn-outline btn-sm">↩ 驳回给 AI 自动重改</button>
+              ${activeSub.execution_owner !== 'human' ? `<button id="btn-v2-takeover" type="button" class="btn btn-secondary btn-sm">🧑‍💻 我来接管修改</button>` : ''}
+            </div>
+          </div>`;
+      } else if (canMainActions) {
+        actionBarHtml = `
+          <div class="v2-panel" style="background:#f6ffed;border-color:#b7eb8f;">
+            <div style="font-weight:600;margin-bottom:8px;">🏁 Maintainer 终审发布操作（干净分支 ${esc(activeSub.branch_name)} → main）</div>
+            ${needGlTip}
+            <textarea id="v2-subtask-comment" rows="2" placeholder="填写终审发布备注或驳回原因" style="margin-bottom:8px;"></textarea>
+            <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;margin-bottom:10px;">
+              <input id="chk-v2-prod-jenkins" type="checkbox" style="width:auto;">
+              <span>合入 main 后顺带触发该项目已配置的生产 Jenkins 构建（若已配置）</span>
+            </label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="btn-v2-main-merge" type="button" class="btn btn-primary btn-sm" ${perms.can_maintainer_merge ? '' : 'title="仅限 GitLab Maintainer(40+) 执行"'}>🏁 终审批准并合入 main</button>
+              <button id="btn-v2-main-reject" type="button" class="btn btn-outline btn-sm">↩ 终审驳回打回 AI 重改</button>
+            </div>
+          </div>`;
+      }
+    }
+
+    // Commits timeline (AI vs Human badges)
+    const commitsHtml = (activeSub.commits || []).length
+      ? activeSub.commits.map(c => `
+          <div class="v2-commit-row">
+            <div>
+              <span class="pill ${c.is_ai ? 'pill-info' : 'pill-ok'} pill-nodot">${c.is_ai ? '🤖 AI' : '👤 人工'}</span>
+              <strong style="margin-left:6px;">${esc(c.author_name)}</strong>
+              <span style="margin-left:6px;">${esc(c.title)}</span>
+            </div>
+            <span class="mono" style="color:var(--ink-muted);">${esc(c.short_id)}</span>
+          </div>`).join('')
+      : '<div class="card-sub">尚未产生分支提交</div>';
+
+    // Iteration history receipts
+    const itersHtml = (activeSub.iterations || []).length
+      ? activeSub.iterations.map(it => `
+          <div class="v2-commit-row" style="flex-direction:column;align-items:stretch;gap:4px;">
+            <div style="display:flex;justify-content:space-between;gap:8px;">
+              <span><strong>Round ${esc(it.round_no)}</strong> · <code class="mono">${esc(it.trigger_type)}</code> · ${esc(it.actor_name)}</span>
+              <span class="pill ${it.sandbox_passed ? 'pill-ok' : 'pill-err'} pill-nodot">${it.sandbox_passed ? '✅ 沙盒单测通过' : '❌ 沙盒单测失败'}</span>
+            </div>
+            ${it.feedback_text ? `<div class="card-sub">意见：${esc(it.feedback_text)}</div>` : ''}
+            ${it.sandbox_summary ? `<details><summary class="card-sub" style="cursor:pointer;">查看沙盒回执 (${esc(String(it.head_sha || '').slice(0, 8))})</summary><pre class="code-box" style="margin-top:6px;max-height:160px;overflow:auto;">${esc(it.sandbox_summary)}</pre></details>` : ''}
+          </div>`).join('')
+      : '<div class="card-sub">暂无迭代记录</div>';
+
+    const mrLinks = [
+      activeSub.dev_mr_iid ? `<a href="${esc(activeSub.dev_mr_url)}" target="_blank" class="btn btn-outline btn-sm">dev 联调 MR !${esc(activeSub.dev_mr_iid)} ↗</a>` : '',
+      activeSub.main_mr_iid ? `<a href="${esc(activeSub.main_mr_url)}" target="_blank" class="btn btn-secondary btn-sm">main 发布 MR !${esc(activeSub.main_mr_iid)} ↗</a>` : '',
+    ].filter(Boolean).join('');
+
+    subtaskHtml = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong>${esc(activeSub.project_label)}</strong>
+          <code class="mono" style="background:#f2f3f5;padding:2px 7px;border-radius:4px;font-size:12px;">${esc(activeSub.branch_name)}</code>
+          ${ownerTag}
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">${mrLinks}</div>
+      </div>
+      <div class="card-sub" style="margin-bottom:10px;"><strong>子仓任务要点：</strong>${esc(activeSub.subtask_spec)}</div>
+      ${workingHtml}
+      ${driftHtml}
+      ${errHtml}
+      ${takeoverGuide}
+      ${actionBarHtml}
+      <div class="panel-grid-2" style="margin-bottom:14px;">
+        <div class="v2-panel" style="margin-bottom:0;">
+          <strong style="display:block;margin-bottom:8px;font-size:13px;">📌 分支提交溯源（AI 与人工提交区分）</strong>
+          ${commitsHtml}
+        </div>
+        <div class="v2-panel" style="margin-bottom:0;">
+          <strong style="display:block;margin-bottom:8px;font-size:13px;">🧪 迭代轮次与隔离沙盒复测回执</strong>
+          ${itersHtml}
+        </div>
+      </div>
+      <div class="v2-panel">
+        <strong style="display:block;margin-bottom:10px;font-size:13px;">🔍 相对 main 的完整累计代码 Diff（${esc((activeSub.diffs || []).length)} 个文件）</strong>
+        ${(activeSub.diffs || []).length ? renderColoredDiff(activeSub.diffs) : '<div class="card-sub">当前分支暂无相对 main 的代码差异</div>'}
+      </div>
+    `;
+  }
+
+  // Whole-platform Testing & Defect Panel
+  const canDeployTest = ['ready_for_test_deploy', 'testing'].includes(req.status);
+  const canQaActions = ['testing', 'ready_for_test_deploy'].includes(req.status);
+  const deployInfo = req.test_deploy_info || {};
+  const deploySummary = deployInfo.deployed_at
+    ? `<div class="card-sub" style="margin-bottom:8px;">最近测试环境部署：<strong>${esc(deployInfo.deployed_by)}</strong> (${esc(deployInfo.deployed_role)}) · ${esc(String(deployInfo.deployed_at).slice(0, 19))}</div>`
+    : '';
+  const qaSignoffSummary = (req.qa_signoff || {}).signed_at
+    ? `<div class="v2-alert-banner ok"><div>✅ <strong>整平台测试已签收通过</strong>：${esc(req.qa_signoff.actor_name)} (${esc(String(req.qa_signoff.signed_at).slice(0, 19))}) · ${esc(req.qa_signoff.comment || '无遗留 Bug')}</div></div>`
+    : '';
+
+  const defectsHtml = defects.length
+    ? defects.map(d => {
+        const stCls = d.status === 'closed' ? 'pill-ok' : (d.status === 'resolved' ? 'pill-info' : 'pill-err');
+        const stTxt = { open: '待修复', fixing: 'AI 修复中', resolved: '已修复待复测', closed: '已关闭' }[d.status] || d.status;
+        return `<div class="v2-defect-item">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <div>
+              <span class="pill ${stCls} pill-nodot">${esc(stTxt)}</span>
+              <strong style="margin-left:6px;">${esc(d.title)}</strong>
+              <span class="card-sub" style="margin-left:6px;">[${esc(d.severity)}] by ${esc(d.reporter_name)}</span>
+            </div>
+            ${d.status !== 'closed' ? `<button type="button" class="btn btn-outline btn-sm btn-v2-close-defect" data-defect-id="${esc(d.id)}">确认关闭</button>` : ''}
+          </div>
+          <div class="card-sub" style="margin-top:6px;">${esc(d.description)}</div>
+          ${d.triage_reason ? `<div class="card-sub" style="margin-top:4px;color:var(--lark-blue);">AI 自动判责归因：${esc(d.triage_reason)}</div>` : ''}
+        </div>`;
+      }).join('')
+    : '<div class="card-sub">当前暂无测试 Bug 记录。</div>';
+
+  const testPanelHtml = `
+    <div class="v2-panel" style="background:#fcfcfd;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <div>
+          <strong>🧪 整平台测试环境部署与 QA 缺陷验收闭环</strong>
+          <span class="pill pill-info pill-nodot" style="margin-left:6px;">${detail.zentao_enabled ? '禅道同步已启用' : '内置缺陷流（已预留禅道接口）'}</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="btn-v2-deploy-test" type="button" class="btn btn-secondary btn-sm" ${canDeployTest ? '' : 'disabled'}>🚀 部署测试环境 (dev)</button>
+          <button id="btn-v2-qa-pass" type="button" class="btn btn-primary btn-sm" ${canQaActions ? '' : 'disabled'}>✅ 整平台测试通过，申请合入 main</button>
+        </div>
+      </div>
+      ${deploySummary}
+      ${qaSignoffSummary}
+      ${canQaActions ? `
+        <details style="margin-bottom:10px;">
+          <summary class="btn btn-outline btn-sm" style="display:inline-flex;cursor:pointer;">🐞 提交测试 Bug（驱动 AI 自动判责并同分支修复）</summary>
+          <form id="form-v2-defect" class="stack-form" style="margin-top:10px;padding:12px;border:1px solid var(--border-card);border-radius:8px;background:#fff;">
+            <div class="form-row-2">
+              <label class="field-label">Bug 简述标题
+                <input type="text" name="title" required placeholder="例如：搜索中文关键词时返回 500 错误">
+              </label>
+              <label class="field-label">严重程度
+                <select name="severity">
+                  <option value="high">高 (high)</option>
+                  <option value="normal" selected>一般 (normal)</option>
+                  <option value="blocker">阻塞 (blocker)</option>
+                  <option value="low">低 (low)</option>
+                </select>
+              </label>
+            </div>
+            <label class="field-label">现象、复现步骤与期望结果（无需猜测前后端归属，AI 自动判责路由）
+              <textarea name="description" rows="3" required placeholder="描述在测试环境看到的现象、接口报错或页面行为..."></textarea>
+            </label>
+            <div style="display:flex;justify-content:flex-end;">
+              <button type="submit" class="btn btn-primary btn-sm">提交 Bug 并自动驱动 AI 修复</button>
+            </div>
+          </form>
+        </details>` : ''}
+      ${defectsHtml}
+    </div>
+  `;
+
+  panel.innerHTML = `
+    <div class="card-header" style="margin-bottom:12px;">
+      <div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+          <span class="mono" style="font-size:13px;font-weight:700;color:var(--lark-blue);">${esc(req.code)}</span>
+          ${renderPill(meta, req.status)}
+          <span class="card-sub">提单人：${esc(req.reporter_name || 'admin')}</span>
+        </div>
+        <h3 style="margin:0;">${esc(req.title)}</h3>
+        ${req.description ? `<p class="card-sub" style="margin-top:6px;white-space:pre-wrap;">${esc(req.description)}</p>` : ''}
+      </div>
+      <button id="btn-v2-refresh-one" type="button" class="btn btn-outline btn-sm">刷新详情</button>
+    </div>
+    ${stepperHtml}
+    ${contractHtml}
+    <div class="v2-subtabs">${subtabsHtml}</div>
+    ${subtaskHtml}
+    ${testPanelHtml}
+  `;
+
+  // Bind dynamic handlers
+  if ($('btn-v2-refresh-one')) $('btn-v2-refresh-one').onclick = () => selectRequirement(req.id);
+  panel.querySelectorAll('.v2-subtab').forEach(btn => {
+    btn.onclick = () => {
+      state.selectedSubtaskId = btn.dataset.subtaskId;
+      renderRequirementDetail(detail);
+    };
+  });
+
+  if ($('btn-v2-approve-contract')) {
+    $('btn-v2-approve-contract').onclick = async () => {
+      try {
+        const parsed = JSON.parse($('v2-contract-editor').value || '{}');
+        const res = await apiPost(`/api/product/requirements/${req.id}/approve-contract`, { api_contract: parsed });
+        showToast(res.message || '接口契约已确认，AI 开始编码');
+        renderRequirementDetail(res.detail);
+        loadRequirements();
+      } catch (err) {
+        showToast('契约 JSON 格式错误或启动失败: ' + err.message, true);
+      }
+    };
+  }
+
+  if (activeSub) {
+    const subPrefix = `/api/product/requirements/${req.id}/subtasks/${activeSub.id}`;
+    const getComment = () => ($('v2-subtask-comment') ? $('v2-subtask-comment').value.trim() : '');
+
+    if ($('btn-v2-copy-cli')) {
+      $('btn-v2-copy-cli').onclick = () => copyText(activeSub.takeover_commands, 'Git 接管命令已复制');
+    }
+    if ($('btn-v2-takeover')) {
+      $('btn-v2-takeover').onclick = async () => {
+        try {
+          const res = await apiPost(`${subPrefix}/takeover`, {});
+          showToast(res.message);
+          renderRequirementDetail(res.detail);
+        } catch (err) { showToast(err.message, true); }
+      };
+    }
+    const doSyncHuman = async () => {
+      try {
+        showToast('正在拉取分支最新提交并执行沙盒单测...');
+        const res = await apiPost(`${subPrefix}/sync-human`, { comment: getComment() });
+        showToast(res.message);
+        renderRequirementDetail(res.detail);
+      } catch (err) { showToast(err.message, true); }
+    };
+    if ($('btn-v2-sync-human')) $('btn-v2-sync-human').onclick = doSyncHuman;
+    if ($('btn-v2-sync-drift')) $('btn-v2-sync-drift').onclick = doSyncHuman;
+
+    if ($('btn-v2-handback-ai')) {
+      $('btn-v2-handback-ai').onclick = async () => {
+        const tip = getComment() || window.prompt('输入希望 AI 基于您当前提交继续修改的说明（可留空）：', '') || '';
+        try {
+          const res = await apiPost(`${subPrefix}/handback-ai`, { comment: tip });
+          showToast(res.message);
+          selectRequirement(req.id);
+        } catch (err) { showToast(err.message, true); }
+      };
+    }
+    if ($('btn-v2-retry-ai')) {
+      $('btn-v2-retry-ai').onclick = async () => {
+        try {
+          const res = await apiPost(`${subPrefix}/retry-ai`, { comment: getComment() });
+          showToast(res.message);
+          selectRequirement(req.id);
+        } catch (err) { showToast(err.message, true); }
+      };
+    }
+    if ($('btn-v2-owner-approve')) {
+      $('btn-v2-owner-approve').onclick = async () => {
+        try {
+          const res = await apiPost(`${subPrefix}/owner-approve-dev`, { comment: getComment() });
+          showToast(res.message);
+          renderRequirementDetail(res.detail);
+          loadRequirements();
+        } catch (err) { showToast(err.message, true); }
+      };
+    }
+    if ($('btn-v2-owner-reject')) {
+      $('btn-v2-owner-reject').onclick = async () => {
+        const c = getComment();
+        if (!c) { showToast('请在输入框填写具体的驳回修改意见，AI 将自动按意见重改', true); return; }
+        try {
+          const res = await apiPost(`${subPrefix}/owner-reject`, { comment: c });
+          showToast(res.message);
+          selectRequirement(req.id);
+        } catch (err) { showToast(err.message, true); }
+      };
+    }
+    if ($('btn-v2-main-merge')) {
+      $('btn-v2-main-merge').onclick = async () => {
+        if (!window.confirm(`确认以您的 Maintainer 身份将干净分支 ${activeSub.branch_name} 终审合并至 main 吗？`)) return;
+        try {
+          const res = await apiPost(`${subPrefix}/maintainer-merge-main`, {
+            comment: getComment(),
+            trigger_prod_jenkins: Boolean($('chk-v2-prod-jenkins')?.checked),
+          });
+          showToast(res.message);
+          renderRequirementDetail(res.detail);
+          loadRequirements();
+        } catch (err) { showToast(err.message, true); }
+      };
+    }
+    if ($('btn-v2-main-reject')) {
+      $('btn-v2-main-reject').onclick = async () => {
+        const c = getComment();
+        if (!c) { showToast('终审驳回请填写具体原因', true); return; }
+        try {
+          const res = await apiPost(`${subPrefix}/maintainer-reject-main`, { comment: c });
+          showToast(res.message);
+          selectRequirement(req.id);
+        } catch (err) { showToast(err.message, true); }
+      };
+    }
+  }
+
+  if ($('btn-v2-deploy-test')) {
+    $('btn-v2-deploy-test').onclick = async () => {
+      try {
+        const res = await apiPost(`/api/product/requirements/${req.id}/deploy-test`, { note: '通过 FDE 需求协同看板部署测试环境' });
+        showToast(res.message);
+        renderRequirementDetail(res.detail);
+        loadRequirements();
+      } catch (err) { showToast(err.message, true); }
+    };
+  }
+  if ($('btn-v2-qa-pass')) {
+    $('btn-v2-qa-pass').onclick = async () => {
+      const note = window.prompt('填写整平台验收签收备注（可选）：', '整平台测试通过，申请生成干净分支合入 main 的正式发布 MR');
+      if (note === null) return;
+      try {
+        const res = await apiPost(`/api/product/requirements/${req.id}/qa-pass`, { comment: note });
+        showToast(res.message);
+        renderRequirementDetail(res.detail);
+        loadRequirements();
+      } catch (err) { showToast(err.message, true); }
+    };
+  }
+  if ($('form-v2-defect')) {
+    $('form-v2-defect').addEventListener('submit', async e => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const res = await apiPost(`/api/product/requirements/${req.id}/defects`, {
+          title: String(fd.get('title') || ''),
+          description: String(fd.get('description') || ''),
+          severity: String(fd.get('severity') || 'normal'),
+          auto_trigger_ai: true,
+        });
+        showToast(res.message);
+        selectRequirement(req.id);
+        loadRequirements();
+      } catch (err) { showToast(err.message, true); }
+    });
+  }
+  panel.querySelectorAll('.btn-v2-close-defect').forEach(btn => {
+    btn.onclick = async () => {
+      try {
+        const res = await apiPost(`/api/product/requirements/${req.id}/defects/${btn.dataset.defectId}/close`, {});
+        showToast(res.message);
+        renderRequirementDetail(res.detail);
+      } catch (err) { showToast(err.message, true); }
+    };
+  });
+}
+
+// Create New Requirement Modal
+function openNewReqModal() {
+  const box = $('req-project-checkboxes');
+  if (box) {
+    if (!state.projects.length) {
+      box.innerHTML = '<span class="card-sub">尚未加载到项目列表（提交后 AI 将自动读取全部已启用项目）</span>';
+    } else {
+      box.innerHTML = state.projects.map(p => `
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;padding:4px 8px;background:#fff;border:1px solid var(--border-line);border-radius:6px;">
+          <input type="checkbox" name="project_ids" value="${esc(p.id)}" style="width:auto;">
+          <span>${esc(p.label)} <span class="mono" style="font-size:11px;color:var(--ink-muted);">(${esc(p.path)})</span></span>
+        </label>
+      `).join('');
+    }
+  }
+  $('modal-new-req').showModal();
+}
+
+if ($('btn-open-new-req')) $('btn-open-new-req').addEventListener('click', openNewReqModal);
+if ($('btn-topbar-new-req')) $('btn-topbar-new-req').addEventListener('click', openNewReqModal);
+if ($('btn-close-new-req')) $('btn-close-new-req').addEventListener('click', () => $('modal-new-req').close());
+if ($('btn-cancel-new-req')) $('btn-cancel-new-req').addEventListener('click', () => $('modal-new-req').close());
+if ($('btn-reload-reqs')) $('btn-reload-reqs').addEventListener('click', loadRequirements);
+if ($('req-status-filter')) $('req-status-filter').addEventListener('change', loadRequirements);
+
+if ($('form-new-req')) {
+  $('form-new-req').addEventListener('submit', async e => {
+    e.preventDefault();
+    const btn = $('btn-submit-new-req');
+    btn.disabled = true;
+    btn.textContent = 'AI 正在跨仓规划并生成契约...';
+    const fd = new FormData(e.target);
+    const pids = fd.getAll('project_ids').map(Number).filter(n => n > 0);
+    try {
+      const res = await apiPost('/api/product/requirements', {
+        title: String(fd.get('title') || ''),
+        description: String(fd.get('description') || ''),
+        project_ids: pids,
+      });
+      $('modal-new-req').close();
+      e.target.reset();
+      showToast(res.message || '需求已创建');
+      switchTab('tab-requirements');
+      state.selectedReqId = res.detail?.requirement?.id || null;
+      await loadRequirements();
+      if (state.selectedReqId) selectRequirement(state.selectedReqId);
+    } catch (err) {
+      showToast('创建需求失败: ' + err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '创建需求并启动 AI 规划';
+    }
+  });
+}
+
+// Admin: Independent QA Account Management
+async function loadQaUsers() {
+  const wrap = $('qa-users-list');
+  if (!wrap || !state.isAdmin) return;
+  try {
+    const d = await apiGet('/api/product/users');
+    const items = d.items || [];
+    if (!items.length) {
+      wrap.innerHTML = '<div class="card-sub">尚未创建独立测试人员（QA）账号，请在下方表单创建。</div>';
+      return;
+    }
+    wrap.innerHTML = '';
+    for (const u of items) {
+      const row = document.createElement('div');
+      row.className = 'qa-user-row';
+      row.innerHTML = `
+        <div>
+          <strong>${esc(u.display_name)}</strong>
+          <span class="mono" style="margin-left:6px;color:var(--ink-secondary);">${esc(u.username)}</span>
+          <span class="pill ${u.enabled ? 'pill-ok' : 'pill-err'} pill-nodot" style="margin-left:6px;">${u.enabled ? '已启用' : '已停用'}</span>
+          ${u.feishu_open_id ? `<span class="mono" style="margin-left:6px;font-size:11px;color:var(--ink-muted);">${esc(u.feishu_open_id)}</span>` : ''}
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn btn-outline btn-sm btn-qa-reset-pw">重置密码</button>
+          <button type="button" class="btn btn-outline btn-sm btn-qa-toggle">${u.enabled ? '停用' : '启用'}</button>
+        </div>
+      `;
+      row.querySelector('.btn-qa-toggle').onclick = async () => {
+        try {
+          await apiPut(`/api/product/users/${u.id}`, { enabled: !u.enabled });
+          showToast(`账号 ${u.username} 状态已更新`);
+          loadQaUsers();
+        } catch (err) { showToast(err.message, true); }
+      };
+      row.querySelector('.btn-qa-reset-pw').onclick = async () => {
+        const pw = window.prompt(`为 ${u.username} 设置新密码（至少 6 位）：`);
+        if (!pw) return;
+        try {
+          await apiPut(`/api/product/users/${u.id}`, { password: pw });
+          showToast(`账号 ${u.username} 密码已重置`);
+        } catch (err) { showToast(err.message, true); }
+      };
+      wrap.appendChild(row);
+    }
+  } catch (e) {
+    wrap.innerHTML = `<div class="card-sub" style="color:var(--err-text);">加载 QA 账号失败: ${esc(e.message)}</div>`;
+  }
+}
+
+if ($('btn-reload-qa-users')) $('btn-reload-qa-users').addEventListener('click', loadQaUsers);
+if ($('form-create-qa-user')) {
+  $('form-create-qa-user').addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      const res = await apiPost('/api/product/users', {
+        username: String(fd.get('username') || '').trim(),
+        display_name: String(fd.get('display_name') || '').trim(),
+        password: String(fd.get('password') || ''),
+        role: 'qa',
+        feishu_open_id: String(fd.get('feishu_open_id') || '').trim(),
+      });
+      showToast(res.message || 'QA 账号创建成功');
+      e.target.reset();
+      loadQaUsers();
+    } catch (err) {
+      showToast('创建 QA 账号失败: ' + err.message, true);
+    }
+  });
+}

@@ -1107,6 +1107,10 @@ class SystemSettingsModel(BaseModel):
     model_api_style: str = Field(default="auto", max_length=32)
     model_api_key: str = Field(default="", max_length=240)
     ai_semantic_routing_enabled: bool = True
+    require_contract_approval: bool = False
+    max_ai_iterations: int = Field(default=5, ge=1, le=15)
+    zentao_enabled: bool = False
+    zentao_url: str = Field(default="", max_length=240)
     context_sync_interval_seconds: int = Field(default=60, ge=15, le=3600)
     feishu_runtime_json: str = Field(default="", max_length=32768)
     resident_runtime_json: str = Field(default="", max_length=65536)
@@ -2323,3 +2327,312 @@ def mount_product_console(application: FastAPI) -> None:
     @application.get("/console")
     def product_console_page():
         return FileResponse(BASE_DIR / "static" / "console.html")
+
+
+# ======================== FDE v2 Multi-Repo Requirement API ========================
+
+class CreateRequirementRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=2, max_length=200)
+    description: str = Field(default="", max_length=8000)
+    project_ids: list[int] = Field(default_factory=list, max_length=20)
+    source_chat_id: str = Field(default="", max_length=128)
+
+
+class ApproveContractRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    api_contract: dict | None = None
+    subtask_specs: dict[str, str] | None = None
+
+
+class SubtaskCommentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    comment: str = Field(default="", max_length=4000)
+    trigger_prod_jenkins: bool = False
+
+
+class DeployTestEnvRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note: str = Field(default="", max_length=1000)
+    jenkins_jobs: dict[str, str] = Field(default_factory=dict)
+
+
+class SubmitDefectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=2, max_length=200)
+    description: str = Field(min_length=2, max_length=6000)
+    severity: str = Field(default="normal", pattern=r"^(blocker|high|normal|low)$")
+    target_subtask_ids: list[str] = Field(default_factory=list, max_length=20)
+    auto_trigger_ai: bool = True
+
+
+class QaPassRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    comment: str = Field(default="", max_length=2000)
+
+
+def _require_live_gitlab_identity(request: Request) -> tuple[str, dict]:
+    sess = _current_gitlab_session(request)
+    if not sess:
+        raise HTTPException(401, "请先通过 GitLab OAuth 关联/登录本人的真实 GitLab 账号后再执行代码审批或合入")
+    token = sess["access_token"]
+    u_status, live_user = _gitlab_user_api("GET", "/api/v4/user", token)
+    if u_status != 200 or not isinstance(live_user, dict):
+        raise HTTPException(401, "GitLab 授权已失效，请重新登录/关联 GitLab 账号")
+    if (live_user.get("state", "active") != "active"
+            or live_user.get("bot", False)
+            or live_user.get("username") in ("fde-bot", "fde-ci")):
+        raise HTTPException(403, "当前 GitLab 账号无人工审核资格")
+    return token, live_user
+
+
+@router.get("/requirements")
+def v2_list_requirements(status: str | None = Query(default=None), limit: int = Query(default=50, ge=1, le=200)):
+    from . import requirement_engine
+    try:
+        items = requirement_engine.list_requirements(status=status, limit=limit)
+    except Exception as exc:
+        raise HTTPException(500, f"读取需求列表失败: {exc}") from None
+    return {"items": items}
+
+
+@router.post("/requirements")
+def v2_create_requirement(body: CreateRequirementRequest, request: Request):
+    from . import requirement_engine
+    actor = getattr(request.state, "console_user", None) or "admin"
+    try:
+        detail = requirement_engine.create_requirement(
+            title=body.title,
+            description=body.description,
+            project_ids=body.project_ids or None,
+            reporter_name=str(actor),
+            source_chat_id=body.source_chat_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(500, f"创建业务需求失败: {exc}") from None
+    return {"ok": True, "detail": detail, "message": f"已创建需求单 {detail['requirement']['code']}"}
+
+
+@router.get("/requirements/{req_id}")
+def v2_get_requirement_detail(req_id: UUID, request: Request):
+    from . import requirement_engine
+    sess = _current_gitlab_session(request)
+    try:
+        detail = requirement_engine.get_requirement_detail(
+            str(req_id),
+            gl_user=sess.get("user") if sess else None,
+            gl_token=sess.get("access_token") if sess else None,
+        )
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(500, f"读取需求详情失败: {exc}") from None
+    return detail
+
+
+@router.post("/requirements/{req_id}/approve-contract")
+def v2_approve_contract(req_id: UUID, body: ApproveContractRequest, request: Request):
+    from . import requirement_engine
+    role = getattr(request.state, "console_role", "admin")
+    if role == "qa":
+        raise HTTPException(403, "测试人员账号不可确认研发接口契约，请由研发负责人或管理员确认")
+    actor = getattr(request.state, "console_user", None) or "admin"
+    try:
+        detail = requirement_engine.approve_contract_and_start(
+            str(req_id),
+            actor_name=str(actor),
+            api_contract=body.api_contract,
+            subtask_specs=body.subtask_specs,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(500, f"确认契约启动失败: {exc}") from None
+    return {"ok": True, "detail": detail, "message": "接口契约已锁定，AI 已启动各仓并发开发"}
+
+
+@router.post("/requirements/{req_id}/subtasks/{subtask_id}/owner-approve-dev")
+def v2_owner_approve_dev(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRequest, request: Request):
+    from . import requirement_engine
+    token, live_user = _require_live_gitlab_identity(request)
+    try:
+        detail = requirement_engine.owner_approve_merge_dev(
+            str(subtask_id), gl_token=token, gl_user=live_user, comment=body.comment
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {"ok": True, "detail": detail, "message": "初审通过并已合入 dev 联调分支（源分支已保留）"}
+
+
+@router.post("/requirements/{req_id}/subtasks/{subtask_id}/owner-reject")
+def v2_owner_reject(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRequest, request: Request):
+    from . import requirement_engine
+    token, live_user = _require_live_gitlab_identity(request)
+    try:
+        detail = requirement_engine.owner_reject_rework(
+            str(subtask_id), gl_token=token, gl_user=live_user, comment=body.comment
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {"ok": True, "detail": detail, "message": "已驳回并触发 AI 读取您的意见自动重改"}
+
+
+@router.post("/requirements/{req_id}/subtasks/{subtask_id}/takeover")
+def v2_subtask_takeover(req_id: UUID, subtask_id: UUID, request: Request):
+    from . import requirement_engine
+    role = getattr(request.state, "console_role", "admin")
+    if role == "qa":
+        raise HTTPException(403, "测试人员账号不可接管代码分支")
+    actor = getattr(request.state, "console_user", None) or "developer"
+    try:
+        detail = requirement_engine.takeover_subtask(str(subtask_id), actor_name=str(actor))
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {"ok": True, "detail": detail, "message": "已切换为人工接管模式（AI 已暂停），请本地修改并 push 到原分支"}
+
+
+@router.post("/requirements/{req_id}/subtasks/{subtask_id}/sync-human")
+def v2_subtask_sync_human(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRequest, request: Request):
+    from . import requirement_engine
+    role = getattr(request.state, "console_role", "admin")
+    if role == "qa":
+        raise HTTPException(403, "测试人员账号不可同步代码分支")
+    actor = getattr(request.state, "console_user", None) or "developer"
+    try:
+        detail = requirement_engine.sync_human_commits(str(subtask_id), actor_name=str(actor), note=body.comment)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {"ok": True, "detail": detail, "message": "已拉取人工最新提交并完成沙盒单测复验"}
+
+
+@router.post("/requirements/{req_id}/subtasks/{subtask_id}/handback-ai")
+def v2_subtask_handback_ai(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRequest, request: Request):
+    from . import requirement_engine
+    role = getattr(request.state, "console_role", "admin")
+    if role == "qa":
+        raise HTTPException(403, "测试人员账号不可交回 AI 代码分支")
+    actor = getattr(request.state, "console_user", None) or "developer"
+    try:
+        detail = requirement_engine.handback_to_ai(str(subtask_id), actor_name=str(actor), feedback_text=body.comment)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {"ok": True, "detail": detail, "message": "已交回 AI，AI 将基于分支最新人工提交继续增量修改"}
+
+
+@router.post("/requirements/{req_id}/subtasks/{subtask_id}/retry-ai")
+def v2_subtask_retry_ai(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRequest, request: Request):
+    from . import requirement_engine
+    actor = getattr(request.state, "console_user", None) or "admin"
+    requirement_engine.launch_subtask_ai_async(
+        str(subtask_id),
+        trigger_type="owner_reject",
+        actor_name=str(actor),
+        feedback_text=body.comment or "人工点击重试本轮 AI 修复",
+    )
+    return {"ok": True, "detail": requirement_engine.get_requirement_detail(str(req_id)), "message": "已重新启动 AI 增量执行"}
+
+
+@router.post("/requirements/{req_id}/deploy-test")
+def v2_deploy_test(req_id: UUID, body: DeployTestEnvRequest, request: Request):
+    from . import requirement_engine
+    actor = getattr(request.state, "console_user", None) or "qa"
+    role = getattr(request.state, "console_role", "qa")
+    try:
+        detail = requirement_engine.deploy_test_environment(
+            str(req_id),
+            actor_name=str(actor),
+            actor_role=str(role),
+            jenkins_jobs_override=body.jenkins_jobs or None,
+            note=body.note,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {"ok": True, "detail": detail, "message": "已触发测试环境部署，进入整平台人工测试阶段"}
+
+
+@router.post("/requirements/{req_id}/defects")
+def v2_submit_defect(req_id: UUID, body: SubmitDefectRequest, request: Request):
+    from . import requirement_engine
+    actor = getattr(request.state, "console_user", None) or "qa"
+    try:
+        detail = requirement_engine.submit_qa_defect(
+            str(req_id),
+            title=body.title,
+            description=body.description,
+            severity=body.severity,
+            reporter_name=str(actor),
+            target_subtask_ids=body.target_subtask_ids or None,
+            auto_trigger_ai=body.auto_trigger_ai,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {"ok": True, "detail": detail, "message": "测试 Bug 已记录，AI 已自动判责并启动同分支修复"}
+
+
+@router.post("/requirements/{req_id}/defects/{defect_id}/close")
+def v2_close_defect(req_id: UUID, defect_id: UUID, request: Request):
+    from . import requirement_engine
+    actor = getattr(request.state, "console_user", None) or "qa"
+    try:
+        detail = requirement_engine.close_qa_defect(str(req_id), str(defect_id), actor_name=str(actor))
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from None
+    return {"ok": True, "detail": detail, "message": "缺陷已标记为已关闭"}
+
+
+@router.post("/requirements/{req_id}/qa-pass")
+def v2_qa_pass(req_id: UUID, body: QaPassRequest, request: Request):
+    from . import requirement_engine
+    actor = getattr(request.state, "console_user", None) or "qa"
+    role = getattr(request.state, "console_role", "qa")
+    try:
+        detail = requirement_engine.qa_pass_and_open_main_mrs(
+            str(req_id), actor_name=str(actor), actor_role=str(role), comment=body.comment
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {"ok": True, "detail": detail, "message": "整平台测试验收通过，已自动生成干净分支 → main 正式发布 MR"}
+
+
+@router.post("/requirements/{req_id}/subtasks/{subtask_id}/maintainer-merge-main")
+def v2_maintainer_merge_main(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRequest, request: Request):
+    from . import requirement_engine
+    token, live_user = _require_live_gitlab_identity(request)
+    try:
+        detail = requirement_engine.maintainer_merge_main(
+            str(subtask_id),
+            gl_token=token,
+            gl_user=live_user,
+            comment=body.comment,
+            trigger_prod_jenkins=body.trigger_prod_jenkins,
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {"ok": True, "detail": detail, "message": "已以 Maintainer 真实身份终审并合入 main"}
+
+
+@router.post("/requirements/{req_id}/subtasks/{subtask_id}/maintainer-reject-main")
+def v2_maintainer_reject_main(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRequest, request: Request):
+    from . import requirement_engine
+    token, live_user = _require_live_gitlab_identity(request)
+    try:
+        detail = requirement_engine.maintainer_reject_main(
+            str(subtask_id), gl_token=token, gl_user=live_user, comment=body.comment
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {"ok": True, "detail": detail, "message": "已终审驳回并打回 AI 重改"}

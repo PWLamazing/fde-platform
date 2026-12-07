@@ -38,3 +38,7 @@ GRANT INSERT ON audit_logs, external_actions, external_action_events TO fde_publ
 GRANT UPDATE(phase, result, updated_at) ON external_actions TO fde_publication;
 GRANT USAGE ON SEQUENCE audit_logs_id_seq, external_action_events_id_seq TO fde_publication;
 GRANT EXECUTE ON FUNCTION feishu_lock_binding(text) TO fde_publication;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON console_users, requirements, requirement_subtasks,
+    requirement_iterations, requirement_defects, release_batches TO fde_control, fde_product_console;
+GRANT USAGE ON SEQUENCE console_users_id_seq, requirement_iterations_id_seq TO fde_control, fde_product_console;

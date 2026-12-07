@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import product_runtime
+from . import console_auth, product_runtime
 from .product_console import (
     BASE_DIR,
     GL_SESSION_COOKIE,
@@ -37,30 +37,39 @@ mount_product_console(app)
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 
 
-def _issue_session_token(username: str = "admin", ttl: int = SESSION_TTL_SECONDS) -> str:
+def _issue_session_token(username: str = "admin", ttl: int = SESSION_TTL_SECONDS, role: str = "admin") -> str:
     exp = int(time.time()) + ttl
-    payload = f"{username}:{exp}".encode("utf-8")
+    subject = username if role == "admin" else f"{role}:{username}"
+    payload = f"{subject}:{exp}".encode("utf-8")
     sig = hmac.new(product_runtime.session_signing_key(), payload, hashlib.sha256).hexdigest()
-    return f"{username}.{exp}.{sig}"
+    return f"{subject}.{exp}.{sig}"
 
 
-def _verify_session_token(token: str) -> str | None:
+def _verify_session_token(token: str) -> tuple[str, str] | None:
     if not token or token.count(".") != 2:
         return None
-    username, raw_exp, sig = token.split(".", 2)
-    if username != "admin" or not raw_exp.isdigit():
+    subject, raw_exp, sig = token.split(".", 2)
+    if not raw_exp.isdigit():
         return None
     exp = int(raw_exp)
     if exp < int(time.time()):
         return None
     expected = hmac.new(
         product_runtime.session_signing_key(),
-        f"{username}:{exp}".encode("utf-8"),
+        f"{subject}:{exp}".encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
     if not hmac.compare_digest(expected, sig):
         return None
-    return username
+    if subject == "admin":
+        return "admin", "admin"
+    if ":" in subject:
+        role, uname = subject.split(":", 1)
+        if role in ("qa", "pm", "operator") and uname:
+            user_row = console_auth.get_console_user(uname)
+            if user_row and user_row.get("enabled"):
+                return uname, str(user_row.get("role") or role)
+    return None
 
 
 def _verify_basic_auth(header: str) -> str | None:
@@ -82,10 +91,11 @@ def _authenticate_request(request: Request) -> tuple[str | None, str, str, dict 
     if not product_runtime.enabled():
         gl_sess = _current_gitlab_session(request)
         return "admin", "local", "admin", (gl_sess.get("user") if gl_sess else None)
-    cookie_user = _verify_session_token(request.cookies.get(SESSION_COOKIE, ""))
-    if cookie_user:
-        gl_sess = _current_gitlab_session(request)
-        return cookie_user, "cookie", "admin", (gl_sess.get("user") if gl_sess else None)
+    verified = _verify_session_token(request.cookies.get(SESSION_COOKIE, ""))
+    if verified:
+        cookie_user, cookie_role = verified
+        gl_sess = _current_gitlab_session(request) if cookie_role == "admin" else None
+        return cookie_user, ("cookie" if cookie_role == "admin" else "qa_cookie"), cookie_role, (gl_sess.get("user") if gl_sess else None)
     basic_user = _verify_basic_auth(request.headers.get("authorization", ""))
     if basic_user:
         return basic_user, "basic", "admin", None
@@ -96,30 +106,50 @@ def _authenticate_request(request: Request) -> tuple[str | None, str, str, dict 
     return None, "anonymous", "anonymous", None
 
 
-def _is_member_allowed(method: str, path: str) -> bool:
-    """Explicit fail-closed allowlist for non-admin GitLab SSO members."""
+def _is_member_allowed(method: str, path: str, role: str = "member") -> bool:
+    """Explicit fail-closed allowlist for non-admin GitLab SSO members and independent QA accounts."""
     if path in ("/", "/console"):
         return method == "GET"
     if path in (
         "/api/product/auth/status",
+        "/api/product/overview",
+        "/api/product/projects",
+        "/api/product/knowledge",
+        "/api/product/requirements",
+    ):
+        return method == "GET"
+    if path == "/api/product/auth/logout":
+        return method == "POST"
+    if method == "GET" and path.startswith("/api/product/requirements/"):
+        return True
+
+    if role in ("qa", "pm", "operator"):
+        if path in ("/api/product/auth/change-password", "/api/product/requirements"):
+            return method == "POST"
+        if method == "POST" and path.startswith("/api/product/requirements/"):
+            allowed_suffixes = ("/deploy-test", "/defects", "/qa-pass", "/close")
+            return any(path.endswith(s) for s in allowed_suffixes)
+        return False
+
+    # GitLab SSO member (Developer / Maintainer)
+    if path in (
         "/api/product/gitlab/oauth/status",
         "/api/product/gitlab/oauth/login",
         "/api/product/gitlab/oauth/callback",
-        "/api/product/overview",
-        "/api/product/projects",
         "/api/product/tasks",
-        "/api/product/knowledge",
     ):
         return method == "GET"
     if path in (
-        "/api/product/auth/logout",
         "/api/product/gitlab/oauth/logout",
         "/api/product/tasks/create",
+        "/api/product/requirements",
     ):
         return method == "POST"
     if method == "GET" and path.startswith("/api/product/tasks/") and path.endswith("/detail"):
         return True
     if method == "POST" and path.startswith("/api/product/tasks/") and path.endswith("/review-action"):
+        return True
+    if method == "POST" and path.startswith("/api/product/requirements/"):
         return True
     return False
 
@@ -185,9 +215,9 @@ async def product_boundary(request: Request, call_next):
             headers={"WWW-Authenticate": 'Basic realm="FDE"', "Cache-Control": "no-store"},
         )
 
-    if not is_public and role != "admin" and not _is_member_allowed(request.method, path):
+    if not is_public and role != "admin" and not _is_member_allowed(request.method, path, role):
         return JSONResponse(
-            {"detail": "该操作仅限 FDE 管理员执行，普通成员仅可查看任务、代码 Diff 并执行本人权限内的 MR 审核"},
+            {"detail": "当前账号角色无权执行此操作（管理员/研发/测试人员权限边界已隔离）"},
             status_code=403,
             headers={"Cache-Control": "no-store"},
         )
@@ -219,12 +249,20 @@ class ChangePasswordRequest(BaseModel):
 @app.get("/api/product/auth/status")
 def auth_status(request: Request):
     user, auth_mode, role, gl_user = _authenticate_request(request)
+    display_name = user or ""
+    if role == "member" and gl_user:
+        display_name = gl_user.get("name") or gl_user.get("username") or display_name
+    elif role in ("qa", "pm", "operator") and user:
+        row = console_auth.get_console_user(user)
+        if row:
+            display_name = row.get("display_name") or user
     return {
         "authenticated": bool(user),
         "username": user or "",
         "role": role,
         "is_admin": role == "admin",
-        "display_name": (gl_user.get("name") or gl_user.get("username")) if (role == "member" and gl_user) else (user or ""),
+        "is_qa": role == "qa",
+        "display_name": display_name,
         "gitlab_user": gl_user,
         "oauth_configured": _gitlab_oauth_configured(),
         "managed_product": product_runtime.enabled(),
@@ -236,11 +274,25 @@ def auth_status(request: Request):
 def auth_login(body: LoginRequest, request: Request, response: Response):
     if not product_runtime.enabled():
         return {"ok": True, "username": "admin", "role": "admin", "managed_product": False}
-    if body.username.strip() != "admin" or not product_runtime.verify_admin_password(body.password):
-        raise HTTPException(401, "管理员账号或密码错误")
-    token = _issue_session_token("admin")
+    uname = body.username.strip()
+    if uname == "admin":
+        if not product_runtime.verify_admin_password(body.password):
+            raise HTTPException(401, "管理员账号或密码错误")
+        token = _issue_session_token("admin", role="admin")
+        _set_session_cookie(response, request, token)
+        return {"ok": True, "username": "admin", "role": "admin", "display_name": "管理员", "managed_product": True}
+    qa_user = console_auth.authenticate_console_user(uname, body.password)
+    if not qa_user:
+        raise HTTPException(401, "账号或密码错误，或该账号已停用")
+    token = _issue_session_token(qa_user["username"], role=qa_user["role"])
     _set_session_cookie(response, request, token)
-    return {"ok": True, "username": "admin", "role": "admin", "managed_product": True}
+    return {
+        "ok": True,
+        "username": qa_user["username"],
+        "role": qa_user["role"],
+        "display_name": qa_user["display_name"],
+        "managed_product": True,
+    }
 
 
 @app.post("/api/product/auth/logout")
@@ -253,14 +305,75 @@ def auth_logout(request: Request, response: Response):
 @app.post("/api/product/auth/change-password")
 def auth_change_password(body: ChangePasswordRequest, request: Request, response: Response):
     if not product_runtime.enabled():
-        raise HTTPException(409, "当前为本地联调免密模式；在 Docker 独立产品模式下支持在线修改管理员密码")
+        raise HTTPException(409, "当前为本地联调免密模式；在 Docker 独立产品模式下支持在线修改密码")
+    role = getattr(request.state, "console_role", "admin")
+    username = getattr(request.state, "console_user", "admin")
     try:
-        product_runtime.change_admin_password(body.current_password, body.new_password)
+        if role == "admin":
+            product_runtime.change_admin_password(body.current_password, body.new_password)
+            token = _issue_session_token("admin", role="admin")
+        else:
+            console_auth.change_console_user_password(username, body.current_password, body.new_password)
+            token = _issue_session_token(username, role=role)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
-    token = _issue_session_token("admin")
     _set_session_cookie(response, request, token)
-    return {"ok": True, "message": "管理员密码已更新，当前会话已自动刷新"}
+    return {"ok": True, "message": "密码已更新，当前会话已自动刷新"}
+
+
+class CreateConsoleUserRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(min_length=3, max_length=48)
+    display_name: str = Field(min_length=1, max_length=120)
+    password: str = Field(min_length=6, max_length=128)
+    role: str = Field(default="qa", pattern=r"^(qa|pm|operator)$")
+    feishu_open_id: str = Field(default="", max_length=128)
+
+
+class UpdateConsoleUserRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    display_name: str | None = Field(default=None, min_length=1, max_length=120)
+    password: str | None = Field(default=None, min_length=6, max_length=128)
+    feishu_open_id: str | None = Field(default=None, max_length=128)
+    enabled: bool | None = None
+
+
+@app.get("/api/product/users")
+def list_platform_users():
+    return {"items": console_auth.list_console_users()}
+
+
+@app.post("/api/product/users")
+def create_platform_user(body: CreateConsoleUserRequest):
+    try:
+        user = console_auth.create_console_user(
+            body.username, body.display_name, body.password,
+            role=body.role, feishu_open_id=body.feishu_open_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except Exception as exc:
+        if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
+            raise HTTPException(409, f"账号 {body.username} 已存在") from None
+        raise HTTPException(500, f"创建账号失败: {exc}") from None
+    return {"ok": True, "user": user, "message": f"已创建独立账号 {user['username']} ({user['role'].upper()})"}
+
+
+@app.put("/api/product/users/{user_id}")
+def update_platform_user(user_id: int, body: UpdateConsoleUserRequest):
+    try:
+        user = console_auth.update_console_user(
+            user_id,
+            display_name=body.display_name,
+            password=body.password,
+            feishu_open_id=body.feishu_open_id,
+            enabled=body.enabled,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    if not user:
+        raise HTTPException(404, "账号不存在或未提供更新字段")
+    return {"ok": True, "user": user, "message": f"账号 {user['username']} 已更新"}
 
 
 @app.get("/login")

@@ -110,6 +110,10 @@ def defaults():
         "model_reasoning_effort": "",
         "model_api_style": "auto",
         "ai_semantic_routing_enabled": True,
+        "require_contract_approval": False,
+        "max_ai_iterations": 5,
+        "zentao_enabled": False,
+        "zentao_url": "",
     }
 
 
@@ -429,6 +433,11 @@ def initialize_db():
             versions = [row[0] for row in conn.execute("SELECT version FROM schema_versions ORDER BY version")]
             if versions != list(range(1, 9)):
                 raise RuntimeError("Product bootstrap requires a fresh or already initialized product database")
+            sources = Path(__file__).parent
+            v2_mig = sources / "migrations" / "012_v2_multi_repo_workflow.sql"
+            if v2_mig.is_file():
+                conn.execute(v2_mig.read_text(encoding="utf-8"))
+                conn.execute((sources / "product_grants.sql").read_text(encoding="utf-8"))
             return
         for user in ROLES.values():
             conn.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(

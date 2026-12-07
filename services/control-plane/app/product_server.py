@@ -178,6 +178,17 @@ PUBLIC_PATHS = {
 }
 
 
+def _expected_internal_feishu_auth() -> str:
+    try:
+        feishu_cfg = product_runtime.read_role("feishu")
+        ikey = str(feishu_cfg.get("feishu_identity_key") or "").strip()
+        if not ikey:
+            return ""
+        return hashlib.sha256(("fde-internal-v2:" + ikey).encode("utf-8")).hexdigest()
+    except Exception:
+        return ""
+
+
 @app.middleware("http")
 async def product_boundary(request: Request, call_next):
     path = request.url.path
@@ -185,6 +196,17 @@ async def product_boundary(request: Request, call_next):
         request.state.console_user = "admin"
         request.state.console_role = "admin"
         request.state.console_auth_mode = "local"
+        return await call_next(request)
+
+    if path.startswith("/internal/v2/feishu-requirement"):
+        expected = _expected_internal_feishu_auth()
+        provided = request.headers.get("x-fde-internal-auth", "")
+        if (request.headers.get("host") != "fde-product-console:18095"
+                or not expected or not hmac.compare_digest(expected, provided)):
+            return JSONResponse({"detail": "内部接口未授权"}, status_code=403)
+        request.state.console_user = "feishu-intake"
+        request.state.console_role = "admin"
+        request.state.console_auth_mode = "internal"
         return await call_next(request)
 
     origin = os.getenv("FDE_CONSOLE_PUBLIC_ORIGIN", "http://127.0.0.1:18095").rstrip("/")
@@ -384,6 +406,45 @@ def login_page():
 @app.get("/")
 def root_console():
     return FileResponse(BASE_DIR / "static" / "console.html")
+
+
+class InternalFeishuRequirementRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=8000)
+    chat_id: str = Field(default="", max_length=128)
+    message_id: str = Field(default="", max_length=128)
+    sender_open_id: str = Field(default="", max_length=128)
+    reporter_name: str = Field(default="feishu-user", max_length=120)
+    explicit_project_ids: list[int] = Field(default_factory=list, max_length=20)
+
+
+@app.post("/internal/v2/feishu-requirement")
+def internal_feishu_create_requirement(body: InternalFeishuRequirementRequest):
+    from . import requirement_engine
+    try:
+        return requirement_engine.create_requirement_from_feishu(
+            title=body.title,
+            description=body.description,
+            chat_id=body.chat_id,
+            message_id=body.message_id,
+            sender_open_id=body.sender_open_id,
+            reporter_name=body.reporter_name,
+            explicit_project_ids=body.explicit_project_ids or None,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(500, f"v2 跨仓建单失败: {exc}") from None
+
+
+@app.get("/internal/v2/feishu-requirement/{req_id}/status")
+def internal_feishu_requirement_status(req_id: str):
+    from . import requirement_engine
+    info = requirement_engine.get_requirement_status_summary(req_id)
+    if not info:
+        raise HTTPException(404, "requirement-not-found")
+    return info
 
 
 @app.get("/health")

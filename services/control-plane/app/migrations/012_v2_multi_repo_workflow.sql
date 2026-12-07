@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS requirements (
     contract_approved_by  text NOT NULL DEFAULT '',
     contract_approved_at  timestamptz,
     source_chat_id        varchar(128) NOT NULL DEFAULT '',
+    source_message_id     varchar(128) NOT NULL DEFAULT '',
     reporter_name         text NOT NULL DEFAULT '',
     reporter_open_id      varchar(128) NOT NULL DEFAULT '',
     test_deploy_info      jsonb NOT NULL DEFAULT '{}'::jsonb,
@@ -124,3 +125,6 @@ CREATE TABLE IF NOT EXISTS release_batches (
     created_at        timestamptz NOT NULL DEFAULT now(),
     updated_at        timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE requirements ADD COLUMN IF NOT EXISTS source_message_id varchar(128) NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_requirements_source_message_id ON requirements (source_message_id) WHERE source_message_id <> '';

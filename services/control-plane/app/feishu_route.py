@@ -1,11 +1,23 @@
 """Optional authenticated internal route. Registering it never enables intake."""
 import base64
+import hashlib
 from urllib.parse import quote
 
+import httpx
 from fastapi import HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
-from .feishu_intake import IntakeError, PostgresIntake, parse_signed
+from . import product_runtime
+from .feishu_intake import (
+    IntakeError,
+    PostgresIntake,
+    REPOSITORY_FIELD,
+    command,
+    parse_binding_role,
+    parse_signed,
+    result_command,
+    status_command,
+)
 
 
 def register(app,git_request):
@@ -71,6 +83,78 @@ def register(app,git_request):
             member_provider=member,baseline_provider=baseline,
             ai_router_config=settings.get('ai_router'))
 
+    def _v2_internal_headers(settings):
+        ikey = str(settings.get('feishu_identity_key') or '').strip()
+        if not ikey:
+            return None
+        tok = hashlib.sha256(('fde-internal-v2:' + ikey).encode('utf-8')).hexdigest()
+        return {'Host': 'fde-product-console:18095', 'X-FDE-Internal-Auth': tok}
+
+    def _try_v2_feishu_intake(settings, relay, message, journal):
+        if not product_runtime.enabled():
+            return None
+        headers = _v2_internal_headers(settings)
+        if not headers:
+            return None
+        title, description = command(message)
+        with app.state.pool.connection() as conn:
+            _, binding = journal._resolve_binding(conn, relay, message)
+            projects = conn.execute('SELECT id, path FROM projects ORDER BY id').fetchall()
+        role, reporter_label = parse_binding_role(binding.get('reason'))
+        reporter_name = reporter_label or str(binding.get('gitlab_username') or 'feishu-user')
+
+        # Only pin a single project if the message explicitly wrote `仓库：xxx`
+        explicit_pids = []
+        explicit_hints = REPOSITORY_FIELD.findall(description)
+        if explicit_hints:
+            for hint in explicit_hints:
+                key = hint.strip().casefold()
+                for p in projects:
+                    if p['path'].casefold() == key or ('/' not in key and p['path'].rsplit('/', 1)[-1].casefold() == key):
+                        if int(p['id']) not in explicit_pids:
+                            explicit_pids.append(int(p['id']))
+
+        clean_title = title[9:].strip() if title.startswith('FDE-AUTO ') else title
+        payload = {
+            'title': clean_title or title,
+            'description': description,
+            'chat_id': message.chat_id,
+            'message_id': message.message_id,
+            'sender_open_id': message.sender_open_id,
+            'reporter_name': reporter_name,
+            'explicit_project_ids': explicit_pids,
+        }
+        try:
+            with httpx.Client(timeout=9.5, follow_redirects=False, trust_env=False) as client:
+                resp = client.post(
+                    'http://fde-product-console:18095/internal/v2/feishu-requirement',
+                    json=payload,
+                    headers=headers,
+                )
+            if resp.status_code == 200:
+                return resp.json()
+        except Exception:
+            return None
+        return None
+
+    def _try_v2_status(settings, task_id):
+        if not product_runtime.enabled():
+            return None
+        headers = _v2_internal_headers(settings)
+        if not headers:
+            return None
+        try:
+            with httpx.Client(timeout=5.0, follow_redirects=False, trust_env=False) as client:
+                resp = client.get(
+                    f'http://fde-product-console:18095/internal/v2/feishu-requirement/{task_id}/status',
+                    headers=headers,
+                )
+            if resp.status_code == 200:
+                return resp.json()
+        except Exception:
+            return None
+        return None
+
     @app.post('/internal/feishu/messages')
     async def intake(request: Request):
         settings=app.state.settings
@@ -78,6 +162,9 @@ def register(app,git_request):
             raise HTTPException(404,'飞书任务收件未启用')
         try:
             relay,message,journal=await journal_for(request)
+            v2_res = await run_in_threadpool(_try_v2_feishu_intake, settings, relay, message, journal)
+            if v2_res is not None:
+                return v2_res
             return await run_in_threadpool(journal.accept,relay,message)
         except IntakeError as exc:raise HTTPException(exc.status,exc.code) from None
 
@@ -88,7 +175,15 @@ def register(app,git_request):
             raise HTTPException(404,'飞书任务状态查询未启用')
         try:
             relay,message,journal=await journal_for(request)
-            return await run_in_threadpool(journal.status,relay,message)
+            try:
+                return await run_in_threadpool(journal.status,relay,message)
+            except IntakeError as exc:
+                if exc.status == 404:
+                    tid = status_command(message)
+                    v2_st = await run_in_threadpool(_try_v2_status, settings, str(tid))
+                    if v2_st is not None:
+                        return v2_st
+                raise
         except IntakeError as exc:raise HTTPException(exc.status,exc.code) from None
 
     @app.post('/internal/feishu/cancel')
@@ -108,5 +203,13 @@ def register(app,git_request):
             raise HTTPException(404,'飞书任务结果查询未启用')
         try:
             relay,message,journal=await journal_for(request)
-            return await run_in_threadpool(journal.result,relay,message)
+            try:
+                return await run_in_threadpool(journal.result,relay,message)
+            except IntakeError as exc:
+                if exc.status == 404:
+                    tid = result_command(message)
+                    v2_st = await run_in_threadpool(_try_v2_status, settings, str(tid))
+                    if v2_st is not None:
+                        return v2_st
+                raise
         except IntakeError as exc:raise HTTPException(exc.status,exc.code) from None

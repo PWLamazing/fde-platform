@@ -2011,3 +2011,371 @@ def get_requirement_detail(req_id: str, *, gl_user: dict[str, Any] | None = None
         "require_contract_approval": bool(settings.get("require_contract_approval", False)),
         "zentao_enabled": bool(settings.get("zentao_enabled", False)),
     }
+
+
+# ======================== Feishu Direct Multi-Repo Intake ========================
+
+def _fast_classify_projects(
+    title: str,
+    description: str,
+    projects: list[dict[str, Any]],
+    explicit_project_ids: list[int] | None = None,
+) -> tuple[list[int], str]:
+    """Fast (<6s) cross-repo classifier for Feishu intake (no GitLab file downloads)."""
+    valid_ids = [int(p["id"]) for p in projects]
+    if explicit_project_ids:
+        chosen = [pid for pid in explicit_project_ids if pid in valid_ids]
+        if chosen:
+            return chosen, "按指令显式指定的仓库路由"
+    if len(projects) <= 1:
+        return valid_ids, "当前系统仅启用 1 个仓库"
+
+    # Build compact metadata summary for fast LLM classification
+    catalog = []
+    for p in projects:
+        cfg = p.get("current_config") or {}
+        mods = [
+            {
+                "key": m.get("key"),
+                "name": m.get("name"),
+                "keywords": m.get("keywords") or [],
+                "paths": m.get("path_prefixes") or [],
+            }
+            for m in (cfg.get("modules") or [])
+            if isinstance(m, dict)
+        ]
+        catalog.append({
+            "project_id": int(p["id"]),
+            "label": p["label"],
+            "path": p["path"],
+            "allowed_paths": cfg.get("allowed_paths") or [],
+            "modules": mods,
+        })
+
+    sys_prompt = (
+        "你是多仓库研发路由器。根据业务需求判断需要改动哪些代码仓库（可能是单仓，也可能是前后端多仓同时改动）。\n"
+        "判断准则：\n"
+        "- 仅涉及纯页面颜色/布局/CSS文案调整 → 仅选前端仓；\n"
+        "- 仅涉及后端接口逻辑/存储/服务内部处理且无需界面改动 → 仅选后端仓；\n"
+        "- 涉及新增业务字段、新增功能模块、新增查询/列表/提交项、或同时提及页面样式与新增数据字段 → **必须同时选中后端仓和前端仓**！\n"
+        '严格输出 JSON：{"project_ids": [2, 1], "reason": "一句话说明为什么涉及这些仓库"}'
+    )
+    usr_prompt = json.dumps(
+        {"title": title, "description": description, "projects": catalog},
+        ensure_ascii=False,
+    )
+    try:
+        res = _call_llm_json(sys_prompt, usr_prompt, timeout=6.5)
+        picked = []
+        for x in (res.get("project_ids") or []):
+            if isinstance(x, int) and x in valid_ids and x not in picked:
+                picked.append(x)
+        if picked:
+            return picked, str(res.get("reason") or "AI 跨仓语义识别")
+    except Exception:
+        pass
+
+    # Deterministic heuristic fallback (fast & covers front + back keywords)
+    full_text = f"{title}\n{description}".lower()
+    front_hints = ("页面", "按钮", "样式", "颜色", "css", "html", "前端", "表单", "输入框", "界面", "展示", "布局")
+    back_hints = ("后端", "接口", "api", "字段", "数据", "存储", "保存", "查询", "列表", "统计", "数量", "校验", "服务", "数据库", "server")
+    need_front = any(k in full_text for k in front_hints)
+    need_back = any(k in full_text for k in back_hints)
+    picked = []
+    for p in projects:
+        hint = f"{p.get('path', '')} {p.get('label', '')}".lower()
+        is_back = any(k in hint for k in ("back", "api", "server", "后端"))
+        is_front = any(k in hint for k in ("front", "web", "ui", "前端"))
+        if (is_back and need_back) or (is_front and need_front):
+            picked.append(int(p["id"]))
+    if not picked:
+        picked = list(valid_ids)
+    return picked, "跨仓关键词智能路由（LLM 降级兜底）"
+
+
+def _aggregate_routing_across_projects(
+    projects: list[dict[str, Any]],
+    title: str,
+    description: str,
+    classify_reason: str,
+) -> dict[str, Any]:
+    """Run module_router on every involved repository and combine owners/reviewers/modules."""
+    repo_labels = []
+    combined_modules = []
+    owners_map: dict[int, dict[str, Any]] = {}
+    reviewers_map: dict[int, dict[str, Any]] = {}
+
+    # Sort backend first (deploy_order ASC) so display order is consistent
+    ordered = sorted(projects, key=lambda p: (_infer_deploy_order(p), int(p["id"])))
+    for p in ordered:
+        cfg = p.get("current_config") or {}
+        mods = cfg.get("modules") or []
+        repo_labels.append(f"{p['label']} ({p['path']})")
+        routed = resolve_mr_assignment(
+            mods,
+            changed_paths=[],
+            title=title,
+            description=description,
+        )
+        for m in (routed.get("matched_modules") or []):
+            m_copy = dict(m)
+            m_copy["name"] = f"[{p['label']}] {m.get('name') or m.get('key')}"
+            reasons = list(m.get("reasons") or [])
+            if classify_reason and not reasons:
+                reasons.append(classify_reason)
+            m_copy["reasons"] = reasons
+            combined_modules.append(m_copy)
+        for o in (routed.get("owners") or []):
+            if isinstance(o, dict) and o.get("id"):
+                owners_map[int(o["id"])] = o
+        for r in (routed.get("reviewers") or []):
+            if isinstance(r, dict) and r.get("id"):
+                reviewers_map[int(r["id"])] = r
+        # Fallback to default module owner/reviewer if resolve returned none
+        if not (routed.get("owners") or []) and mods:
+            dmod = next((x for x in mods if isinstance(x, dict) and x.get("is_default")), mods[0])
+            if isinstance(dmod, dict):
+                o = dmod.get("owner") or {}
+                if o.get("id"):
+                    owners_map[int(o["id"])] = o
+                rv = dmod.get("reviewer") or {}
+                if rv.get("id"):
+                    reviewers_map[int(rv["id"])] = rv
+
+    return {
+        "repository": " + ".join(repo_labels),
+        "routed_modules": combined_modules,
+        "routed_owners": list(owners_map.values()),
+        "routed_reviewers": list(reviewers_map.values()),
+    }
+
+
+def _finalize_feishu_requirement_async(
+    req_id: str,
+    code: str,
+    title: str,
+    description: str,
+    chosen_projects: list[dict[str, Any]],
+    reporter_name: str,
+    source_chat_id: str,
+) -> None:
+    """Background worker: generate locked api_contract + subtasks and start AI coding (or pause for contract review)."""
+    try:
+        settings = _load_settings()
+        require_approval = bool(settings.get("require_contract_approval", False))
+        max_iters = max(1, min(15, int(settings.get("max_ai_iterations") or 5)))
+        branch_name = f"fde/{code.lower()}"
+        chosen_ids = [int(p["id"]) for p in chosen_projects]
+        proj_map = {int(p["id"]): p for p in chosen_projects}
+
+        plan = _plan_with_llm(title, description, chosen_projects, chosen_ids)
+        next_status = "contract_review" if require_approval else "in_dev"
+
+        subtask_ids: list[str] = []
+        with _db("control") as conn:
+            conn.execute(
+                """
+                UPDATE requirements
+                SET status = %s,
+                    api_contract = %s,
+                    contract_approved_by = %s,
+                    contract_approved_at = %s,
+                    updated_at = now()
+                WHERE id = %s
+                """,
+                (
+                    next_status,
+                    Jsonb(plan["api_contract"]),
+                    "" if require_approval else "auto-approved",
+                    None if require_approval else datetime.datetime.now(datetime.timezone.utc),
+                    req_id,
+                ),
+            )
+            for sub in plan["subtasks"]:
+                sid = str(uuid4())
+                subtask_ids.append(sid)
+                proj = proj_map[sub["project_id"]]
+                cfg = proj.get("current_config") or {}
+                default_branch = cfg.get("default_branch") or "main"
+                st_b, b_data = _gitlab_api(
+                    "GET",
+                    f"/api/v4/projects/{proj['gitlab_project_id']}/repository/branches/{urllib.parse.quote(default_branch, safe='')}",
+                )
+                base_sha = str((b_data.get("commit") or {}).get("id") or "") if st_b == 200 and isinstance(b_data, dict) else ""
+                conn.execute(
+                    """
+                    INSERT INTO requirement_subtasks
+                        (id, requirement_id, project_id, branch_name, base_main_sha,
+                         current_head_sha, execution_owner, iteration_count, max_iterations,
+                         subtask_spec, status, deploy_order)
+                    VALUES (%s, %s, %s, %s, %s, '', 'ai', 0, %s, %s, %s, %s)
+                    ON CONFLICT (requirement_id, project_id) DO NOTHING
+                    """,
+                    (
+                        sid,
+                        req_id,
+                        sub["project_id"],
+                        branch_name,
+                        base_sha,
+                        max_iters,
+                        sub["spec"],
+                        "queued" if require_approval else "ai_working",
+                        sub["deploy_order"],
+                    ),
+                )
+
+        if require_approval:
+            mentions: list[tuple[str, str]] = []
+            for sub in plan["subtasks"]:
+                mentions.extend(_project_people_mentions(proj_map[sub["project_id"]].get("current_config") or {}, "owner"))
+            _feishu_notify(
+                source_chat_id,
+                f"📜 [FDE {code}] 跨仓接口契约已生成，等待研发确认后开工！\n"
+                f"- 涉及仓库：{', '.join(proj_map[s['project_id']]['label'] for s in plan['subtasks'])}\n"
+                f"- 契约摘要：{(plan['api_contract'] or {}).get('summary') or title}\n"
+                f"请代码负责人打开 FDE「需求协同看板」核对并点击「确认接口契约并启动 AI 开发」。",
+                mentions=mentions,
+            )
+        else:
+            for sid in subtask_ids:
+                launch_subtask_ai_async(sid, trigger_type="initial", actor_name=reporter_name, feedback_text="")
+    except Exception as exc:
+        with _db("control") as conn:
+            conn.execute(
+                "UPDATE requirements SET api_contract = jsonb_set(api_contract, '{plan_error}', to_jsonb(%s::text)), updated_at = now() WHERE id = %s",
+                (str(exc)[:500], req_id),
+            )
+
+
+def create_requirement_from_feishu(
+    *,
+    title: str,
+    description: str,
+    chat_id: str,
+    message_id: str,
+    sender_open_id: str,
+    reporter_name: str,
+    explicit_project_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """Fast (<6s) Feishu entry point into v2 Multi-Repo Requirement Engine.
+
+    Returns a receipt compatible with `fde-feishu-bridge`'s `task_intake.go` so the bot
+    immediately replies in-group with native `<at>` mentions for ALL matched repos' owners
+    and sends 1-on-1 Feishu DMs to every routed owner!
+    """
+    projects = _load_registered_projects()
+    enabled_projects = [p for p in projects if (p.get("current_config") or {}).get("enabled", True)]
+    if not enabled_projects:
+        enabled_projects = projects
+    if not enabled_projects:
+        raise ValueError("尚未登记任何已启用的代码仓库")
+
+    # Idempotency check by Feishu message_id
+    if message_id:
+        with _db("console") as conn:
+            existing = conn.execute(
+                "SELECT id, code, title, description FROM requirements WHERE source_message_id = %s LIMIT 1",
+                (message_id,),
+            ).fetchone()
+        if existing:
+            with _db("console") as conn:
+                sub_rows = conn.execute(
+                    "SELECT project_id FROM requirement_subtasks WHERE requirement_id = %s",
+                    (str(existing["id"]),),
+                ).fetchall()
+            sub_pids = [int(r["project_id"]) for r in sub_rows]
+            chosen = [p for p in enabled_projects if int(p["id"]) in sub_pids] or enabled_projects
+            routing = _aggregate_routing_across_projects(chosen, existing["title"], existing["description"], "重复回执重放")
+            return {
+                "task_id": str(existing["id"]),
+                "requirement_code": existing["code"],
+                "mode": "intake-only",
+                "execution_started": False,
+                "replayed": True,
+                "auto_repair": True,
+                "routing_stage": "v2-multi-repo-planner",
+                "module_key": "multi-repo" if len(chosen) > 1 else "default",
+                **routing,
+            }
+
+    picked_ids, classify_reason = _fast_classify_projects(title, description, enabled_projects, explicit_project_ids)
+    chosen_projects = [p for p in enabled_projects if int(p["id"]) in picked_ids]
+    routing = _aggregate_routing_across_projects(chosen_projects, title, description, classify_reason)
+
+    req_id = str(uuid4())
+    code = _generate_requirement_code()
+    with _db("control") as conn:
+        conn.execute(
+            """
+            INSERT INTO requirements
+                (id, code, title, description, status, api_contract,
+                 source_chat_id, source_message_id, reporter_name, reporter_open_id)
+            VALUES (%s, %s, %s, %s, 'planning', %s, %s, %s, %s, %s)
+            """,
+            (
+                req_id,
+                code,
+                title.strip()[:200],
+                description.strip(),
+                Jsonb({"summary": f"AI 正在跨仓生成接口契约（{classify_reason}）...", "endpoints": [], "shared_conventions": []}),
+                chat_id,
+                message_id,
+                reporter_name,
+                sender_open_id,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(0,%s,%s,'v2.feishu.requirement.create','ok',%s)",
+            (
+                reporter_name,
+                int(chosen_projects[0]["id"]),
+                Jsonb({"requirement_id": req_id, "code": code, "project_ids": picked_ids, "reason": classify_reason}),
+            ),
+        )
+
+    # Kick off full contract planning + subtask AI coding asynchronously so Feishu replies in ~2s!
+    threading.Thread(
+        target=_finalize_feishu_requirement_async,
+        args=(req_id, code, title, description, chosen_projects, reporter_name, chat_id),
+        daemon=True,
+    ).start()
+
+    return {
+        "task_id": req_id,
+        "requirement_code": code,
+        "mode": "intake-only",
+        "execution_started": False,
+        "replayed": False,
+        "auto_repair": True,
+        "routing_stage": "v2-multi-repo-planner",
+        "module_key": "multi-repo" if len(chosen_projects) > 1 else (routing["routed_modules"][0].get("key", "default") if routing["routed_modules"] else "default"),
+        **routing,
+    }
+
+
+def get_requirement_status_summary(req_id: str) -> dict[str, Any] | None:
+    try:
+        UUID(str(req_id))
+    except ValueError:
+        return None
+    with _db("console") as conn:
+        req = conn.execute("SELECT id, code, title, status, updated_at FROM requirements WHERE id = %s", (req_id,)).fetchone()
+        if not req:
+            return None
+        subs = conn.execute(
+            "SELECT p.label, s.status, s.branch_name, s.dev_mr_iid, s.main_mr_iid "
+            "FROM requirement_subtasks s JOIN projects p ON p.id = s.project_id "
+            "WHERE s.requirement_id = %s ORDER BY s.deploy_order ASC",
+            (req_id,),
+        ).fetchall()
+    return {
+        "task_id": str(req["id"]),
+        "status": f"{req['code']} · {req['status']}",
+        "mode": "read-only-status",
+        "result": {
+            "code": req["code"],
+            "title": req["title"],
+            "status": req["status"],
+            "subtasks": [dict(s) for s in subs],
+        },
+    }

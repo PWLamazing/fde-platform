@@ -1861,12 +1861,47 @@ def maintainer_reject_main(subtask_id: str, *, gl_token: str, gl_user: dict[str,
     return get_requirement_detail(req_id)
 
 
-def list_requirements(status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+def _user_accessible_project_ids(gl_user: dict[str, Any] | None, gl_token: str | None) -> set[int] | None:
+    """Return set of local `projects.id` accessible to the GitLab SSO member, or None if unrestricted."""
+    if not gl_user or not gl_token:
+        return set()
+    if gl_user.get("is_admin"):
+        return None
+    accessible_local_ids: set[int] = set()
+    with _db("console") as conn:
+        proj_rows = conn.execute("SELECT id, gitlab_project_id FROM projects").fetchall()
+    uid = gl_user["id"]
+    for p in proj_rows:
+        gpid = int(p["gitlab_project_id"])
+        m_st, member = _gitlab_api("GET", f"/api/v4/projects/{gpid}/members/all/{uid}", token=gl_token, use_bearer=True)
+        if m_st == 200 and isinstance(member, dict) and member.get("state") == "active" and int(member.get("access_level") or 0) >= 10:
+            accessible_local_ids.add(int(p["id"]))
+    return accessible_local_ids
+
+
+def list_requirements(
+    status: str | None = None,
+    limit: int = 50,
+    *,
+    role: str = "admin",
+    gl_user: dict[str, Any] | None = None,
+    gl_token: str | None = None,
+) -> list[dict[str, Any]]:
     clauses = []
     params: list[Any] = []
     if status:
         clauses.append("r.status = %s")
         params.append(status)
+    if role == "member":
+        allowed_pids = _user_accessible_project_ids(gl_user, gl_token)
+        if allowed_pids is not None:
+            if not allowed_pids:
+                return []
+            clauses.append(
+                "(EXISTS (SELECT 1 FROM requirement_subtasks s WHERE s.requirement_id = r.id AND s.project_id = ANY(%s)) "
+                "OR (r.status = 'planning' AND NOT EXISTS (SELECT 1 FROM requirement_subtasks s WHERE s.requirement_id = r.id)))"
+            )
+            params.append(list(allowed_pids))
     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     params.append(int(limit))
     with _db("console") as conn:
@@ -1887,7 +1922,13 @@ def list_requirements(status: str | None = None, limit: int = 50) -> list[dict[s
     return [dict(r) for r in reqs]
 
 
-def get_requirement_detail(req_id: str, *, gl_user: dict[str, Any] | None = None, gl_token: str | None = None) -> dict[str, Any]:
+def get_requirement_detail(
+    req_id: str,
+    *,
+    role: str = "admin",
+    gl_user: dict[str, Any] | None = None,
+    gl_token: str | None = None,
+) -> dict[str, Any]:
     with _db("console") as conn:
         req = conn.execute("SELECT * FROM requirements WHERE id = %s", (req_id,)).fetchone()
         if not req:
@@ -1926,82 +1967,95 @@ def get_requirement_detail(req_id: str, *, gl_user: dict[str, Any] | None = None
     for it in iters:
         iters_by_sub.setdefault(str(it["subtask_id"]), []).append(dict(it))
 
+    total_subs = len(subs)
+    dev_merged_subs = sum(1 for x in subs if x["status"] in ("merged_to_dev", "main_mr_open", "merged_to_main"))
+    main_merged_subs = sum(1 for x in subs if x["status"] == "merged_to_main")
+    hidden_count = 0
+
     enriched_subs = []
     for raw_s in subs:
         s = dict(raw_s)
         gpid = int(s["gitlab_project_id"])
         cfg = s.pop("project_config", None) or {}
-        default_branch = str(cfg.get("default_branch") or "main")
-        branch_name = str(s["branch_name"])
-        enc_b = urllib.parse.quote(branch_name, safe="")
 
-        # Live GitLab branch inspection: cumulative diff vs main + commit timeline + human drift detection
-        live_head = None
-        human_drift = None
-        diffs: list[dict[str, Any]] = []
-        commits: list[dict[str, Any]] = []
-        st_b, b_data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/{enc_b}")
-        if st_b == 200 and isinstance(b_data, dict):
-            c_obj = b_data.get("commit") or {}
-            live_head = str(c_obj.get("id") or "")
-            if live_head and s.get("current_head_sha") and live_head != s["current_head_sha"]:
-                human_drift = {
-                    "live_sha": live_head,
-                    "recorded_sha": s["current_head_sha"],
-                    "author_name": c_obj.get("author_name") or "",
-                    "commit_title": c_obj.get("title") or "",
-                    "committed_date": c_obj.get("committed_date") or "",
-                }
-            st_cmp, cmp_data = _gitlab_api(
-                "GET",
-                f"/api/v4/projects/{gpid}/repository/compare?from={urllib.parse.quote(default_branch, safe='')}&to={enc_b}",
-            )
-            if st_cmp == 200 and isinstance(cmp_data, dict):
-                diffs = [
-                    {
-                        "old_path": d.get("old_path"),
-                        "new_path": d.get("new_path"),
-                        "new_file": bool(d.get("new_file")),
-                        "deleted_file": bool(d.get("deleted_file")),
-                        "diff": str(d.get("diff") or "")[:16000],
-                    }
-                    for d in (cmp_data.get("diffs") or [])[:30]
-                    if isinstance(d, dict)
-                ]
-                for c in (cmp_data.get("commits") or [])[:30]:
-                    if isinstance(c, dict):
-                        aname = str(c.get("author_name") or "")
-                        commits.append({
-                            "id": str(c.get("id") or ""),
-                            "short_id": str(c.get("short_id") or str(c.get("id") or "")[:8]),
-                            "title": str(c.get("title") or ""),
-                            "author_name": aname,
-                            "is_ai": aname.lower().startswith("fde"),
-                            "created_at": c.get("created_at") or "",
-                        })
-
-        # Compute current user's live GitLab access level on this repo
+        # Compute current user's live GitLab access level on this repo FIRST (fail-closed!)
         user_level = 0
         if gl_user and gl_token:
             if gl_user.get("is_admin"):
                 user_level = 50
             else:
                 m_st, member = _gitlab_api("GET", f"/api/v4/projects/{gpid}/members/all/{gl_user['id']}", token=gl_token, use_bearer=True)
-                if m_st == 200 and isinstance(member, dict):
+                if m_st == 200 and isinstance(member, dict) and member.get("state") == "active":
                     user_level = int(member.get("access_level") or 0)
+
+        # Strict repository isolation for GitLab SSO members: never expose unauthorized repos or their code!
+        if role == "member" and user_level < 10:
+            hidden_count += 1
+            continue
+
+        default_branch = str(cfg.get("default_branch") or "main")
+        branch_name = str(s["branch_name"])
+        enc_b = urllib.parse.quote(branch_name, safe="")
+
+        live_head = None
+        human_drift = None
+        diffs: list[dict[str, Any]] = []
+        commits: list[dict[str, Any]] = []
+
+        # Independent QA accounts test the integrated platform and do not need raw source code diffs
+        if role != "qa":
+            st_b, b_data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/{enc_b}")
+            if st_b == 200 and isinstance(b_data, dict):
+                c_obj = b_data.get("commit") or {}
+                live_head = str(c_obj.get("id") or "")
+                if live_head and s.get("current_head_sha") and live_head != s["current_head_sha"]:
+                    human_drift = {
+                        "live_sha": live_head,
+                        "recorded_sha": s["current_head_sha"],
+                        "author_name": c_obj.get("author_name") or "",
+                        "commit_title": c_obj.get("title") or "",
+                        "committed_date": c_obj.get("committed_date") or "",
+                    }
+                st_cmp, cmp_data = _gitlab_api(
+                    "GET",
+                    f"/api/v4/projects/{gpid}/repository/compare?from={urllib.parse.quote(default_branch, safe='')}&to={enc_b}",
+                )
+                if st_cmp == 200 and isinstance(cmp_data, dict):
+                    diffs = [
+                        {
+                            "old_path": d.get("old_path"),
+                            "new_path": d.get("new_path"),
+                            "new_file": bool(d.get("new_file")),
+                            "deleted_file": bool(d.get("deleted_file")),
+                            "diff": str(d.get("diff") or "")[:16000],
+                        }
+                        for d in (cmp_data.get("diffs") or [])[:30]
+                        if isinstance(d, dict)
+                    ]
+                    for c in (cmp_data.get("commits") or [])[:30]:
+                        if isinstance(c, dict):
+                            aname = str(c.get("author_name") or "")
+                            commits.append({
+                                "id": str(c.get("id") or ""),
+                                "short_id": str(c.get("short_id") or str(c.get("id") or "")[:8]),
+                                "title": str(c.get("title") or ""),
+                                "author_name": aname,
+                                "is_ai": aname.lower().startswith("fde"),
+                                "created_at": c.get("created_at") or "",
+                            })
 
         s["live_head_sha"] = live_head or s.get("current_head_sha") or ""
         s["human_drift"] = human_drift
         s["diffs"] = diffs
         s["commits"] = commits
         s["iterations"] = iters_by_sub.get(str(s["id"]), [])
-        s["clone_url_http"] = f"{gl_public}/{s['project_path']}.git" if gl_public else ""
+        s["clone_url_http"] = f"{gl_public}/{s['project_path']}.git" if (gl_public and role != "qa") else ""
         s["takeover_commands"] = (
             f"git fetch origin\n"
             f"git checkout -B {branch_name} origin/{branch_name}\n"
             f"# 修改代码并自测后提交推送：\n"
             f"git add . && git commit -m \"fix({req['code']}): 人工调整\" && git push origin {branch_name}"
-        )
+        ) if role != "qa" else ""
         s["user_permissions"] = {
             "access_level": user_level,
             "can_owner_review": user_level >= 30,
@@ -2012,9 +2066,19 @@ def get_requirement_detail(req_id: str, *, gl_user: dict[str, Any] | None = None
         s["prod_jenkins_job"] = str(cfg.get("prod_jenkins_job") or "")
         enriched_subs.append(s)
 
+    if role == "member" and total_subs > 0 and not enriched_subs:
+        raise PermissionError("您当前登录的 GitLab 账号不是该需求涉及项目的成员，无权查看该需求")
+
     return {
         "requirement": dict(req),
         "subtasks": enriched_subs,
+        "hidden_subtask_summary": {
+            "total": total_subs,
+            "visible": len(enriched_subs),
+            "other_count": hidden_count,
+            "dev_merged": dev_merged_subs,
+            "main_merged": main_merged_subs,
+        },
         "defects": [dict(d) for d in defects],
         "release_batches": [dict(b) for b in batches],
         "require_contract_approval": bool(settings.get("require_contract_approval", False)),

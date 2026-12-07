@@ -43,9 +43,9 @@
             <span class="nav-label">需求协同看板</span>
             <span id="nav-reqs-count" class="nav-badge num">0</span>
           </button>
-          <button class="nav-item" data-tab="tab-tasks" data-title="多项目任务与代码 Diff" data-non-qa="true">
+          <button class="nav-item" data-tab="tab-tasks" data-title="历史单仓任务 (v1 归档)" data-admin-only="true">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-            <span class="nav-label">任务与代码 Diff</span>
+            <span class="nav-label">历史单仓任务 (v1)</span>
             <span id="nav-tasks-count" class="nav-badge num">0</span>
           </button>
           <button class="nav-item" data-tab="tab-pipeline" data-title="构建与测试发布中心" data-admin-only="true">
@@ -103,7 +103,7 @@
           <button id="btn-gitlab-identity" class="btn btn-outline btn-sm" type="button" title="绑定本人的 GitLab OAuth 审核身份">关联 GitLab 身份</button>
           <button id="btn-refresh-all" class="btn btn-outline btn-sm" type="button">刷新状态</button>
           <button id="btn-topbar-new-req" class="btn btn-primary btn-sm" type="button">＋ 发起业务需求</button>
-          <button id="btn-topbar-new-task" class="btn btn-outline btn-sm" type="button" data-non-qa="true">飞书单仓指令</button>
+          <button id="btn-topbar-new-task" class="btn btn-outline btn-sm" type="button" data-admin-only="true">飞书单仓指令</button>
           <div class="user-menu-wrap">
             <button id="btn-user-menu" class="user-trigger" type="button" aria-haspopup="menu" aria-expanded="false">
               <span class="user-avatar">A</span>

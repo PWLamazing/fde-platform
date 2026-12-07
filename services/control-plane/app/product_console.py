@@ -2386,11 +2386,31 @@ def _require_live_gitlab_identity(request: Request) -> tuple[str, dict]:
     return token, live_user
 
 
-@router.get("/requirements")
-def v2_list_requirements(status: str | None = Query(default=None), limit: int = Query(default=50, ge=1, le=200)):
+def _scoped_detail(req_id: str, request: Request) -> dict:
     from . import requirement_engine
+    role = getattr(request.state, "console_role", "admin")
+    sess = _current_gitlab_session(request)
+    return requirement_engine.get_requirement_detail(
+        str(req_id),
+        role=role,
+        gl_user=sess.get("user") if sess else None,
+        gl_token=sess.get("access_token") if sess else None,
+    )
+
+
+@router.get("/requirements")
+def v2_list_requirements(request: Request, status: str | None = Query(default=None), limit: int = Query(default=50, ge=1, le=200)):
+    from . import requirement_engine
+    role = getattr(request.state, "console_role", "admin")
+    sess = _current_gitlab_session(request)
     try:
-        items = requirement_engine.list_requirements(status=status, limit=limit)
+        items = requirement_engine.list_requirements(
+            status=status,
+            limit=limit,
+            role=role,
+            gl_user=sess.get("user") if sess else None,
+            gl_token=sess.get("access_token") if sess else None,
+        )
     except Exception as exc:
         raise HTTPException(500, f"读取需求列表失败: {exc}") from None
     return {"items": items}
@@ -2408,6 +2428,11 @@ def v2_create_requirement(body: CreateRequirementRequest, request: Request):
             reporter_name=str(actor),
             source_chat_id=body.source_chat_id,
         )
+        req_id = detail["requirement"]["id"]
+        try:
+            detail = _scoped_detail(req_id, request)
+        except PermissionError:
+            pass
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     except Exception as exc:
@@ -2417,14 +2442,10 @@ def v2_create_requirement(body: CreateRequirementRequest, request: Request):
 
 @router.get("/requirements/{req_id}")
 def v2_get_requirement_detail(req_id: UUID, request: Request):
-    from . import requirement_engine
-    sess = _current_gitlab_session(request)
     try:
-        detail = requirement_engine.get_requirement_detail(
-            str(req_id),
-            gl_user=sess.get("user") if sess else None,
-            gl_token=sess.get("access_token") if sess else None,
-        )
+        detail = _scoped_detail(str(req_id), request)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from None
     except Exception as exc:
@@ -2465,7 +2486,7 @@ def v2_owner_approve_dev(req_id: UUID, subtask_id: UUID, body: SubtaskCommentReq
         raise HTTPException(403, str(exc)) from None
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
-    return {"ok": True, "detail": detail, "message": "初审通过并已合入 dev 联调分支（源分支已保留）"}
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "初审通过并已合入 dev 联调分支（源分支已保留）"}
 
 
 @router.post("/requirements/{req_id}/subtasks/{subtask_id}/owner-reject")
@@ -2482,7 +2503,7 @@ def v2_owner_reject(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRequest,
         raise HTTPException(422, str(exc)) from None
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from None
-    return {"ok": True, "detail": detail, "message": "已驳回并触发 AI 读取您的意见自动重改"}
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已驳回并触发 AI 读取您的意见自动重改"}
 
 
 @router.post("/requirements/{req_id}/subtasks/{subtask_id}/takeover")
@@ -2496,7 +2517,7 @@ def v2_subtask_takeover(req_id: UUID, subtask_id: UUID, request: Request):
         detail = requirement_engine.takeover_subtask(str(subtask_id), actor_name=str(actor))
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
-    return {"ok": True, "detail": detail, "message": "已切换为人工接管模式（AI 已暂停），请本地修改并 push 到原分支"}
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已切换为人工接管模式（AI 已暂停），请本地修改并 push 到原分支"}
 
 
 @router.post("/requirements/{req_id}/subtasks/{subtask_id}/sync-human")
@@ -2510,7 +2531,7 @@ def v2_subtask_sync_human(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRe
         detail = requirement_engine.sync_human_commits(str(subtask_id), actor_name=str(actor), note=body.comment)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
-    return {"ok": True, "detail": detail, "message": "已拉取人工最新提交并完成沙盒单测复验"}
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已拉取人工最新提交并完成沙盒单测复验"}
 
 
 @router.post("/requirements/{req_id}/subtasks/{subtask_id}/handback-ai")
@@ -2524,7 +2545,7 @@ def v2_subtask_handback_ai(req_id: UUID, subtask_id: UUID, body: SubtaskCommentR
         detail = requirement_engine.handback_to_ai(str(subtask_id), actor_name=str(actor), feedback_text=body.comment)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
-    return {"ok": True, "detail": detail, "message": "已交回 AI，AI 将基于分支最新人工提交继续增量修改"}
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已交回 AI，AI 将基于分支最新人工提交继续增量修改"}
 
 
 @router.post("/requirements/{req_id}/subtasks/{subtask_id}/retry-ai")
@@ -2542,7 +2563,7 @@ def v2_subtask_retry_ai(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRequ
         actor_name=str(actor),
         feedback_text=body.comment or "",
     )
-    return {"ok": True, "detail": requirement_engine.get_requirement_detail(str(req_id)), "message": "已重新启动 AI 增量执行"}
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已重新启动 AI 增量执行"}
 
 
 @router.post("/requirements/{req_id}/deploy-test")
@@ -2623,7 +2644,7 @@ def v2_maintainer_merge_main(req_id: UUID, subtask_id: UUID, body: SubtaskCommen
         raise HTTPException(403, str(exc)) from None
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
-    return {"ok": True, "detail": detail, "message": "已以 Maintainer 真实身份终审并合入 main"}
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已以 Maintainer 真实身份终审并合入 main"}
 
 
 @router.post("/requirements/{req_id}/subtasks/{subtask_id}/maintainer-reject-main")
@@ -2640,4 +2661,4 @@ def v2_maintainer_reject_main(req_id: UUID, subtask_id: UUID, body: SubtaskComme
         raise HTTPException(422, str(exc)) from None
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from None
-    return {"ok": True, "detail": detail, "message": "已终审驳回并打回 AI 重改"}
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已终审驳回并打回 AI 重改"}

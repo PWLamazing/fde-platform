@@ -122,7 +122,7 @@ const state = {
   reqPollTimer: null,
 };
 
-const ADMIN_ONLY_TABS = new Set(['tab-pipeline', 'tab-register', 'tab-audit', 'tab-settings']);
+const ADMIN_ONLY_TABS = new Set(['tab-tasks', 'tab-pipeline', 'tab-register', 'tab-audit', 'tab-settings']);
 
 // ---------------- Reusable Tag Chip Editor ----------------
 function createChipEditor(containerId, hiddenInput, placeholder) {
@@ -2231,7 +2231,11 @@ function renderRequirementDetail(detail) {
       </details>`;
   }
 
-  // Multi-repo Subtask Tabs
+  // Multi-repo Subtask Tabs (backend already strips unauthorized repos for GitLab members!)
+  const hiddenSummary = detail.hidden_subtask_summary || {};
+  const otherRepoNote = Number(hiddenSummary.other_count || 0) > 0
+    ? `<span class="pill pill-info pill-nodot" style="margin-left:auto;">全需求汇合进度：dev ${esc(hiddenSummary.dev_merged || 0)}/${esc(hiddenSummary.total || 0)}（另有 ${esc(hiddenSummary.other_count)} 个非您负责的协同仓独立审批）</span>`
+    : '';
   const subtabsHtml = subs.map(s => {
     const sm = SUBTASK_STATUS_META[s.status] || { label: s.status, cls: 'pill-info' };
     const driftDot = s.human_drift ? ' 🔔' : '';
@@ -2240,7 +2244,7 @@ function renderRequirementDetail(detail) {
       <span class="mono" style="font-size:11px;opacity:0.75;">顺位${esc(s.deploy_order)}</span>
       ${renderPill(sm, s.status)}${driftDot}
     </button>`;
-  }).join('');
+  }).join('') + otherRepoNote;
 
   // Active Subtask Body
   let subtaskHtml = '';
@@ -2293,19 +2297,19 @@ function renderRequirementDetail(detail) {
         : '';
       const canDevActions = ['owner_review', 'manual_takeover', 'failed'].includes(activeSub.status);
       const canMainActions = activeSub.status === 'main_mr_open';
-      if (canDevActions) {
+      if (canDevActions && (perms.can_owner_review || !state.gitlabOAuth?.connected)) {
         actionBarHtml = `
           <div class="v2-panel" style="background:#fafbff;">
             <div style="font-weight:600;margin-bottom:8px;">👨‍💻 代码负责人初审与人机接力操作（合入 dev 联调，保留干净分支）</div>
             ${needGlTip}
             <textarea id="v2-subtask-comment" rows="2" placeholder="填写审核意见（驳回给 AI 重改或交回 AI 时必填修改建议）" style="margin-bottom:10px;"></textarea>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              ${activeSub.status === 'owner_review' ? `<button id="btn-v2-owner-approve" type="button" class="btn btn-primary btn-sm" ${perms.can_owner_review ? '' : 'title="需 GitLab Developer(30+) 权限"'}>✓ 初审通过并合入 dev (保留分支)</button>` : ''}
+              ${activeSub.status === 'owner_review' ? `<button id="btn-v2-owner-approve" type="button" class="btn btn-primary btn-sm">✓ 初审通过并合入 dev (保留分支)</button>` : ''}
               <button id="btn-v2-owner-reject" type="button" class="btn btn-outline btn-sm">↩ 驳回给 AI 自动重改</button>
               ${activeSub.execution_owner !== 'human' ? `<button id="btn-v2-takeover" type="button" class="btn btn-secondary btn-sm">🧑‍💻 我来接管修改</button>` : ''}
             </div>
           </div>`;
-      } else if (canMainActions) {
+      } else if (canMainActions && (perms.can_maintainer_merge || !state.gitlabOAuth?.connected)) {
         actionBarHtml = `
           <div class="v2-panel" style="background:#f6ffed;border-color:#b7eb8f;">
             <div style="font-weight:600;margin-bottom:8px;">🏁 Maintainer 终审发布操作（干净分支 ${esc(activeSub.branch_name)} → main）</div>
@@ -2316,9 +2320,14 @@ function renderRequirementDetail(detail) {
               <span>合入 main 后顺带触发该项目已配置的生产 Jenkins 构建（若已配置）</span>
             </label>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button id="btn-v2-main-merge" type="button" class="btn btn-primary btn-sm" ${perms.can_maintainer_merge ? '' : 'title="仅限 GitLab Maintainer(40+) 执行"'}>🏁 终审批准并合入 main</button>
+              <button id="btn-v2-main-merge" type="button" class="btn btn-primary btn-sm">🏁 终审批准并合入 main</button>
               <button id="btn-v2-main-reject" type="button" class="btn btn-outline btn-sm">↩ 终审驳回打回 AI 重改</button>
             </div>
+          </div>`;
+      } else if (canMainActions) {
+        actionBarHtml = `
+          <div class="v2-panel" style="background:#f8faff;border-color:#d6e4ff;">
+            <div class="card-sub">🏁 当前已进入 <strong>Maintainer 终审合入 main</strong> 阶段，请由本项目的代码审核人（Maintainer 40+）完成终审与合入。</div>
           </div>`;
       }
     }
@@ -2379,10 +2388,10 @@ function renderRequirementDetail(detail) {
           ${itersHtml}
         </div>
       </div>
-      <div class="v2-panel">
+      ${state.isQa ? '' : `<div class="v2-panel">
         <strong style="display:block;margin-bottom:10px;font-size:13px;">🔍 相对 main 的完整累计代码 Diff（${esc((activeSub.diffs || []).length)} 个文件）</strong>
         ${(activeSub.diffs || []).length ? renderColoredDiff(activeSub.diffs) : '<div class="card-sub">当前分支暂无相对 main 的代码差异</div>'}
-      </div>
+      </div>`}
     `;
   }
 

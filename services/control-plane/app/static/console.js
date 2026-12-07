@@ -1910,6 +1910,9 @@ async function loadSettings() {
     if ($('toggle-require-contract-approval')) {
       $('toggle-require-contract-approval').checked = Boolean(d.settings?.require_contract_approval);
     }
+    if ($('toggle-auto-rework-mismatch')) {
+      $('toggle-auto-rework-mismatch').checked = d.settings?.auto_rework_on_cross_repo_mismatch !== false;
+    }
     if ($('toggle-zentao-enabled')) {
       $('toggle-zentao-enabled').checked = Boolean(d.settings?.zentao_enabled);
     }
@@ -1944,6 +1947,9 @@ $('settings-form').addEventListener('submit', async e => {
   }
   if ($('toggle-require-contract-approval')) {
     payload.require_contract_approval = $('toggle-require-contract-approval').checked;
+  }
+  if ($('toggle-auto-rework-mismatch')) {
+    payload.auto_rework_on_cross_repo_mismatch = $('toggle-auto-rework-mismatch').checked;
   }
   if ($('toggle-zentao-enabled')) {
     payload.zentao_enabled = $('toggle-zentao-enabled').checked;
@@ -2176,7 +2182,8 @@ async function selectRequirement(reqId, silent = false) {
     const detail = await apiGet(`/api/product/requirements/${encodeURIComponent(reqId)}`);
     renderRequirementDetail(detail);
     const hasWorking = (detail.subtasks || []).some(s => s.status === 'ai_working')
-      || (detail.defects || []).some(d => d.status === 'fixing' && String(d.triage_reason || '').includes('正在后台'));
+      || (detail.defects || []).some(d => d.status === 'fixing' && String(d.triage_reason || '').includes('正在后台'))
+      || (detail.requirement?.cross_repo_audit?.status === 'running');
     if (hasWorking && !$('tab-requirements').hidden && state.selectedReqId === reqId) {
       state.reqPollTimer = setTimeout(() => selectRequirement(reqId, true), 5000);
     }
@@ -2230,6 +2237,55 @@ function renderRequirementDetail(detail) {
         </summary>
         <pre class="code-box" style="margin-top:10px;max-height:240px;overflow:auto;">${esc(contractJson)}</pre>
       </details>`;
+  }
+
+  // Cross-Repo Diff Reconciliation Audit Card (for multi-repo requirements)
+  const totalReposCount = Number((detail.hidden_subtask_summary || {}).total || subs.length || 0);
+  const audit = req.cross_repo_audit && typeof req.cross_repo_audit === 'object' ? req.cross_repo_audit : {};
+  let crossAuditHtml = '';
+  if (totalReposCount >= 2) {
+    const aStatus = audit.status || '';
+    const aIssues = Array.isArray(audit.issues) ? audit.issues : [];
+    const statusMap = {
+      passed: { cls: 'ok', pillCls: 'pill-ok', label: '✅ 对账通过（前后端口径一致）' },
+      warning: { cls: '', pillCls: 'pill-warn', label: '⚠️ 发现轻微口径提醒' },
+      mismatch: { cls: 'err', pillCls: 'pill-err', label: '🚨 发现严重不一致（需对齐）' },
+      running: { cls: '', pillCls: 'pill-info', label: '⏳ AI 正在交叉对账前后端 Diff...' },
+    };
+    const sm = statusMap[aStatus] || { cls: '', pillCls: 'pill-info', label: '🔍 尚未执行交叉对账' };
+    const issueRows = aIssues.map(iss => {
+      const isB = iss.severity === 'blocker';
+      return `<div class="v2-defect-item" style="margin-top:8px;border-color:${isB ? '#ffa39e' : '#ffe58f'};background:${isB ? '#fff7f6' : '#fffdf5'};">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span class="pill ${isB ? 'pill-err' : 'pill-warn'} pill-nodot">${isB ? '严重不一致 (blocker)' : '口径提醒 (warning)'}</span>
+          <code class="mono" style="font-size:11.5px;background:#f2f3f5;padding:1px 6px;border-radius:4px;">${esc(iss.category || 'check')}</code>
+          <strong>${esc(iss.title)}</strong>
+        </div>
+        <div class="card-sub" style="margin-top:5px;">${esc(iss.detail)}</div>
+        ${iss.suggested_fix ? `<div class="card-sub" style="margin-top:4px;color:var(--lark-blue);"><strong>统一对齐建议：</strong>${esc(iss.suggested_fix)}</div>` : ''}
+      </div>`;
+    }).join('');
+    const autoReworkNote = audit.auto_reworked
+      ? `<div class="card-sub" style="margin-top:6px;color:#137333;font-weight:600;">🤖 已自动打回「${esc((audit.reworked_repos || []).join('、'))}」触发 AI 对齐修复（第 ${esc(audit.auto_rework_count || 1)}/2 次自动对齐）</div>`
+      : '';
+    const canFixBtn = !state.isQa && aStatus === 'mismatch' && !audit.auto_reworked;
+    crossAuditHtml = `
+      <div class="v2-panel" style="border-color:${aStatus === 'mismatch' ? '#ffa39e' : (aStatus === 'passed' ? '#b7eb8f' : '#d6e4ff')};background:${aStatus === 'mismatch' ? '#fff9f9' : (aStatus === 'passed' ? '#f6ffed' : '#f8faff')};">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong>🔗 前后端 Diff 自动交叉对账</strong>
+            <span class="pill ${sm.pillCls} pill-nodot">${esc(sm.label)}</span>
+            ${audit.checked_at ? `<span class="card-sub">${esc(String(audit.checked_at).slice(0, 19))}</span>` : ''}
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            ${canFixBtn ? `<button id="btn-v2-cross-audit-fix" type="button" class="btn btn-primary btn-sm">🤖 按对账建议一键自动对齐</button>` : ''}
+            <button id="btn-v2-cross-audit-run" type="button" class="btn btn-outline btn-sm" ${aStatus === 'running' ? 'disabled' : ''}>${aStatus ? '🔍 重新对账' : '🔍 立即执行交叉对账'}</button>
+          </div>
+        </div>
+        ${audit.summary ? `<div class="card-sub" style="margin-top:6px;">${esc(audit.summary)}</div>` : ''}
+        ${autoReworkNote}
+        ${issueRows}
+      </div>`;
   }
 
   // Multi-repo Subtask Tabs (backend already strips unauthorized repos for GitLab members!)
@@ -2497,6 +2553,7 @@ function renderRequirementDetail(detail) {
     </div>
     ${stepperHtml}
     ${contractHtml}
+    ${crossAuditHtml}
     <div class="v2-subtabs">${subtabsHtml}</div>
     ${subtaskHtml}
     ${testPanelHtml}
@@ -2632,6 +2689,27 @@ function renderRequirementDetail(detail) {
         btn.textContent = orig;
       }
     }
+  }
+
+  if ($('btn-v2-cross-audit-run')) {
+    $('btn-v2-cross-audit-run').onclick = () => withBtnLoading($('btn-v2-cross-audit-run'), '⏳ 正在启动对账...', async () => {
+      try {
+        const res = await apiPost(`/api/product/requirements/${req.id}/cross-repo-audit`, { auto_rework: false });
+        showToast(res.message);
+        renderRequirementDetail(res.detail);
+        selectRequirement(req.id, true);
+      } catch (err) { showToast(err.message, true); }
+    });
+  }
+  if ($('btn-v2-cross-audit-fix')) {
+    $('btn-v2-cross-audit-fix').onclick = () => withBtnLoading($('btn-v2-cross-audit-fix'), '⏳ 正在对账并打回对齐...', async () => {
+      try {
+        const res = await apiPost(`/api/product/requirements/${req.id}/cross-repo-audit`, { auto_rework: true });
+        showToast(res.message);
+        renderRequirementDetail(res.detail);
+        selectRequirement(req.id, true);
+      } catch (err) { showToast(err.message, true); }
+    });
   }
 
   if ($('btn-v2-deploy-test')) {

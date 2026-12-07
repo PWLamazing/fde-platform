@@ -111,6 +111,7 @@ def defaults():
         "model_api_style": "auto",
         "ai_semantic_routing_enabled": True,
         "require_contract_approval": False,
+        "auto_rework_on_cross_repo_mismatch": True,
         "max_ai_iterations": 5,
         "zentao_enabled": False,
         "zentao_url": "",

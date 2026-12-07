@@ -127,7 +127,7 @@ def _is_member_allowed(method: str, path: str, role: str = "member") -> bool:
         if path in ("/api/product/auth/change-password", "/api/product/requirements"):
             return method == "POST"
         if method == "POST" and path.startswith("/api/product/requirements/"):
-            allowed_suffixes = ("/deploy-test", "/defects", "/dispatch-ai", "/qa-pass", "/close", "/delete")
+            allowed_suffixes = ("/deploy-test", "/defects", "/dispatch-ai", "/cross-repo-audit", "/qa-pass", "/close", "/delete")
             return any(path.endswith(s) for s in allowed_suffixes)
         return False
 

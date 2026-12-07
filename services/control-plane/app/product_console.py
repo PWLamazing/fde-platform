@@ -1108,6 +1108,7 @@ class SystemSettingsModel(BaseModel):
     model_api_key: str = Field(default="", max_length=240)
     ai_semantic_routing_enabled: bool = True
     require_contract_approval: bool = False
+    auto_rework_on_cross_repo_mismatch: bool = True
     max_ai_iterations: int = Field(default=5, ge=1, le=15)
     zentao_enabled: bool = False
     zentao_url: str = Field(default="", max_length=240)
@@ -2366,6 +2367,11 @@ class SubmitDefectRequest(BaseModel):
     auto_trigger_ai: bool = False
 
 
+class CrossRepoAuditRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    auto_rework: bool = False
+
+
 class QaPassRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     comment: str = Field(default="", max_length=2000)
@@ -2634,6 +2640,36 @@ def v2_delete_defect(req_id: UUID, defect_id: UUID, request: Request):
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from None
     return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已删除该缺陷记录"}
+
+
+@router.post("/requirements/{req_id}/cross-repo-audit")
+def v2_trigger_cross_repo_audit(req_id: UUID, body: CrossRepoAuditRequest, request: Request):
+    import threading
+    from . import requirement_engine
+    role = getattr(request.state, "console_role", "admin")
+    actor = getattr(request.state, "console_user", None) or "admin"
+    allow_rework = bool(body.auto_rework) and role != "qa"
+    # Mark running immediately so UI shows progress without waiting on LLM
+    with requirement_engine._db("control") as conn:
+        req = conn.execute("SELECT cross_repo_audit FROM requirements WHERE id = %s", (str(req_id),)).fetchone()
+        if not req:
+            raise HTTPException(404, "需求单不存在")
+        prev = req.get("cross_repo_audit") if isinstance(req.get("cross_repo_audit"), dict) else {}
+        running = {**prev, "status": "running", "summary": "AI 正在交叉比对前后端代码 Diff 与接口契约..."}
+        conn.execute(
+            "UPDATE requirements SET cross_repo_audit = %s WHERE id = %s",
+            (requirement_engine.Jsonb(running), str(req_id)),
+        )
+    threading.Thread(
+        target=requirement_engine.run_cross_repo_audit,
+        kwargs={"req_id": str(req_id), "auto_rework": allow_rework, "force": True, "actor_name": str(actor)},
+        daemon=True,
+    ).start()
+    return {
+        "ok": True,
+        "detail": _scoped_detail(str(req_id), request),
+        "message": "已启动前后端 Diff 交叉对账（发现严重不一致将自动打回对齐）" if allow_rework else "已启动前后端 Diff 交叉对账，约 5-15 秒出结果",
+    }
 
 
 @router.post("/requirements/{req_id}/qa-pass")

@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS requirements (
     reporter_open_id      varchar(128) NOT NULL DEFAULT '',
     test_deploy_info      jsonb NOT NULL DEFAULT '{}'::jsonb,
     qa_signoff            jsonb NOT NULL DEFAULT '{}'::jsonb,
+    cross_repo_audit      jsonb NOT NULL DEFAULT '{}'::jsonb,
     created_at            timestamptz NOT NULL DEFAULT now(),
     updated_at            timestamptz NOT NULL DEFAULT now()
 );
@@ -128,3 +129,5 @@ CREATE TABLE IF NOT EXISTS release_batches (
 
 ALTER TABLE requirements ADD COLUMN IF NOT EXISTS source_message_id varchar(128) NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_requirements_source_message_id ON requirements (source_message_id) WHERE source_message_id <> '';
+
+ALTER TABLE requirements ADD COLUMN IF NOT EXISTS cross_repo_audit jsonb NOT NULL DEFAULT '{}'::jsonb;

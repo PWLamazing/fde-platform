@@ -994,6 +994,7 @@ def run_subtask_ai_round(
                 f"请代码负责人前往 FDE 需求协同看板进行初审（通过合入 dev / 驳回重改 / 我来接管修改）。",
                 mentions=mentions,
             )
+            maybe_trigger_cross_repo_audit_async(str(row["requirement_id"]))
             return {"ok": True, "head_sha": new_head_sha, "round_no": round_no, "dev_mr_iid": dev_mr_iid}
 
         except Exception as exc:
@@ -1163,6 +1164,8 @@ def sync_human_commits(subtask_id: str, *, actor_name: str, note: str = "") -> d
                 receipt_digest,
             ),
         )
+    if ok:
+        maybe_trigger_cross_repo_audit_async(str(row["requirement_id"]))
     return get_requirement_detail(str(row["requirement_id"]))
 
 
@@ -2539,3 +2542,299 @@ def get_requirement_status_summary(req_id: str) -> dict[str, Any] | None:
             "subtasks": [dict(s) for s in subs],
         },
     }
+
+
+# ======================== Cross-Repo Diff Reconciliation Audit ========================
+
+_REQ_AUDIT_LOCKS_GUARD = threading.Lock()
+_REQ_AUDIT_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _req_audit_lock(req_id: str) -> threading.Lock:
+    with _REQ_AUDIT_LOCKS_GUARD:
+        lock = _REQ_AUDIT_LOCKS.get(req_id)
+        if lock is None:
+            lock = threading.Lock()
+            _REQ_AUDIT_LOCKS[req_id] = lock
+        return lock
+
+
+def run_cross_repo_audit(
+    req_id: str,
+    *,
+    auto_rework: bool = False,
+    force: bool = False,
+    actor_name: str = "FDE 跨仓对账审查器",
+) -> dict[str, Any]:
+    """Compare cumulative diffs across all repos of a requirement against api_contract & each other."""
+    lock = _req_audit_lock(req_id)
+    with lock:
+        with _db("console") as conn:
+            req = conn.execute("SELECT * FROM requirements WHERE id = %s", (req_id,)).fetchone()
+            if not req:
+                raise ValueError("需求单不存在")
+            subs = conn.execute(
+                """
+                SELECT s.*, p.gitlab_project_id, p.path AS project_path, p.label AS project_label,
+                       rev.config AS project_config
+                FROM requirement_subtasks s
+                JOIN projects p ON p.id = s.project_id
+                LEFT JOIN project_config_heads h ON h.project_id = p.id
+                LEFT JOIN project_config_revisions rev ON rev.project_id = p.id AND rev.version = h.version
+                WHERE s.requirement_id = %s
+                ORDER BY s.deploy_order ASC, s.project_id ASC
+                """,
+                (req_id,),
+            ).fetchall()
+
+        if len(subs) < 2:
+            result = {
+                "status": "skipped",
+                "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "summary": "单仓需求无需跨仓交叉对账",
+                "issues": [],
+                "checked_shas": {},
+                "auto_reworked": False,
+                "auto_rework_count": 0,
+            }
+            with _db("control") as conn:
+                conn.execute("UPDATE requirements SET cross_repo_audit = %s WHERE id = %s", (Jsonb(result), req_id))
+            return result
+
+        current_shas = {str(s["project_id"]): str(s.get("current_head_sha") or "") for s in subs}
+        prev_audit = req.get("cross_repo_audit") if isinstance(req.get("cross_repo_audit"), dict) else {}
+        prev_rework_count = int(prev_audit.get("auto_rework_count") or 0)
+        if not force and prev_audit.get("checked_shas") == current_shas and prev_audit.get("status") in ("passed", "warning", "mismatch"):
+            return prev_audit
+        if any(not sha for sha in current_shas.values()):
+            raise RuntimeError("尚有子仓未生成有效代码提交，暂不可执行跨仓对账")
+
+        running_state = {
+            **prev_audit,
+            "status": "running",
+            "summary": "AI 正在交叉比对前后端代码 Diff 与接口契约（URL/字段名/类型/取值范围/错误码）...",
+            "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        with _db("control") as conn:
+            conn.execute("UPDATE requirements SET cross_repo_audit = %s WHERE id = %s", (Jsonb(running_state), req_id))
+
+        # Gather cumulative source diffs (main..fde/req-...) for each repo
+        repo_diffs = []
+        for s in subs:
+            gpid = int(s["gitlab_project_id"])
+            cfg = s.get("project_config") or {}
+            default_branch = str(cfg.get("default_branch") or "main")
+            enc_b = urllib.parse.quote(str(s["branch_name"]), safe="")
+            st_cmp, cmp_data = _gitlab_api(
+                "GET",
+                f"/api/v4/projects/{gpid}/repository/compare?from={urllib.parse.quote(default_branch, safe='')}&to={enc_b}",
+            )
+            file_diffs = []
+            if st_cmp == 200 and isinstance(cmp_data, dict):
+                raw_diffs = [d for d in (cmp_data.get("diffs") or []) if isinstance(d, dict)]
+                # Put implementation files before tests/README so the LLM always sees full API/form diffs
+                raw_diffs.sort(key=lambda d: (1 if str(d.get("new_path") or "").startswith("tests/") or str(d.get("new_path") or "").endswith(".md") else 0))
+                for d in raw_diffs[:10]:
+                    file_diffs.append({
+                        "path": str(d.get("new_path") or d.get("old_path") or ""),
+                        "diff": str(d.get("diff") or "")[:5000],
+                    })
+            repo_diffs.append({
+                "project_id": int(s["project_id"]),
+                "project_label": s["project_label"],
+                "project_path": s["project_path"],
+                "subtask_status": s["status"],
+                "head_sha": str(s.get("current_head_sha") or "")[:12],
+                "diffs": file_diffs,
+            })
+
+        sys_prompt = (
+            "你是资深全栈架构审查专家。请对同一业务需求下的后端与前端代码 Diff 做严格的【跨仓一致性交叉对账】。\n"
+            "重点核查以下 6 项，不要遗漏细节，也不要捕风捉影：\n"
+            "1. api_path：前端请求的 URL 路径、HTTP 方法与后端路由是否完全一致；\n"
+            "2. field_name：请求体与响应体 JSON 字段名拼写/大小写是否完全一致；\n"
+            "3. data_type：字段数据类型（如整数 int vs 字符串 string、数组 vs 对象）前后端是否一致；\n"
+            "4. value_range：取值范围、必填/选填、边界校验（例如前端 min=1 仅允许正整数 vs 后端允许 >=0，或最大长度不一致）；\n"
+            "5. error_code：HTTP 状态码与错误响应字段解析是否兼容；\n"
+            "6. field_order：需求明确要求的字段顺序、新增字段语义是否在前后端一致落地。\n\n"
+            "严重级别定义：\n"
+            "- blocker：会导致联调失败、接口报错、边界校验矛盾（例如前端允许的值后端拒绝或反之）、字段名/类型不匹配；\n"
+            "- warning：不影响主流程联调，但存在注释/默认值/轻微口径差异，建议提醒负责人确认。\n\n"
+            "严格输出 JSON 对象，格式如下：\n"
+            "{\n"
+            '  "status": "passed" | "warning" | "mismatch",\n'
+            '  "summary": "一句简明对账结论",\n'
+            '  "issues": [\n'
+            '    {\n'
+            '      "severity": "blocker" | "warning",\n'
+            '      "category": "api_path" | "field_name" | "data_type" | "value_range" | "error_code" | "field_order" | "other",\n'
+            '      "title": "问题简述",\n'
+            '      "detail": "具体说明后端和前端各自是怎么写的、哪里不一致",\n'
+            '      "suggested_project_id": 2,\n'
+            '      "suggested_fix": "给出具体可执行的统一对齐修改方案"\n'
+            '    }\n'
+            '  ]\n'
+            "}\n"
+            "注：若存在至少 1 个 blocker，status 必须为 mismatch；仅含 warning 时 status 为 warning；完全一致时 issues 为空且 status 为 passed。"
+        )
+        usr_prompt = json.dumps(
+            {
+                "requirement_code": req["code"],
+                "requirement_title": req["title"],
+                "requirement_description": req["description"],
+                "api_contract": req.get("api_contract") or {},
+                "repositories": repo_diffs,
+            },
+            ensure_ascii=False,
+        )
+
+        try:
+            llm_res = _call_llm_json(sys_prompt, usr_prompt, timeout=120.0)
+            raw_issues = llm_res.get("issues") if isinstance(llm_res.get("issues"), list) else []
+            valid_pids = {int(s["project_id"]) for s in subs}
+            issues = []
+            for item in raw_issues[:15]:
+                if not isinstance(item, dict):
+                    continue
+                sev = "blocker" if str(item.get("severity") or "").lower() == "blocker" else "warning"
+                spid = item.get("suggested_project_id")
+                issues.append({
+                    "severity": sev,
+                    "category": str(item.get("category") or "other")[:32],
+                    "title": str(item.get("title") or "跨仓口径不一致")[:160],
+                    "detail": str(item.get("detail") or "")[:1000],
+                    "suggested_project_id": int(spid) if isinstance(spid, int) and spid in valid_pids else None,
+                    "suggested_fix": str(item.get("suggested_fix") or "")[:600],
+                })
+            has_blocker = any(i["severity"] == "blocker" for i in issues)
+            has_warning = any(i["severity"] == "warning" for i in issues)
+            final_status = "mismatch" if has_blocker else ("warning" if has_warning else "passed")
+            summary = str(llm_res.get("summary") or (
+                "前后端接口契约与代码 Diff 完全一致" if final_status == "passed"
+                else f"检测到 {sum(1 for i in issues if i['severity']=='blocker')} 处严重不一致、{sum(1 for i in issues if i['severity']=='warning')} 处口径提醒"
+            ))[:400]
+        except Exception as exc:
+            err_result = {
+                "status": "warning",
+                "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "checked_shas": current_shas,
+                "summary": f"自动跨仓对账暂未完成（{type(exc).__name__}），可稍后手动点击重新对账",
+                "issues": [],
+                "auto_reworked": False,
+                "auto_rework_count": prev_rework_count,
+            }
+            with _db("control") as conn:
+                conn.execute("UPDATE requirements SET cross_repo_audit = %s WHERE id = %s", (Jsonb(err_result), req_id))
+            return err_result
+
+        # Optional bounded auto-rework on blocker mismatches (max 2 auto rounds per requirement!)
+        auto_reworked = False
+        reworked_sub_labels = []
+        sub_by_pid = {int(s["project_id"]): s for s in subs}
+        blocker_issues = [i for i in issues if i["severity"] == "blocker"]
+        can_auto_rework = auto_rework and bool(blocker_issues) and (prev_rework_count < 2 or force)
+        if can_auto_rework:
+            issues_by_pid: dict[int, list[dict[str, Any]]] = {}
+            for iss in blocker_issues:
+                pid = iss.get("suggested_project_id")
+                if pid not in sub_by_pid:
+                    # Default to backend (lowest deploy_order) if unspecified
+                    pid = int(subs[0]["project_id"])
+                issues_by_pid.setdefault(pid, []).append(iss)
+
+            eligible_pids = []
+            for pid in issues_by_pid:
+                sub = sub_by_pid[pid]
+                allowed_states = ("owner_review", "merged_to_dev") if force else ("owner_review",)
+                if sub["status"] in allowed_states and sub["execution_owner"] == "ai":
+                    eligible_pids.append(pid)
+
+            if eligible_pids:
+                auto_reworked = True
+                prev_rework_count += 1
+                with _db("control") as conn:
+                    conn.execute("UPDATE requirements SET status = 'in_dev', updated_at = now() WHERE id = %s", (req_id,))
+                    for pid in eligible_pids:
+                        sub = sub_by_pid[pid]
+                        conn.execute(
+                            "UPDATE requirement_subtasks SET status = 'ai_working', last_error = '', updated_at = now() WHERE id = %s",
+                            (str(sub["id"]),),
+                        )
+                for pid in eligible_pids:
+                    sub = sub_by_pid[pid]
+                    reworked_sub_labels.append(sub["project_label"])
+                    lines = ["[FDE 跨仓 Diff 交叉对账自动打回对齐] 检测到前后端代码存在以下不一致，请按建议立即统一对齐并确保单元测试通过："]
+                    for idx, iss in enumerate(issues_by_pid[pid], 1):
+                        lines.append(f"\n{idx}. 【{iss['category']}】{iss['title']}\n差异详情：{iss['detail']}\n统一修改建议：{iss['suggested_fix']}")
+                    launch_subtask_ai_async(
+                        str(sub["id"]),
+                        trigger_type="owner_reject",
+                        actor_name=actor_name,
+                        feedback_text="\n".join(lines),
+                    )
+
+        audit_result = {
+            "status": final_status,
+            "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "checked_shas": current_shas,
+            "summary": summary,
+            "issues": issues,
+            "auto_reworked": auto_reworked,
+            "reworked_repos": reworked_sub_labels,
+            "auto_rework_count": prev_rework_count,
+        }
+        with _db("control") as conn:
+            conn.execute(
+                "UPDATE requirements SET cross_repo_audit = %s, updated_at = now() WHERE id = %s",
+                (Jsonb(audit_result), req_id),
+            )
+            conn.execute(
+                "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(0,%s,%s,'v2.requirement.cross_repo_audit','ok',%s)",
+                (actor_name, int(subs[0]["project_id"]), Jsonb({"requirement_id": req_id, "status": final_status, "issue_count": len(issues), "auto_reworked": auto_reworked})),
+            )
+
+        if final_status in ("mismatch", "warning"):
+            mentions: list[tuple[str, str]] = []
+            for s in subs:
+                mentions.extend(_project_people_mentions(s.get("project_config") or {}, "owner"))
+            icon = "🚨" if final_status == "mismatch" else "⚠️"
+            issue_lines = "\n".join(f"- [{i['severity']}] {i['title']}：{i['suggested_fix']}" for i in issues[:4])
+            tail = (
+                f"\n🤖 已自动打回 {', '.join(reworked_sub_labels)} 触发 AI 对齐修复！"
+                if auto_reworked
+                else "\n请在需求协同看板查看详情，确认对齐或点击「一键按对账建议自动修复」。"
+            )
+            _feishu_notify(
+                req.get("source_chat_id") or "",
+                f"{icon} [FDE {req['code']}] 前后端 Diff 自动交叉对账提醒：{summary}\n{issue_lines}{tail}",
+                mentions=mentions,
+            )
+        return audit_result
+
+
+def maybe_trigger_cross_repo_audit_async(req_id: str) -> None:
+    """Trigger automatic cross-repo diff reconciliation once all subtasks have passed their own unit tests."""
+    try:
+        with _db("console") as conn:
+            req = conn.execute("SELECT cross_repo_audit FROM requirements WHERE id = %s", (req_id,)).fetchone()
+            subs = conn.execute(
+                "SELECT project_id, status, current_head_sha FROM requirement_subtasks WHERE requirement_id = %s",
+                (req_id,),
+            ).fetchall()
+        if not req or len(subs) < 2:
+            return
+        if any(s["status"] in ("queued", "ai_working", "failed", "cancelled") or not s.get("current_head_sha") for s in subs):
+            return
+        current_shas = {str(s["project_id"]): str(s["current_head_sha"]) for s in subs}
+        prev = req.get("cross_repo_audit") if isinstance(req.get("cross_repo_audit"), dict) else {}
+        if prev.get("checked_shas") == current_shas and prev.get("status") in ("passed", "warning", "mismatch"):
+            return
+        settings = _load_settings()
+        auto_rework = bool(settings.get("auto_rework_on_cross_repo_mismatch", True))
+        threading.Thread(
+            target=run_cross_repo_audit,
+            kwargs={"req_id": req_id, "auto_rework": auto_rework, "force": False},
+            daemon=True,
+        ).start()
+    except Exception:
+        pass

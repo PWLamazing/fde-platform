@@ -2531,11 +2531,16 @@ def v2_subtask_handback_ai(req_id: UUID, subtask_id: UUID, body: SubtaskCommentR
 def v2_subtask_retry_ai(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRequest, request: Request):
     from . import requirement_engine
     actor = getattr(request.state, "console_user", None) or "admin"
+    with requirement_engine._db("control") as conn:
+        conn.execute(
+            "UPDATE requirement_subtasks SET execution_owner = 'ai', status = 'ai_working', last_error = '', updated_at = now() WHERE id = %s",
+            (str(subtask_id),),
+        )
     requirement_engine.launch_subtask_ai_async(
         str(subtask_id),
-        trigger_type="owner_reject",
+        trigger_type="initial",
         actor_name=str(actor),
-        feedback_text=body.comment or "人工点击重试本轮 AI 修复",
+        feedback_text=body.comment or "",
     )
     return {"ok": True, "detail": requirement_engine.get_requirement_detail(str(req_id)), "message": "已重新启动 AI 增量执行"}
 

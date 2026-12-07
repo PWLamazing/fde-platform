@@ -359,7 +359,7 @@ def _plan_with_llm(title: str, description: str, projects: list[dict[str, Any]],
             "label": p["label"],
             "allowed_paths": cfg.get("allowed_paths") or [],
             "files": list(files.keys()),
-            "snippets": {k: v[:1800] for k, v in list(files.items())[:4]},
+            "snippets": {k: v[:1200] for k, v in list(files.items())[:4]},
         })
 
     if selected_project_ids:
@@ -392,7 +392,7 @@ def _plan_with_llm(title: str, description: str, projects: list[dict[str, Any]],
         ensure_ascii=False,
     )
     try:
-        plan = _call_llm_json(system_prompt, user_prompt, timeout=90.0)
+        plan = _call_llm_json(system_prompt, user_prompt, timeout=150.0)
         valid_pids = {int(p["id"]) for p in projects}
         raw_subs = plan.get("subtasks") or []
         subs = []
@@ -830,9 +830,11 @@ def run_subtask_ai_round(
                     "你是 FDE 企业级自动研发工程师。请严格按业务需求、锁定版接口契约（api_contract）和当前最新代码生成精准代码补丁。\n"
                     "【强制要求】\n"
                     "1. 只能修改或新增 `scope`（allowed_paths）允许范围内的文件，严禁触碰范围外文件。\n"
-                    "2. 必须确保项目单元测试全部通过；如有新功能或 Bug 修复，请在 `tests/` 下新增或更新 `test_*.py` 回归测试。\n"
-                    "3. 返回严格 JSON，格式如下（files 中为完整文件内容，不要省略代码）：\n"
-                    '{"base_sha": "<原样返回传入的base_sha>", "summary": "改动说明", "files": [{"path": "相对路径", "content": "完整UTF-8文件内容"}]}'
+                    "2. 如果 `scope` 包含 `tests/`，严禁修改已存在的测试文件；必须新建一个独立测试文件，且文件名严格匹配 `tests/test_auto_<小写字母数字下划线>.py`（例如 `tests/test_auto_req_r"
+                    + str(round_no)
+                    + ".py`），并确保所有单元测试全部通过。\n"
+                    "3. 只返回严格 JSON，顶层仅允许 `summary` 和 `files` 两个字段（files 中每个元素仅含 `path` 和完整 UTF-8 `content`）：\n"
+                    '{"summary": "一句话改动说明", "files": [{"path": "相对路径", "content": "完整UTF-8文件内容"}]}'
                 )
                 usr_payload: dict[str, Any] = {
                     "requirement_code": row["req_code"],
@@ -851,10 +853,17 @@ def run_subtask_ai_round(
                 }
                 if last_test_error:
                     usr_payload["previous_test_failure_to_fix"] = last_test_error
-                llm_obj = _call_llm_json(sys_prompt, json.dumps(usr_payload, ensure_ascii=False), timeout=150.0)
-                llm_obj["base_sha"] = live_head_sha
+                llm_obj = _call_llm_json(sys_prompt, json.dumps(usr_payload, ensure_ascii=False), timeout=180.0)
+                clean_files = []
+                for f_item in (llm_obj.get("files") or []):
+                    if isinstance(f_item, dict) and isinstance(f_item.get("path"), str) and isinstance(f_item.get("content"), str):
+                        clean_files.append({"path": f_item["path"].strip(), "content": f_item["content"]})
+                candidate_obj = {
+                    "summary": str(llm_obj.get("summary") or f"{row['req_code']} Round {round_no}")[:1800],
+                    "files": clean_files,
+                }
                 patch = validate_candidate(
-                    llm_obj,
+                    candidate_obj,
                     base_sha=live_head_sha,
                     baseline={k: v.encode("utf-8") for k, v in editable_files.items()},
                     allowed_paths=allowed_paths,

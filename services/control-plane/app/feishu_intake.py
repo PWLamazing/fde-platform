@@ -116,12 +116,13 @@ def command(message):
     content=message.text[len(prefix):].replace('\r\n','\n')
     title,separator,description=content.partition('\n')
     if not separator:
-        # Copying a structured task from a client can collapse line breaks.
-        # Only an explicit field label after whitespace separates title/body;
-        # never silently truncate a long title or treat arbitrary URLs as fields.
-        field=re.search(r'\s+(?=(?:仓库|复现|期望|描述)[：:])',content)
-        if field:title,description=content[:field.start()],content[field.end():]
+        # Copying a structured task from a client can collapse line breaks
+        # with or without spaces before field labels.
+        field=re.search(r'\s*(?=(?:仓库|复现|期望|描述)[：:])',content)
+        if field and field.start()>0:title,description=content[:field.start()],content[field.end():]
     title=title.strip();description=description.strip()
+    if description:
+        description=re.sub(r'(?<!\n)\s*(?=(?:仓库|复现|期望|描述)[：:])','\n',description).strip()
     title=re.sub(r'^(?:(?:FDE\s+)?(?:创建缺陷|创建任务|提单)\s+)+','',title,flags=re.I)
     title=re.sub(r'^\[FDE-AUTO\]\s+','FDE-AUTO ',title)
     if not 1<=len(title)<=160:raise IntakeError(422,'task-title-size')

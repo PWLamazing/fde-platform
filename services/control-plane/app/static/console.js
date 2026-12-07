@@ -11,6 +11,27 @@ function esc(value) {
     .replace(/'/g, '&#39;');
 }
 
+function renderSafeMarkdown(text) {
+  const escaped = esc(text);
+  return escaped
+    .split(/\r?\n/)
+    .map(line => {
+      let out = line;
+      const isBullet = /^\s*[-*]\s+/.test(out);
+      if (isBullet) {
+        out = out.replace(/^\s*[-*]\s+/, '');
+      }
+      out = out
+        .replace(/`([^`\n]+)`/g, '<code class="mono" style="background:#f2f3f5;padding:1px 5px;border-radius:4px;font-size:12px;color:#1f2329;">$1</code>')
+        .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/(^|[\s：:，,（(])(@[A-Za-z0-9_.-]+)/g, '$1<span style="color:var(--lark-blue);font-weight:600;">$2</span>');
+      return isBullet
+        ? `<div style="padding-left:12px;text-indent:-10px;">• ${out}</div>`
+        : (out ? `<div>${out}</div>` : '<div style="height:6px;"></div>');
+    })
+    .join('');
+}
+
 function showToast(msg, isError = false) {
   const wrap = $('toast-container');
   const el = document.createElement('div');
@@ -796,7 +817,7 @@ async function selectProductTask(taskId) {
                 <strong>@${esc(n.author)}</strong>
                 <span class="mono">${esc(String(n.created_at || '').slice(0, 19).replace('T', ' '))}</span>
               </div>
-              <div style="white-space:pre-wrap;">${esc(n.body)}</div>
+              <div style="line-height:1.65;">${renderSafeMarkdown(n.body)}</div>
             </div>
           `).join('')}</div>`
         : '<div class="card-sub" style="margin-top:8px;">暂无人工评审评论记录</div>';

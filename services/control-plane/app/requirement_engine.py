@@ -338,7 +338,9 @@ def _call_llm_json(
             )
         except Exception as exc:
             last_exc = exc
-            if idx + 1 < attempts and _classify_failure_kind(exc) == "infra":
+            # Never blindly re-run another 270s after a full wall-clock timeout! Only retry fast transient network/5xx/429 errors.
+            is_wall_timeout = isinstance(exc, TimeoutError) or "超过总时限" in str(exc)
+            if idx + 1 < attempts and not is_wall_timeout and _classify_failure_kind(exc) == "infra":
                 time.sleep(3.0)
                 continue
             raise
@@ -361,6 +363,7 @@ def _call_llm_json_once(
     if not base_url or not model_name:
         raise RuntimeError("系统尚未配置 AI 大模型接口或模型名称")
     url = base_url + "/chat/completions"
+    effort = str(settings.get("model_reasoning_effort") or "").strip().lower()
     body: dict[str, Any] = {
         "model": model_name,
         "temperature": 0.1,
@@ -369,6 +372,8 @@ def _call_llm_json_once(
             {"role": "user", "content": user_prompt},
         ],
     }
+    if effort in ("low", "medium", "high", "xhigh"):
+        body["reasoning_effort"] = effort
     if stream:
         body["stream"] = True
     headers = {
@@ -377,12 +382,21 @@ def _call_llm_json_once(
     }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     # Four guards: TTFT/chunk socket timeout (up to 120s for slow reasoning models), content/reasoning 512KB caps, wall-clock cap
     per_read_timeout = min(120.0, max(15.0, float(timeout))) if stream else float(timeout)
     deadline = time.monotonic() + float(timeout)
-    with opener.open(req, timeout=per_read_timeout) as resp:
+    req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+    try:
+        resp_cm = opener.open(req, timeout=per_read_timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 400 and "reasoning_effort" in body:
+            body.pop("reasoning_effort", None)
+            req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+            resp_cm = opener.open(req, timeout=per_read_timeout)
+        else:
+            raise
+    with resp_cm as resp:
         ctype = (resp.headers.get("Content-Type") or "").lower()
         if not stream or "application/json" in ctype:
             raw_body = resp.read().decode("utf-8", errors="replace")
@@ -828,6 +842,7 @@ def _plan_with_llm(title: str, description: str, projects: list[dict[str, Any]],
         "1. 凡涉及表单/接口字段，必须把每个字段的 name、type、required、min/max、max_length、展示顺序 field_order、错误码与 boundary_cases（精选 6-8 条核心高价值前后端共用边界用例，避免冗长重复）全部明确写死，绝不留模糊口径。\n"
         "2. 若原始需求存在未说明的细节（如字段顺序、最小值 0 还是 1、最大长度等），请你按最佳业务常识统一拍板写入契约，并把这些自动拍板的决策逐条列在 `assumptions` 中，便于负责人初审时一眼核对。\n"
         "3. `acceptance_criteria` 列出 3-5 条清晰、可验证的业务验收条件；除非需求明确要求，不要在 subtask spec 中要求重写 README.md 以节省生成耗时与 Token。\n"
+        "4. 【重要安全规范】主干分支已有的任何 `tests/` 测试文件均为只读基线（严禁修改）；在 `subtask spec` 中严禁要求修改现有测试文件，新增回归测试一律要求新建独立文件 `tests/test_auto_<英文功能名>.py`。\n"
         "严格输出 JSON 对象，不要包含 Markdown 解释文字：\n"
         "{\n"
         '  "summary": "整体实现方案一句话摘要",\n'
@@ -1479,7 +1494,9 @@ def run_subtask_ai_round(
                     "3. 只能修改或新增 `scope`（allowed_paths）允许范围内的文件，严禁触碰范围外文件；只输出需要修改或新增的文件，未改动的文件不要输出。\n"
                     "4. 严禁修改主干 `main` 原有的基础测试文件（`immutable_main_tests`）；若需新增回归测试，文件名必须严格匹配 `tests/test_auto_<小写字母数字下划线>.py`（例如 `tests/test_auto_req_r"
                     + str(round_no)
-                    + ".py`）。若本需求前几轮新增的 `existing_branch_auto_tests` 中有与最新口径冲突的旧断言，可同步更新该 `tests/test_auto_*.py` 文件，确保全套单元测试全部通过。\n"
+                    + ".py`）。若 `subtask_spec` 不慎提及修改 `immutable_main_tests` 中的已有测试文件，一律以本规则为准改为新建 `tests/test_auto_req_r"
+                    + str(round_no)
+                    + ".py`（绝不修改主干原测试，也不要反复纠结）。若本需求前几轮新增的 `existing_branch_auto_tests` 中有与最新口径冲突的旧断言，可同步更新该 `tests/test_auto_*.py` 文件，确保全套单元测试全部通过。\n"
                     "5. 只返回严格 JSON，顶层仅允许 `summary` 和 `files` 两个字段（files 中每个元素仅含 `path` 和完整 UTF-8 `content`）：\n"
                     '{"summary": "一句话改动说明", "files": [{"path": "相对路径", "content": "完整UTF-8文件内容"}]}'
                 )

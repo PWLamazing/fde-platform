@@ -3373,6 +3373,33 @@ def create_requirement_from_feishu(
     }
 
 
+_REQ_STATUS_CN = {
+    "draft": "草稿",
+    "planning": "AI 跨仓规划中",
+    "contract_review": "待确认接口契约",
+    "in_dev": "AI 开发 / 负责人初审中",
+    "ready_for_test_deploy": "已齐合 dev · 待部署测试",
+    "testing": "整平台人工测试中",
+    "qa_passed": "QA 已验收通过",
+    "release_pending": "待 Maintainer 终审合 main",
+    "released": "已合入 main 完成",
+    "cancelled": "已取消",
+}
+
+_SUBTASK_STATUS_CN = {
+    "queued": "等待契约确认",
+    "waiting_upstream": "等待后端落地后自动启动",
+    "ai_working": "AI 编码与单测中",
+    "owner_review": "待负责人初审合 dev",
+    "manual_takeover": "人工接管修改中",
+    "merged_to_dev": "已合入 dev",
+    "main_mr_open": "待终审合 main",
+    "merged_to_main": "已合入 main",
+    "failed": "执行异常需介入",
+    "cancelled": "已取消",
+}
+
+
 def get_requirement_status_summary(req_id: str) -> dict[str, Any] | None:
     try:
         UUID(str(req_id))
@@ -3388,15 +3415,25 @@ def get_requirement_status_summary(req_id: str) -> dict[str, Any] | None:
             "WHERE s.requirement_id = %s ORDER BY s.deploy_order ASC",
             (req_id,),
         ).fetchall()
+    req_cn = _REQ_STATUS_CN.get(str(req["status"]), str(req["status"]))
+    sub_parts = [
+        f"{s['label']}: {_SUBTASK_STATUS_CN.get(str(s['status']), str(s['status']))}"
+        for s in subs
+    ]
+    sub_tail = f"（{' | '.join(sub_parts)}）" if sub_parts else ""
     return {
         "task_id": str(req["id"]),
-        "status": f"{req['code']} · {req['status']}",
+        "status": f"{req['code']} · {req_cn}{sub_tail}",
         "mode": "read-only-status",
         "result": {
             "code": req["code"],
             "title": req["title"],
             "status": req["status"],
-            "subtasks": [dict(s) for s in subs],
+            "status_cn": req_cn,
+            "subtasks": [
+                {**dict(s), "status_cn": _SUBTASK_STATUS_CN.get(str(s["status"]), str(s["status"]))}
+                for s in subs
+            ],
         },
     }
 

@@ -322,7 +322,7 @@ def _call_llm_json(
     *,
     timeout: float = 180.0,
     stream: bool = True,
-    max_stream_bytes: int = 262144,
+    max_stream_bytes: int = 524288,
 ) -> dict[str, Any]:
     settings = _load_settings()
     base_url = str(settings.get("model_base_url") or "").strip().rstrip("/")
@@ -363,19 +363,23 @@ def _call_llm_json(
             content = (choices[0].get("message") or {}).get("content") or ""
             return _strip_json_response(content)
 
-        # Consume OpenAI-compatible SSE stream with bounded size & wall-clock deadline
+        # Consume OpenAI-compatible SSE stream with bounded content/reasoning size & wall-clock deadline
         parts: list[str] = []
         raw_fallback: list[str] = []
-        total_bytes = 0
+        total_wire_bytes = 0
+        content_chars = 0
+        reasoning_chars = 0
+        max_wire_bytes = 32 * 1024 * 1024  # 32MB wire cap (SSE framing adds ~240B/token and is discarded line-by-line)
+        max_reasoning_chars = 524288
         while True:
             if time.monotonic() > deadline:
                 raise TimeoutError(f"AI 模型流式生成超过总时限 ({int(timeout)}s)")
             raw_line = resp.readline(262144)
             if not raw_line:
                 break
-            total_bytes += len(raw_line)
-            if total_bytes > max_stream_bytes * 4:
-                raise RuntimeError("AI 流式响应超过安全字节上限，已中止")
+            total_wire_bytes += len(raw_line)
+            if total_wire_bytes > max_wire_bytes:
+                raise RuntimeError("AI 流式传输超过 32MB 底层安全上限，已中止")
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
@@ -390,15 +394,22 @@ def _call_llm_json(
                 choices = evt.get("choices") or []
                 if choices and isinstance(choices[0], dict):
                     delta = choices[0].get("delta") or {}
+                    rchunk = delta.get("reasoning_content") or delta.get("reasoning")
+                    if isinstance(rchunk, str) and rchunk:
+                        reasoning_chars += len(rchunk)
+                        if reasoning_chars > max_reasoning_chars:
+                            raise RuntimeError("AI 思考过程超过 512KB 安全上限，已中止")
                     chunk = delta.get("content")
                     if isinstance(chunk, str) and chunk:
                         parts.append(chunk)
-                        if sum(len(p) for p in parts) > max_stream_bytes:
-                            raise RuntimeError("AI 输出正文超过 256KB 安全上限，已中止")
+                        content_chars += len(chunk)
+                        if content_chars > max_stream_bytes:
+                            raise RuntimeError("AI 输出正文超过 512KB 安全上限，已中止")
                     elif isinstance(choices[0].get("message"), dict):
                         msg_c = choices[0]["message"].get("content")
                         if isinstance(msg_c, str) and msg_c:
                             parts.append(msg_c)
+                            content_chars += len(msg_c)
             else:
                 raw_fallback.append(line)
 
@@ -549,7 +560,8 @@ def _classify_failure_kind(exc: Exception) -> str:
     infra_markers = (
         "timeout", "timed out", "readtimeout", "urlerror", "connection reset",
         "remotedisconnected", "broken pipe", "http 429", "http 500", "http 502",
-        "http 503", "http 504", "sse 流式", "temporary failure", "name or service not known",
+        "http 503", "http 504", "sse 流式", "流式传输", "安全上限", "temporary failure",
+        "name or service not known",
     )
     if any(m in msg for m in infra_markers):
         return "infra"
@@ -783,9 +795,9 @@ def _plan_with_llm(title: str, description: str, projects: list[dict[str, Any]],
     system_prompt = (
         "你是企业级全栈研发架构师。请将业务需求拆解为跨仓库执行计划，并输出【可执行级强契约（api_contract）】、【验收条件清单（acceptance_criteria）】和【默认假设清单（assumptions）】。\n"
         "核心要求：\n"
-        "1. 凡涉及表单/接口字段，必须把每个字段的 name、type、required、min/max、max_length、展示顺序 field_order、错误码与 boundary_cases（前后端共用边界测试用例）全部明确写死，绝不留模糊口径。\n"
+        "1. 凡涉及表单/接口字段，必须把每个字段的 name、type、required、min/max、max_length、展示顺序 field_order、错误码与 boundary_cases（精选 6-8 条核心高价值前后端共用边界用例，避免冗长重复）全部明确写死，绝不留模糊口径。\n"
         "2. 若原始需求存在未说明的细节（如字段顺序、最小值 0 还是 1、最大长度等），请你按最佳业务常识统一拍板写入契约，并把这些自动拍板的决策逐条列在 `assumptions` 中，便于负责人初审时一眼核对。\n"
-        "3. `acceptance_criteria` 列出 3-6 条清晰、可验证的业务验收条件。\n"
+        "3. `acceptance_criteria` 列出 3-5 条清晰、可验证的业务验收条件；除非需求明确要求，不要在 subtask spec 中要求重写 README.md 以节省生成耗时与 Token。\n"
         "严格输出 JSON 对象，不要包含 Markdown 解释文字：\n"
         "{\n"
         '  "summary": "整体实现方案一句话摘要",\n'

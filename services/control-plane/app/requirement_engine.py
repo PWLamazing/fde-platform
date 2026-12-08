@@ -191,7 +191,7 @@ def _strip_json_response(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
-def _call_llm_json(system_prompt: str, user_prompt: str, *, timeout: float = 120.0) -> dict[str, Any]:
+def _call_llm_json(system_prompt: str, user_prompt: str, *, timeout: float = 180.0, stream: bool = True) -> dict[str, Any]:
     settings = _load_settings()
     base_url = str(settings.get("model_base_url") or "").strip().rstrip("/")
     model_name = str(settings.get("model_name") or "").strip()
@@ -199,7 +199,7 @@ def _call_llm_json(system_prompt: str, user_prompt: str, *, timeout: float = 120
     if not base_url or not model_name:
         raise RuntimeError("系统尚未配置 AI 大模型接口或模型名称")
     url = base_url + "/chat/completions"
-    body = {
+    body: dict[str, Any] = {
         "model": model_name,
         "temperature": 0.1,
         "messages": [
@@ -207,18 +207,76 @@ def _call_llm_json(system_prompt: str, user_prompt: str, *, timeout: float = 120
             {"role": "user", "content": user_prompt},
         ],
     }
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if stream:
+        body["stream"] = True
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream, application/json" if stream else "application/json",
+    }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    choices = data.get("choices") or []
-    if not choices or not isinstance(choices[0], dict):
-        raise RuntimeError("AI 模型返回为空")
-    content = (choices[0].get("message") or {}).get("content") or ""
-    return _strip_json_response(content)
+    # Per-socket read timeout stays responsive (60s) while wall-clock deadline covers long reasoning streams
+    per_read_timeout = min(60.0, max(10.0, float(timeout))) if stream else float(timeout)
+    deadline = time.monotonic() + float(timeout)
+    with opener.open(req, timeout=per_read_timeout) as resp:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if not stream or "application/json" in ctype:
+            raw_body = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw_body)
+            choices = data.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                raise RuntimeError("AI 模型返回为空")
+            content = (choices[0].get("message") or {}).get("content") or ""
+            return _strip_json_response(content)
+
+        # Consume OpenAI-compatible SSE stream
+        parts: list[str] = []
+        raw_fallback: list[str] = []
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"AI 模型流式生成超过总时限 ({int(timeout)}s)")
+            raw_line = resp.readline(262144)
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            if line.startswith("data:"):
+                payload_str = line[5:].strip()
+                if payload_str == "[DONE]":
+                    break
+                try:
+                    evt = json.loads(payload_str)
+                except ValueError:
+                    continue
+                choices = evt.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    delta = choices[0].get("delta") or {}
+                    chunk = delta.get("content")
+                    if isinstance(chunk, str) and chunk:
+                        parts.append(chunk)
+                    elif isinstance(choices[0].get("message"), dict):
+                        msg_c = choices[0]["message"].get("content")
+                        if isinstance(msg_c, str) and msg_c:
+                            parts.append(msg_c)
+            else:
+                raw_fallback.append(line)
+
+        content = "".join(parts).strip()
+        if not content and raw_fallback:
+            joined = "\n".join(raw_fallback)
+            try:
+                data = json.loads(joined)
+                choices = data.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    content = (choices[0].get("message") or {}).get("content") or ""
+            except ValueError:
+                content = joined
+        if not content:
+            raise RuntimeError("AI 模型流式返回内容为空")
+        return _strip_json_response(content)
 
 
 def _feishu_notify(chat_id: str, text: str, mentions: list[tuple[str, str]] | None = None) -> None:
@@ -764,7 +822,7 @@ def run_subtask_ai_round(
             row = conn.execute(
                 """
                 SELECT s.*, r.code AS req_code, r.title AS req_title, r.description AS req_description,
-                       r.api_contract, r.source_chat_id,
+                       r.api_contract, r.cross_repo_audit, r.source_chat_id,
                        p.gitlab_project_id, p.path AS project_path, p.label AS project_label,
                        rev.config AS project_config
                 FROM requirement_subtasks s
@@ -818,21 +876,50 @@ def run_subtask_ai_round(
             # 2. Read ALL files from live_head_sha (preserving any previous AI or human commits!)
             all_files = _gitlab_repo_files(gpid, live_head_sha, allowed_paths=None, token=pub_token)
             editable_files = _gitlab_repo_files(gpid, live_head_sha, allowed_paths=allowed_paths, token=pub_token)
+            # Identify original baseline tests on main (those remain strictly immutable!)
+            st_mt, main_tree = _gitlab_api(
+                "GET",
+                f"/api/v4/projects/{gpid}/repository/tree?ref={urllib.parse.quote(base_main_sha, safe='')}&recursive=true&per_page=100",
+                token=pub_token,
+            )
+            main_test_paths = {
+                str(it.get("path") or "")
+                for it in (main_tree if st_mt == 200 and isinstance(main_tree, list) else [])
+                if isinstance(it, dict) and str(it.get("path") or "").startswith("tests/")
+            }
+            # Slim prompt: keep core source + base main tests; list branch auto-tests by path (and only include auto-test body if compact)
+            auto_test_paths = sorted(p for p in editable_files if p.startswith("tests/test_auto_"))
+            prompt_files = {k: v for k, v in editable_files.items() if not k.startswith("tests/test_auto_")}
+            # Also track active cross-repo audit issues so manual rejections like "按发现的问题改" have full context!
+            cross_audit = row.get("cross_repo_audit") if isinstance(row.get("cross_repo_audit"), dict) else {}
+            active_audit_issues = cross_audit.get("issues") if cross_audit.get("status") in ("mismatch", "warning") else []
 
-            # 3. Call LLM (with 1 automatic self-heal retry if unit tests fail)
+            # 3. Call LLM (streaming SSE, with 1 automatic self-heal retry if unit tests fail)
             last_test_error = ""
             final_patch = None
             final_merged_files = None
             test_passed = False
             test_output = ""
             for attempt in range(2):
+                # On self-heal retry, if an earlier branch auto-test failed, include its body so AI can update conflicting assertions
+                attempt_files = dict(prompt_files)
+                if last_test_error:
+                    for tp in auto_test_paths:
+                        if tp.rsplit("/", 1)[-1].replace(".py", "") in last_test_error or len(auto_test_paths) <= 3:
+                            attempt_files[tp] = editable_files[tp]
+                elif active_audit_issues:
+                    # Cross-repo alignment may need to adjust assertions in earlier branch auto-tests
+                    for tp in auto_test_paths:
+                        if len(editable_files[tp]) <= 12000:
+                            attempt_files[tp] = editable_files[tp]
+
                 sys_prompt = (
-                    "你是 FDE 企业级自动研发工程师。请严格按业务需求、锁定版接口契约（api_contract）和当前最新代码生成精准代码补丁。\n"
+                    "你是 FDE 企业级自动研发工程师。请严格按业务需求、锁定版接口契约（api_contract）、跨仓对账问题（如有）和当前最新代码生成精准代码补丁。\n"
                     "【强制要求】\n"
-                    "1. 只能修改或新增 `scope`（allowed_paths）允许范围内的文件，严禁触碰范围外文件。\n"
-                    "2. 如果 `scope` 包含 `tests/`，严禁修改已存在的测试文件；必须新建一个独立测试文件，且文件名严格匹配 `tests/test_auto_<小写字母数字下划线>.py`（例如 `tests/test_auto_req_r"
+                    "1. 只能修改或新增 `scope`（allowed_paths）允许范围内的文件，严禁触碰范围外文件；只输出需要修改或新增的文件，未改动的文件不要输出。\n"
+                    "2. 严禁修改主干 `main` 原有的基础测试文件（`immutable_main_tests`）；若需新增回归测试，文件名必须严格匹配 `tests/test_auto_<小写字母数字下划线>.py`（例如 `tests/test_auto_req_r"
                     + str(round_no)
-                    + ".py`），并确保所有单元测试全部通过。\n"
+                    + ".py`）。若本需求前几轮新增的 `existing_branch_auto_tests` 中有与最新口径冲突的旧断言，可同步更新该 `tests/test_auto_*.py` 文件，确保全套单元测试全部通过。\n"
                     "3. 只返回严格 JSON，顶层仅允许 `summary` 和 `files` 两个字段（files 中每个元素仅含 `path` 和完整 UTF-8 `content`）：\n"
                     '{"summary": "一句话改动说明", "files": [{"path": "相对路径", "content": "完整UTF-8文件内容"}]}'
                 )
@@ -849,11 +936,16 @@ def run_subtask_ai_round(
                     "feedback_from_human": feedback_text,
                     "base_sha": live_head_sha,
                     "scope": allowed_paths,
-                    "files": editable_files,
+                    "immutable_main_tests": sorted(main_test_paths),
+                    "existing_branch_auto_tests": auto_test_paths,
+                    "files": attempt_files,
                 }
+                if active_audit_issues:
+                    usr_payload["cross_repo_audit_summary"] = cross_audit.get("summary") or ""
+                    usr_payload["cross_repo_audit_issues"] = active_audit_issues
                 if last_test_error:
                     usr_payload["previous_test_failure_to_fix"] = last_test_error
-                llm_obj = _call_llm_json(sys_prompt, json.dumps(usr_payload, ensure_ascii=False), timeout=180.0)
+                llm_obj = _call_llm_json(sys_prompt, json.dumps(usr_payload, ensure_ascii=False), timeout=300.0, stream=True)
                 clean_files = []
                 for f_item in (llm_obj.get("files") or []):
                     if isinstance(f_item, dict) and isinstance(f_item.get("path"), str) and isinstance(f_item.get("content"), str):
@@ -862,10 +954,16 @@ def run_subtask_ai_round(
                     "summary": str(llm_obj.get("summary") or f"{row['req_code']} Round {round_no}")[:1800],
                     "files": clean_files,
                 }
+                # Protect main baseline tests strictly, while allowing AI to update its own branch-local tests/test_auto_*.py across rounds
+                validation_baseline = {
+                    k: v.encode("utf-8")
+                    for k, v in editable_files.items()
+                    if not (k.startswith("tests/test_auto_") and k not in main_test_paths)
+                }
                 patch = validate_candidate(
                     candidate_obj,
                     base_sha=live_head_sha,
-                    baseline={k: v.encode("utf-8") for k, v in editable_files.items()},
+                    baseline=validation_baseline,
                     allowed_paths=allowed_paths,
                 )
                 merged_files = dict(all_files)

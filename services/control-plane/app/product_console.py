@@ -1108,7 +1108,7 @@ class SystemSettingsModel(BaseModel):
     model_api_key: str = Field(default="", max_length=240)
     ai_semantic_routing_enabled: bool = True
     require_contract_approval: bool = False
-    auto_rework_on_cross_repo_mismatch: bool = True
+    auto_rework_on_cross_repo_mismatch: bool = False
     max_ai_iterations: int = Field(default=5, ge=1, le=15)
     zentao_enabled: bool = False
     zentao_url: str = Field(default="", max_length=240)
@@ -1843,7 +1843,8 @@ def gitlab_oauth_callback(request: Request, state: str = "", code: str = "", err
     }
     request.state.oauth_console_user = flow.get("console_user")
     origin = _console_origin(request)
-    resp = RedirectResponse("/?gitlab_connected=1#tab-tasks", status_code=303)
+    # Note: redirect cleanly to / (Overview) instead of forcing tab-tasks/tab-requirements jump!
+    resp = RedirectResponse("/?gitlab_connected=1", status_code=303)
     resp.delete_cookie(GL_STATE_COOKIE, path="/api/product/gitlab/oauth")
     resp.set_cookie(
         GL_SESSION_COOKIE,
@@ -2446,6 +2447,30 @@ def v2_create_requirement(body: CreateRequirementRequest, request: Request):
     return {"ok": True, "detail": detail, "message": f"已创建需求单 {detail['requirement']['code']}"}
 
 
+@router.get("/my-todos")
+def v2_my_todos(request: Request):
+    from . import requirement_engine
+    role = getattr(request.state, "console_role", "admin")
+    sess = _current_gitlab_session(request)
+    try:
+        return requirement_engine.get_my_todos(
+            role=role,
+            gl_user=sess.get("user") if sess else None,
+            gl_token=sess.get("access_token") if sess else None,
+        )
+    except Exception as exc:
+        raise HTTPException(500, f"读取我的待办失败: {exc}") from None
+
+
+@router.get("/requirements/{req_id}/status")
+def v2_get_requirement_light_status(req_id: UUID):
+    from . import requirement_engine
+    try:
+        return requirement_engine.get_requirement_light_status(str(req_id))
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from None
+
+
 @router.get("/requirements/{req_id}")
 def v2_get_requirement_detail(req_id: UUID, request: Request):
     try:
@@ -2477,7 +2502,7 @@ def v2_approve_contract(req_id: UUID, body: ApproveContractRequest, request: Req
         raise HTTPException(422, str(exc)) from None
     except Exception as exc:
         raise HTTPException(500, f"确认契约启动失败: {exc}") from None
-    return {"ok": True, "detail": detail, "message": "接口契约已锁定，AI 已启动各仓并发开发"}
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "接口契约已锁定，AI 已启动各仓并发开发"}
 
 
 @router.post("/requirements/{req_id}/subtasks/{subtask_id}/owner-approve-dev")
@@ -2587,7 +2612,7 @@ def v2_deploy_test(req_id: UUID, body: DeployTestEnvRequest, request: Request):
         )
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
-    return {"ok": True, "detail": detail, "message": "已触发测试环境部署，进入整平台人工测试阶段"}
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已触发测试环境部署，进入整平台人工测试阶段"}
 
 
 @router.post("/requirements/{req_id}/defects")
@@ -2660,11 +2685,13 @@ def v2_trigger_cross_repo_audit(req_id: UUID, body: CrossRepoAuditRequest, reque
             "UPDATE requirements SET cross_repo_audit = %s WHERE id = %s",
             (requirement_engine.Jsonb(running), str(req_id)),
         )
-    threading.Thread(
-        target=requirement_engine.run_cross_repo_audit,
-        kwargs={"req_id": str(req_id), "auto_rework": allow_rework, "force": True, "actor_name": str(actor)},
-        daemon=True,
-    ).start()
+    requirement_engine._AI_EXECUTOR.submit(
+        requirement_engine.run_cross_repo_audit,
+        str(req_id),
+        auto_rework=allow_rework,
+        force=True,
+        actor_name=str(actor),
+    )
     return {
         "ok": True,
         "detail": _scoped_detail(str(req_id), request),
@@ -2683,7 +2710,7 @@ def v2_qa_pass(req_id: UUID, body: QaPassRequest, request: Request):
         )
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
-    return {"ok": True, "detail": detail, "message": "整平台测试验收通过，已自动生成干净分支 → main 正式发布 MR"}
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "整平台测试验收通过，已自动生成干净分支 → main 正式发布 MR"}
 
 
 @router.post("/requirements/{req_id}/subtasks/{subtask_id}/maintainer-merge-main")

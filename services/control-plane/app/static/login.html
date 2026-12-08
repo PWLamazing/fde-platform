@@ -380,7 +380,7 @@
       try {
         const st = await fetch('/api/product/auth/status').then(r => r.json());
         if (st.authenticated) {
-          window.location.replace(st.role === 'qa' ? '/#tab-requirements' : (st.role === 'member' ? '/#tab-requirements' : '/'));
+          window.location.replace('/');
           return;
         }
         if (st.oauth_configured) {
@@ -418,7 +418,7 @@
           if (!resp.ok) {
             throw new Error(data.detail || '登录失败，请检查密码');
           }
-          window.location.replace(data.role === 'qa' ? '/#tab-requirements' : '/');
+          window.location.replace('/');
         } catch (err) {
           errBox.textContent = err.message;
           errBox.classList.add('show');

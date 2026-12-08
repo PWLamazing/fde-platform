@@ -399,35 +399,61 @@ html, body {
   to { opacity: 1; transform: translateY(0); }
 }
 
-/* ---------------- Toast Notification ---------------- */
+/* ---------------- Toast Notification (Top-Center) ---------------- */
 .toast-container {
   position: fixed;
-  top: 70px;
-  right: 24px;
-  z-index: 100;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 200;
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 8px;
   pointer-events: none;
+  width: min(560px, calc(100vw - 32px));
+}
+@keyframes toastDropIn {
+  from { opacity: 0; transform: translateY(-8px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 .toast {
   pointer-events: auto;
   min-width: 280px;
-  max-width: 440px;
-  padding: 12px 16px;
+  max-width: 100%;
+  padding: 11px 16px;
   border-radius: 10px;
   background: var(--bg-surface);
   border: 1px solid var(--border-line);
   border-left: 4px solid var(--ok-dot);
-  box-shadow: var(--shadow-pop);
+  box-shadow: 0 10px 28px rgba(31, 35, 41, 0.14);
   color: var(--ink-primary);
   font-size: 13.5px;
   font-weight: 500;
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: space-between;
+  gap: 12px;
+  animation: toastDropIn 0.18s ease;
 }
-.toast.error { border-left-color: var(--err-dot); color: var(--err-text); }
+.toast.error {
+  border-left-color: var(--err-dot);
+  border-color: #ffa39e;
+  background: #fff7f6;
+  color: var(--err-text);
+}
+.toast-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.65;
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 2px;
+  flex-shrink: 0;
+}
+.toast-close:hover { opacity: 1; }
 
 /* ---------------- Buttons & Pills ---------------- */
 .btn {
@@ -1423,6 +1449,67 @@ details.dev-drawer summary {
   background: var(--bg-subtle);
   margin-bottom: 8px;
   font-size: 13px;
+}
+
+/* Overview My Todos Card */
+.todo-card {
+  background: linear-gradient(135deg, #ffffff 0%, #f6f9ff 100%);
+  border: 1px solid #d6e4ff;
+  border-radius: var(--radius-lg);
+  padding: 18px 20px;
+  margin-bottom: 18px;
+  box-shadow: var(--shadow-card);
+}
+.todo-kpi-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.todo-kpi-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  background: #fff;
+  border: 1px solid var(--border-card);
+  color: var(--ink-secondary);
+}
+.todo-kpi-pill.has-items {
+  border-color: #adc6ff;
+  background: #ebf1ff;
+  color: var(--lark-blue);
+}
+.todo-kpi-pill.urgent {
+  border-color: #ffd591;
+  background: #fffbe6;
+  color: #ad6800;
+}
+.todo-item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.todo-item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border-card);
+  background: #fff;
+  cursor: pointer;
+  transition: border-color 0.14s, box-shadow 0.14s, background 0.14s;
+}
+.todo-item-row:hover {
+  border-color: var(--lark-blue);
+  background: #f8faff;
+  box-shadow: 0 2px 8px rgba(51, 112, 255, 0.08);
 }
 @media (max-width: 960px) {
   .v2-stepper { grid-template-columns: repeat(3, 1fr); }

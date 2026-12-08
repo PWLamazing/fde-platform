@@ -36,9 +36,18 @@ function showToast(msg, isError = false) {
   const wrap = $('toast-container');
   const el = document.createElement('div');
   el.className = isError ? 'toast error' : 'toast';
-  el.textContent = msg;
+  const textSpan = document.createElement('span');
+  textSpan.textContent = msg;
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'toast-close';
+  closeBtn.setAttribute('aria-label', '关闭提示');
+  closeBtn.textContent = '×';
+  closeBtn.onclick = () => el.remove();
+  el.appendChild(textSpan);
+  el.appendChild(closeBtn);
   wrap.appendChild(el);
-  setTimeout(() => { el.remove(); }, 4500);
+  setTimeout(() => { if (el.isConnected) el.remove(); }, isError ? 8500 : 3800);
 }
 
 async function copyText(text, successMsg = '已复制到剪贴板') {
@@ -119,6 +128,7 @@ const state = {
   reqsItems: [],
   selectedReqId: null,
   selectedSubtaskId: null,
+  lastReqFingerprint: null,
   reqPollTimer: null,
 };
 
@@ -245,6 +255,9 @@ $('btn-sidebar-toggle').addEventListener('click', () => {
 });
 
 $('btn-jump-register').addEventListener('click', () => switchTab('tab-register'));
+if ($('btn-overview-jump-reqs')) {
+  $('btn-overview-jump-reqs').addEventListener('click', () => switchTab('tab-requirements'));
+}
 
 // User menu dropdown
 $('btn-user-menu').addEventListener('click', e => {
@@ -493,17 +506,81 @@ $('btn-toggle-onboarding').addEventListener('click', () => {
   $('btn-toggle-onboarding').textContent = wrap.hidden ? '展开清单' : '收起';
 });
 
+function renderMyTodos(data) {
+  const kpiWrap = $('my-todos-kpis');
+  const listWrap = $('my-todos-list');
+  const badge = $('my-todos-total-badge');
+  if (!kpiWrap || !listWrap) return;
+  const counts = (data && data.counts) || {};
+  const items = (data && data.items) || [];
+  const totalActionable = Number(counts.contract_review || 0)
+    + Number(counts.owner_review || 0)
+    + Number(counts.main_review || 0)
+    + Number(counts.testing || 0);
+  if (badge) {
+    badge.textContent = totalActionable > 0 ? `${totalActionable} 项待处理` : '当前无阻塞待办';
+    badge.className = totalActionable > 0 ? 'pill pill-warn pill-nodot num' : 'pill pill-ok pill-nodot num';
+  }
+  const pills = state.isQa
+    ? [
+        { label: '待部署 / 整平台测试中', val: counts.testing || 0, urgent: true },
+        { label: 'AI 后台修复中', val: counts.ai_working || 0, urgent: false },
+      ]
+    : [
+        { label: '待确认接口契约', val: counts.contract_review || 0, urgent: true },
+        { label: '待我初审合 dev', val: counts.owner_review || 0, urgent: true },
+        { label: '待我终审合 main', val: counts.main_review || 0, urgent: true },
+        { label: '待测试 / 联调验收', val: counts.testing || 0, urgent: false },
+        { label: 'AI 后台执行中', val: counts.ai_working || 0, urgent: false },
+      ];
+  kpiWrap.innerHTML = pills.map(p => {
+    const cls = p.val > 0 ? (p.urgent ? 'todo-kpi-pill urgent' : 'todo-kpi-pill has-items') : 'todo-kpi-pill';
+    return `<span class="${cls}"><span>${esc(p.label)}</span><strong class="num">${esc(p.val)}</strong></span>`;
+  }).join('');
+
+  if (!items.length) {
+    listWrap.innerHTML = '<div class="card-sub" style="padding:4px 0;">当前没有需要您立即处理的活跃需求，可点击右上角「＋ 发起业务需求」或进入需求协同看板浏览历史记录。</div>';
+    return;
+  }
+  listWrap.innerHTML = '';
+  for (const item of items) {
+    const row = document.createElement('div');
+    row.className = 'todo-item-row';
+    const meta = REQ_STATUS_META[item.status] || { label: item.status, cls: 'pill-info' };
+    const tagCls = item.priority <= 2 ? 'pill-warn' : 'pill-info';
+    row.innerHTML = `
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
+        <span class="pill ${tagCls} pill-nodot">${esc(item.action_tag)}</span>
+        <span class="mono" style="font-size:12px;font-weight:700;color:var(--lark-blue);">${esc(item.code)}</span>
+        <strong style="font-size:13.5px;">${esc(item.title)}</strong>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+        ${renderPill(meta, item.status)}
+        <span class="btn btn-outline btn-sm">立即处理 →</span>
+      </div>
+    `;
+    row.onclick = () => {
+      state.selectedReqId = item.id;
+      switchTab('tab-requirements');
+    };
+    listWrap.appendChild(row);
+  }
+}
+
 async function loadOverview() {
   try {
-    const [ov, projs, tasks] = await Promise.all([
+    const [ov, projs, todos, tasks] = await Promise.all([
       apiGet('/api/product/overview'),
       apiGet('/api/product/projects'),
-      apiGet('/api/product/tasks'),
+      apiGet('/api/product/my-todos').catch(() => ({ counts: {}, items: [] })),
+      state.isAdmin ? apiGet('/api/product/tasks').catch(() => ({ tasks: [] })) : Promise.resolve({ tasks: [] }),
     ]);
     state.managedProduct = Boolean(ov.managed_product);
     state.tasksData = tasks;
     populateProjectSelects(projs.projects || []);
-    $('nav-tasks-count').textContent = String((tasks.tasks || []).length);
+    if ($('nav-tasks-count')) $('nav-tasks-count').textContent = String((tasks.tasks || []).length);
+    renderMyTodos(todos);
+    if ($('btn-jump-register')) $('btn-jump-register').hidden = !state.isAdmin;
 
     $('register-image-label').hidden = !state.managedProduct;
     $('register-apply').hidden = !state.managedProduct;
@@ -1911,7 +1988,7 @@ async function loadSettings() {
       $('toggle-require-contract-approval').checked = Boolean(d.settings?.require_contract_approval);
     }
     if ($('toggle-auto-rework-mismatch')) {
-      $('toggle-auto-rework-mismatch').checked = d.settings?.auto_rework_on_cross_repo_mismatch !== false;
+      $('toggle-auto-rework-mismatch').checked = Boolean(d.settings?.auto_rework_on_cross_repo_mismatch);
     }
     if ($('toggle-zentao-enabled')) {
       $('toggle-zentao-enabled').checked = Boolean(d.settings?.zentao_enabled);
@@ -2062,11 +2139,8 @@ state.chipEditors.users = createChipEditor('users-chip-editor', $('settings-form
   }
   const hashTab = window.location.hash.replace(/^#/, '');
   if (hashTab && $(hashTab)?.classList.contains('tab-panel') && (state.isAdmin || !ADMIN_ONLY_TABS.has(hashTab))) {
-    await loadOverview();
+    loadOverview();
     switchTab(hashTab);
-  } else if (!state.isAdmin) {
-    await loadOverview();
-    switchTab('tab-requirements');
   } else {
     loadOverview();
     loadRequirementsCountBadge();
@@ -2113,7 +2187,7 @@ async function loadRequirementsCountBadge() {
   } catch (_) {}
 }
 
-async function loadRequirements() {
+async function loadRequirements(skipAutoSelect = false) {
   try {
     const st = $('req-status-filter') ? $('req-status-filter').value : '';
     const q = st ? `?status=${encodeURIComponent(st)}` : '';
@@ -2154,18 +2228,75 @@ async function loadRequirements() {
       list.appendChild(btn);
     }
 
-    if (state.selectedReqId && state.reqsItems.some(x => x.id === state.selectedReqId)) {
-      selectRequirement(state.selectedReqId, true);
-    } else if (!state.selectedReqId && state.reqsItems.length) {
-      selectRequirement(state.reqsItems[0].id);
+    if (!skipAutoSelect) {
+      if (state.selectedReqId && state.reqsItems.some(x => x.id === state.selectedReqId)) {
+        selectRequirement(state.selectedReqId, true);
+      } else if (!state.selectedReqId && state.reqsItems.length) {
+        selectRequirement(state.reqsItems[0].id);
+      }
     }
   } catch (e) {
     showToast('加载需求列表失败: ' + e.message, true);
   }
 }
 
+function detailHasWorking(detail) {
+  if (!detail) return false;
+  return (detail.subtasks || []).some(s => s.status === 'ai_working')
+    || (detail.defects || []).some(d => d.status === 'fixing' && String(d.triage_reason || '').includes('正在后台'))
+    || (detail.requirement?.cross_repo_audit?.status === 'running')
+    || (detail.requirement?.status === 'planning');
+}
+
+function scheduleReqHeartbeat(reqId) {
+  if (state.reqPollTimer) {
+    clearTimeout(state.reqPollTimer);
+    state.reqPollTimer = null;
+  }
+  if ($('tab-requirements')?.hidden || state.selectedReqId !== reqId) return;
+  state.reqPollTimer = setTimeout(async () => {
+    if ($('tab-requirements')?.hidden || state.selectedReqId !== reqId) return;
+    try {
+      const st = await apiGet(`/api/product/requirements/${encodeURIComponent(reqId)}/status`);
+      if (state.selectedReqId !== reqId) return;
+      if (state.lastReqFingerprint && st.fingerprint !== state.lastReqFingerprint) {
+        state.lastReqFingerprint = st.fingerprint;
+        await selectRequirement(reqId, true);
+        loadRequirements(true);
+      } else {
+        state.lastReqFingerprint = st.fingerprint;
+        if (st.has_working) {
+          scheduleReqHeartbeat(reqId);
+        }
+      }
+    } catch (_) {
+      if (state.selectedReqId === reqId && !$('tab-requirements')?.hidden) {
+        scheduleReqHeartbeat(reqId);
+      }
+    }
+  }, 5000);
+}
+
+async function syncPollingFromDetail(detail) {
+  const reqId = detail?.requirement?.id;
+  if (!reqId) return;
+  if (state.reqPollTimer) {
+    clearTimeout(state.reqPollTimer);
+    state.reqPollTimer = null;
+  }
+  if (detailHasWorking(detail) && !$('tab-requirements')?.hidden && state.selectedReqId === reqId) {
+    try {
+      const st = await apiGet(`/api/product/requirements/${encodeURIComponent(reqId)}/status`);
+      state.lastReqFingerprint = st.fingerprint;
+    } catch (_) {}
+    scheduleReqHeartbeat(reqId);
+  }
+}
+
 async function selectRequirement(reqId, silent = false) {
+  const switchedReq = state.selectedReqId !== reqId;
   state.selectedReqId = reqId;
+  if (switchedReq) state.lastReqFingerprint = null;
   if (state.reqPollTimer) {
     clearTimeout(state.reqPollTimer);
     state.reqPollTimer = null;
@@ -2180,13 +2311,9 @@ async function selectRequirement(reqId, silent = false) {
   }
   try {
     const detail = await apiGet(`/api/product/requirements/${encodeURIComponent(reqId)}`);
+    if (state.selectedReqId !== reqId) return;
     renderRequirementDetail(detail);
-    const hasWorking = (detail.subtasks || []).some(s => s.status === 'ai_working')
-      || (detail.defects || []).some(d => d.status === 'fixing' && String(d.triage_reason || '').includes('正在后台'))
-      || (detail.requirement?.cross_repo_audit?.status === 'running');
-    if (hasWorking && !$('tab-requirements').hidden && state.selectedReqId === reqId) {
-      state.reqPollTimer = setTimeout(() => selectRequirement(reqId, true), 5000);
-    }
+    syncPollingFromDetail(detail);
   } catch (e) {
     panel.innerHTML = `<div class="empty-state"><h4>加载失败</h4><p>${esc(e.message)}</p></div>`;
   }
@@ -2198,6 +2325,12 @@ function renderRequirementDetail(detail) {
   const defects = detail.defects || [];
   const panel = $('v2-req-detail');
   const meta = REQ_STATUS_META[req.status] || { label: req.status, cls: 'pill-info', step: 0 };
+
+  // Snapshot scroll position & unsaved comment draft to eliminate visual jitter on re-render
+  const prevReqId = panel.dataset.renderedReqId || '';
+  const prevSubId = panel.dataset.renderedSubId || '';
+  const prevScrollY = window.scrollY;
+  const prevCommentDraft = $('v2-subtask-comment') ? $('v2-subtask-comment').value : '';
 
   if (!state.selectedSubtaskId || !subs.some(s => s.id === state.selectedSubtaskId)) {
     state.selectedSubtaskId = subs[0]?.id || null;
@@ -2329,7 +2462,12 @@ function renderRequirementDetail(detail) {
 
     const workingHtml = activeSub.status === 'ai_working' ? `
       <div class="v2-alert-banner ok">
-        <div><strong>🤖 AI 正在基于最新分支代码生成本轮补丁并执行隔离单元测试...</strong>（页面每 5 秒自动刷新，完成后将自动推送提交并更新 dev 联调 MR）</div>
+        <div><strong>🤖 AI 正在基于最新分支代码生成本轮补丁并执行隔离单元测试...</strong>（后台轻量心跳自动监测状态变更，完成后无抖动刷新）</div>
+      </div>` : '';
+
+    const testModHtml = activeSub.modified_existing_tests_alert ? `
+      <div class="v2-alert-banner">
+        <div><strong>⚠️ 本轮改动了前期自动测试断言</strong> — AI 在本轮修改了分支内已有的 <code>tests/</code> 自动测试文件，请代码负责人重点核对下方测试 Diff，确认是合理更新业务断言而非放宽测试标准。</div>
       </div>` : '';
 
     // Takeover CLI guide when human takeover is active
@@ -2431,6 +2569,7 @@ function renderRequirementDetail(detail) {
       </div>
       <div class="card-sub" style="margin-bottom:10px;"><strong>子仓任务要点：</strong>${esc(activeSub.subtask_spec)}</div>
       ${workingHtml}
+      ${testModHtml}
       ${driftHtml}
       ${errHtml}
       ${takeoverGuide}
@@ -2559,121 +2698,13 @@ function renderRequirementDetail(detail) {
     ${testPanelHtml}
   `;
 
-  // Bind dynamic handlers
-  if ($('btn-v2-refresh-one')) $('btn-v2-refresh-one').onclick = () => selectRequirement(req.id);
-  panel.querySelectorAll('.v2-subtab').forEach(btn => {
-    btn.onclick = () => {
-      state.selectedSubtaskId = btn.dataset.subtaskId;
-      renderRequirementDetail(detail);
-    };
-  });
-
-  if ($('btn-v2-approve-contract')) {
-    $('btn-v2-approve-contract').onclick = async () => {
-      try {
-        const parsed = JSON.parse($('v2-contract-editor').value || '{}');
-        const res = await apiPost(`/api/product/requirements/${req.id}/approve-contract`, { api_contract: parsed });
-        showToast(res.message || '接口契约已确认，AI 开始编码');
-        renderRequirementDetail(res.detail);
-        loadRequirements();
-      } catch (err) {
-        showToast('契约 JSON 格式错误或启动失败: ' + err.message, true);
-      }
-    };
-  }
-
-  if (activeSub) {
-    const subPrefix = `/api/product/requirements/${req.id}/subtasks/${activeSub.id}`;
-    const getComment = () => ($('v2-subtask-comment') ? $('v2-subtask-comment').value.trim() : '');
-
-    if ($('btn-v2-copy-cli')) {
-      $('btn-v2-copy-cli').onclick = () => copyText(activeSub.takeover_commands, 'Git 接管命令已复制');
+  panel.dataset.renderedReqId = req.id;
+  panel.dataset.renderedSubId = activeSub ? activeSub.id : '';
+  if (prevReqId === req.id && prevSubId === (activeSub ? activeSub.id : '')) {
+    if (prevCommentDraft && $('v2-subtask-comment')) {
+      $('v2-subtask-comment').value = prevCommentDraft;
     }
-    if ($('btn-v2-takeover')) {
-      $('btn-v2-takeover').onclick = async () => {
-        try {
-          const res = await apiPost(`${subPrefix}/takeover`, {});
-          showToast(res.message);
-          renderRequirementDetail(res.detail);
-        } catch (err) { showToast(err.message, true); }
-      };
-    }
-    const doSyncHuman = async () => {
-      try {
-        showToast('正在拉取分支最新提交并执行沙盒单测...');
-        const res = await apiPost(`${subPrefix}/sync-human`, { comment: getComment() });
-        showToast(res.message);
-        renderRequirementDetail(res.detail);
-      } catch (err) { showToast(err.message, true); }
-    };
-    if ($('btn-v2-sync-human')) $('btn-v2-sync-human').onclick = doSyncHuman;
-    if ($('btn-v2-sync-drift')) $('btn-v2-sync-drift').onclick = doSyncHuman;
-
-    if ($('btn-v2-handback-ai')) {
-      $('btn-v2-handback-ai').onclick = async () => {
-        const tip = getComment() || window.prompt('输入希望 AI 基于您当前提交继续修改的说明（可留空）：', '') || '';
-        try {
-          const res = await apiPost(`${subPrefix}/handback-ai`, { comment: tip });
-          showToast(res.message);
-          selectRequirement(req.id);
-        } catch (err) { showToast(err.message, true); }
-      };
-    }
-    if ($('btn-v2-retry-ai')) {
-      $('btn-v2-retry-ai').onclick = async () => {
-        try {
-          const res = await apiPost(`${subPrefix}/retry-ai`, { comment: getComment() });
-          showToast(res.message);
-          selectRequirement(req.id);
-        } catch (err) { showToast(err.message, true); }
-      };
-    }
-    if ($('btn-v2-owner-approve')) {
-      $('btn-v2-owner-approve').onclick = async () => {
-        try {
-          const res = await apiPost(`${subPrefix}/owner-approve-dev`, { comment: getComment() });
-          showToast(res.message);
-          renderRequirementDetail(res.detail);
-          loadRequirements();
-        } catch (err) { showToast(err.message, true); }
-      };
-    }
-    if ($('btn-v2-owner-reject')) {
-      $('btn-v2-owner-reject').onclick = async () => {
-        const c = getComment();
-        if (!c) { showToast('请在输入框填写具体的驳回修改意见，AI 将自动按意见重改', true); return; }
-        try {
-          const res = await apiPost(`${subPrefix}/owner-reject`, { comment: c });
-          showToast(res.message);
-          selectRequirement(req.id);
-        } catch (err) { showToast(err.message, true); }
-      };
-    }
-    if ($('btn-v2-main-merge')) {
-      $('btn-v2-main-merge').onclick = async () => {
-        if (!window.confirm(`确认以您的 Maintainer 身份将干净分支 ${activeSub.branch_name} 终审合并至 main 吗？`)) return;
-        try {
-          const res = await apiPost(`${subPrefix}/maintainer-merge-main`, {
-            comment: getComment(),
-            trigger_prod_jenkins: Boolean($('chk-v2-prod-jenkins')?.checked),
-          });
-          showToast(res.message);
-          renderRequirementDetail(res.detail);
-          loadRequirements();
-        } catch (err) { showToast(err.message, true); }
-      };
-    }
-    if ($('btn-v2-main-reject')) {
-      $('btn-v2-main-reject').onclick = async () => {
-        const c = getComment();
-        if (!c) { showToast('终审驳回请填写具体原因', true); return; }
-        try {
-          const res = await apiPost(`${subPrefix}/maintainer-reject-main`, { comment: c });
-          showToast(res.message);
-          selectRequirement(req.id);
-        } catch (err) { showToast(err.message, true); }
-      };
-    }
+    window.scrollTo({ top: prevScrollY, behavior: 'instant' });
   }
 
   async function withBtnLoading(btn, loadingText, fn) {
@@ -2691,13 +2722,153 @@ function renderRequirementDetail(detail) {
     }
   }
 
+  // Bind dynamic handlers
+  if ($('btn-v2-refresh-one')) {
+    $('btn-v2-refresh-one').onclick = () => withBtnLoading($('btn-v2-refresh-one'), '刷新中...', () => selectRequirement(req.id, true));
+  }
+  panel.querySelectorAll('.v2-subtab').forEach(btn => {
+    btn.onclick = () => {
+      state.selectedSubtaskId = btn.dataset.subtaskId;
+      renderRequirementDetail(detail);
+    };
+  });
+
+  if ($('btn-v2-approve-contract')) {
+    $('btn-v2-approve-contract').onclick = () => withBtnLoading($('btn-v2-approve-contract'), '⏳ 正在锁定契约并启动 AI...', async () => {
+      try {
+        const parsed = JSON.parse($('v2-contract-editor').value || '{}');
+        const res = await apiPost(`/api/product/requirements/${req.id}/approve-contract`, { api_contract: parsed });
+        showToast(res.message || '接口契约已确认，AI 开始编码');
+        renderRequirementDetail(res.detail);
+        syncPollingFromDetail(res.detail);
+        loadRequirements(true);
+      } catch (err) {
+        showToast('契约 JSON 格式错误或启动失败: ' + err.message, true);
+      }
+    });
+  }
+
+  if (activeSub) {
+    const subPrefix = `/api/product/requirements/${req.id}/subtasks/${activeSub.id}`;
+    const getComment = () => ($('v2-subtask-comment') ? $('v2-subtask-comment').value.trim() : '');
+
+    if ($('btn-v2-copy-cli')) {
+      $('btn-v2-copy-cli').onclick = () => copyText(activeSub.takeover_commands, 'Git 接管命令已复制');
+    }
+    if ($('btn-v2-takeover')) {
+      $('btn-v2-takeover').onclick = () => withBtnLoading($('btn-v2-takeover'), '⏳ 切换接管中...', async () => {
+        try {
+          const res = await apiPost(`${subPrefix}/takeover`, {});
+          showToast(res.message);
+          renderRequirementDetail(res.detail);
+          loadRequirements(true);
+        } catch (err) { showToast(err.message, true); }
+      });
+    }
+    const doSyncHuman = btn => withBtnLoading(btn, '⏳ 同步并复测中...', async () => {
+      try {
+        showToast('正在拉取分支最新提交并执行沙盒单测...');
+        const res = await apiPost(`${subPrefix}/sync-human`, { comment: getComment() });
+        showToast(res.message);
+        renderRequirementDetail(res.detail);
+        loadRequirements(true);
+      } catch (err) { showToast(err.message, true); }
+    });
+    if ($('btn-v2-sync-human')) $('btn-v2-sync-human').onclick = () => doSyncHuman($('btn-v2-sync-human'));
+    if ($('btn-v2-sync-drift')) $('btn-v2-sync-drift').onclick = () => doSyncHuman($('btn-v2-sync-drift'));
+
+    if ($('btn-v2-handback-ai')) {
+      $('btn-v2-handback-ai').onclick = () => {
+        const tip = getComment() || window.prompt('输入希望 AI 基于您当前提交继续修改的说明（可留空）：', '') || '';
+        withBtnLoading($('btn-v2-handback-ai'), '⏳ 正在交回 AI...', async () => {
+          try {
+            const res = await apiPost(`${subPrefix}/handback-ai`, { comment: tip });
+            showToast(res.message);
+            renderRequirementDetail(res.detail);
+            syncPollingFromDetail(res.detail);
+            loadRequirements(true);
+          } catch (err) { showToast(err.message, true); }
+        });
+      };
+    }
+    if ($('btn-v2-retry-ai')) {
+      $('btn-v2-retry-ai').onclick = () => withBtnLoading($('btn-v2-retry-ai'), '⏳ 正在重启 AI...', async () => {
+        try {
+          const res = await apiPost(`${subPrefix}/retry-ai`, { comment: getComment() });
+          showToast(res.message);
+          renderRequirementDetail(res.detail);
+          syncPollingFromDetail(res.detail);
+          loadRequirements(true);
+        } catch (err) { showToast(err.message, true); }
+      });
+    }
+    if ($('btn-v2-owner-approve')) {
+      $('btn-v2-owner-approve').onclick = () => withBtnLoading($('btn-v2-owner-approve'), '⏳ 正在审核并合入 dev...', async () => {
+        try {
+          const res = await apiPost(`${subPrefix}/owner-approve-dev`, { comment: getComment() });
+          showToast(res.message);
+          renderRequirementDetail(res.detail);
+          loadRequirements(true);
+        } catch (err) { showToast(err.message, true); }
+      });
+    }
+    if ($('btn-v2-owner-reject')) {
+      $('btn-v2-owner-reject').onclick = () => {
+        const c = getComment();
+        if (!c) { showToast('请在输入框填写具体的驳回修改意见，AI 将自动按意见重改', true); return; }
+        withBtnLoading($('btn-v2-owner-reject'), '⏳ 正在驳回给 AI...', async () => {
+          try {
+            const res = await apiPost(`${subPrefix}/owner-reject`, { comment: c });
+            showToast(res.message);
+            if ($('v2-subtask-comment')) $('v2-subtask-comment').value = '';
+            renderRequirementDetail(res.detail);
+            syncPollingFromDetail(res.detail);
+            loadRequirements(true);
+          } catch (err) { showToast(err.message, true); }
+        });
+      };
+    }
+    if ($('btn-v2-main-merge')) {
+      $('btn-v2-main-merge').onclick = () => {
+        if (!window.confirm(`确认以您的 Maintainer 身份将干净分支 ${activeSub.branch_name} 终审合并至 main 吗？`)) return;
+        withBtnLoading($('btn-v2-main-merge'), '⏳ 正在终审合入 main...', async () => {
+          try {
+            const res = await apiPost(`${subPrefix}/maintainer-merge-main`, {
+              comment: getComment(),
+              trigger_prod_jenkins: Boolean($('chk-v2-prod-jenkins')?.checked),
+            });
+            showToast(res.message);
+            renderRequirementDetail(res.detail);
+            loadRequirements(true);
+          } catch (err) { showToast(err.message, true); }
+        });
+      };
+    }
+    if ($('btn-v2-main-reject')) {
+      $('btn-v2-main-reject').onclick = () => {
+        const c = getComment();
+        if (!c) { showToast('终审驳回请填写具体原因', true); return; }
+        withBtnLoading($('btn-v2-main-reject'), '⏳ 正在终审驳回...', async () => {
+          try {
+            const res = await apiPost(`${subPrefix}/maintainer-reject-main`, { comment: c });
+            showToast(res.message);
+            if ($('v2-subtask-comment')) $('v2-subtask-comment').value = '';
+            renderRequirementDetail(res.detail);
+            syncPollingFromDetail(res.detail);
+            loadRequirements(true);
+          } catch (err) { showToast(err.message, true); }
+        });
+      };
+    }
+  }
+
   if ($('btn-v2-cross-audit-run')) {
     $('btn-v2-cross-audit-run').onclick = () => withBtnLoading($('btn-v2-cross-audit-run'), '⏳ 正在启动对账...', async () => {
       try {
         const res = await apiPost(`/api/product/requirements/${req.id}/cross-repo-audit`, { auto_rework: false });
         showToast(res.message);
         renderRequirementDetail(res.detail);
-        selectRequirement(req.id, true);
+        syncPollingFromDetail(res.detail);
       } catch (err) { showToast(err.message, true); }
     });
   }
@@ -2707,7 +2878,7 @@ function renderRequirementDetail(detail) {
         const res = await apiPost(`/api/product/requirements/${req.id}/cross-repo-audit`, { auto_rework: true });
         showToast(res.message);
         renderRequirementDetail(res.detail);
-        selectRequirement(req.id, true);
+        syncPollingFromDetail(res.detail);
       } catch (err) { showToast(err.message, true); }
     });
   }
@@ -2718,7 +2889,7 @@ function renderRequirementDetail(detail) {
         const res = await apiPost(`/api/product/requirements/${req.id}/deploy-test`, { note: '通过 FDE 需求协同看板部署测试环境' });
         showToast(res.message);
         renderRequirementDetail(res.detail);
-        loadRequirements();
+        loadRequirements(true);
       } catch (err) { showToast(err.message, true); }
     });
   }
@@ -2731,7 +2902,7 @@ function renderRequirementDetail(detail) {
           const res = await apiPost(`/api/product/requirements/${req.id}/qa-pass`, { comment: note });
           showToast(res.message);
           renderRequirementDetail(res.detail);
-          loadRequirements();
+          loadRequirements(true);
         } catch (err) { showToast(err.message, true); }
       });
     };
@@ -2757,8 +2928,8 @@ function renderRequirementDetail(detail) {
         showToast(res.message);
         form.reset();
         renderRequirementDetail(res.detail);
-        loadRequirements();
-        if (autoTriggerAi) selectRequirement(req.id, true);
+        syncPollingFromDetail(res.detail);
+        loadRequirements(true);
       } catch (err) { showToast(err.message, true); }
     });
   }
@@ -2776,8 +2947,9 @@ function renderRequirementDetail(detail) {
       try {
         const res = await apiPost(`/api/product/requirements/${req.id}/defects/dispatch-ai`, {});
         showToast(res.message);
-        selectRequirement(req.id, true);
-        loadRequirements();
+        renderRequirementDetail(res.detail);
+        syncPollingFromDetail(res.detail);
+        loadRequirements(true);
       } catch (err) { showToast(err.message, true); }
     });
   }
@@ -2826,8 +2998,8 @@ if ($('btn-open-new-req')) $('btn-open-new-req').addEventListener('click', openN
 if ($('btn-topbar-new-req')) $('btn-topbar-new-req').addEventListener('click', openNewReqModal);
 if ($('btn-close-new-req')) $('btn-close-new-req').addEventListener('click', () => $('modal-new-req').close());
 if ($('btn-cancel-new-req')) $('btn-cancel-new-req').addEventListener('click', () => $('modal-new-req').close());
-if ($('btn-reload-reqs')) $('btn-reload-reqs').addEventListener('click', loadRequirements);
-if ($('req-status-filter')) $('req-status-filter').addEventListener('change', loadRequirements);
+if ($('btn-reload-reqs')) $('btn-reload-reqs').addEventListener('click', () => loadRequirements(false));
+if ($('req-status-filter')) $('req-status-filter').addEventListener('change', () => loadRequirements(false));
 
 if ($('form-new-req')) {
   $('form-new-req').addEventListener('submit', async e => {
@@ -2846,10 +3018,13 @@ if ($('form-new-req')) {
       $('modal-new-req').close();
       e.target.reset();
       showToast(res.message || '需求已创建');
-      switchTab('tab-requirements');
       state.selectedReqId = res.detail?.requirement?.id || null;
-      await loadRequirements();
-      if (state.selectedReqId) selectRequirement(state.selectedReqId);
+      switchTab('tab-requirements');
+      if (res.detail) {
+        renderRequirementDetail(res.detail);
+        syncPollingFromDetail(res.detail);
+      }
+      loadRequirements(true);
     } catch (err) {
       showToast('创建需求失败: ' + err.message, true);
     } finally {

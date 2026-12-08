@@ -127,6 +127,24 @@
       <main class="content-wrap">
         <!-- TAB 1: WORKSPACE OVERVIEW -->
         <section id="tab-overview" class="tab-panel active">
+          <!-- Role-Aware My Todos & Quick Entry Card (All Roles) -->
+          <div id="my-todos-card" class="todo-card">
+            <div class="card-header" style="margin-bottom:12px;">
+              <div>
+                <h3 style="display:flex;align-items:center;gap:8px;">
+                  <span>📌 我的待办与协同快捷入口</span>
+                  <span id="my-todos-total-badge" class="pill pill-info pill-nodot num">0 项待处理</span>
+                </h3>
+                <p id="my-todos-sub" class="card-sub">按您的当前角色自动聚合待确认契约、待审核代码、待测试验收及 AI 进行中需求，点击直达处理。</p>
+              </div>
+              <button id="btn-overview-jump-reqs" class="btn btn-primary btn-sm" type="button">进入需求协同看板 →</button>
+            </div>
+            <div id="my-todos-kpis" class="todo-kpi-strip"></div>
+            <div id="my-todos-list" class="todo-item-list">
+              <div class="card-sub">正在聚合您的待办事项...</div>
+            </div>
+          </div>
+
           <!-- Onboarding Checklist -->
           <div id="onboarding-card" class="onboarding-card" data-admin-only="true" hidden>
             <div class="onboarding-top">
@@ -860,7 +878,7 @@
                       <span>多仓各自通过单测后自动交叉核查 URL/字段名/类型/取值范围/错误码；开启时发现 blocker 级不一致会自动打回对应仓让 AI 对齐（每需求最多自动打回 2 次，防死循环）；关闭则仅高亮提醒负责人。</span>
                     </div>
                     <label class="switch">
-                      <input id="toggle-auto-rework-mismatch" type="checkbox" checked>
+                      <input id="toggle-auto-rework-mismatch" type="checkbox">
                       <span class="slider"></span>
                     </label>
                   </div>

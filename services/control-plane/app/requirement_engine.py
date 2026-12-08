@@ -13,7 +13,10 @@ Implements:
 """
 from __future__ import annotations
 
+import ast
 import base64
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import hashlib
 import json
@@ -39,6 +42,129 @@ from .resident_policy import validate_candidate
 
 _SUBTASK_LOCKS_GUARD = threading.Lock()
 _SUBTASK_LOCKS: dict[str, threading.Lock] = {}
+_AI_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="fde-v2-ai")
+_CACHE_LOCK = threading.Lock()
+# Immutable Git compare cache keyed by (gpid, main_sha, branch_head_sha), bounded to 100 entries
+_DIFF_CACHE: OrderedDict[tuple[int, str, str], tuple[list[dict[str, Any]], list[dict[str, Any]]]] = OrderedDict()
+_DIFF_CACHE_MAX = 100
+# Short 30s read-only membership cache keyed by (gpid, uid); NEVER used for write operations!
+_MEMBER_CACHE: dict[tuple[int, int], tuple[float, int]] = {}
+_MEMBER_CACHE_TTL = 30.0
+# Short 15s branch head cache for read-only default branch main SHA lookups
+_MAIN_SHA_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
+_MAIN_SHA_TTL = 15.0
+
+
+def _cached_member_level(gpid: int, gl_user: dict[str, Any] | None, gl_token: str | None) -> int:
+    """Read-only 30s cached GitLab access_level lookup for list/detail rendering (write ops bypass this!)."""
+    if not gl_user or not gl_token:
+        return 0
+    if gl_user.get("is_admin"):
+        return 50
+    uid = int(gl_user["id"])
+    key = (int(gpid), uid)
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        hit = _MEMBER_CACHE.get(key)
+        if hit and hit[0] > now:
+            return hit[1]
+    level = 0
+    m_st, member = _gitlab_api("GET", f"/api/v4/projects/{gpid}/members/all/{uid}", token=gl_token, use_bearer=True)
+    if m_st == 200 and isinstance(member, dict) and member.get("state") == "active":
+        level = int(member.get("access_level") or 0)
+    with _CACHE_LOCK:
+        _MEMBER_CACHE[key] = (now + _MEMBER_CACHE_TTL, level)
+        if len(_MEMBER_CACHE) > 500:
+            _MEMBER_CACHE.clear()
+    return level
+
+
+def _cached_main_sha(gpid: int, default_branch: str) -> str:
+    key = (int(gpid), default_branch)
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        hit = _MAIN_SHA_CACHE.get(key)
+        if hit and hit[0] > now:
+            return hit[1]
+    st, data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/{urllib.parse.quote(default_branch, safe='')}")
+    sha = str((data.get("commit") or {}).get("id") or "") if st == 200 and isinstance(data, dict) else ""
+    if sha:
+        with _CACHE_LOCK:
+            _MAIN_SHA_CACHE[key] = (now + _MAIN_SHA_TTL, sha)
+    return sha
+
+
+def _cached_compare_diff(gpid: int, default_branch: str, branch_name: str, live_head: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (diffs, commits) cached immutably by (gpid, main_sha, live_head)."""
+    main_sha = _cached_main_sha(gpid, default_branch)
+    cache_key = (int(gpid), main_sha, live_head) if (main_sha and live_head) else None
+    if cache_key:
+        with _CACHE_LOCK:
+            cached = _DIFF_CACHE.get(cache_key)
+            if cached is not None:
+                _DIFF_CACHE.move_to_end(cache_key)
+                return cached
+    enc_from = urllib.parse.quote(main_sha or default_branch, safe="")
+    enc_to = urllib.parse.quote(live_head or branch_name, safe="")
+    st_cmp, cmp_data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/compare?from={enc_from}&to={enc_to}")
+    diffs: list[dict[str, Any]] = []
+    commits: list[dict[str, Any]] = []
+    if st_cmp == 200 and isinstance(cmp_data, dict):
+        diffs = [
+            {
+                "old_path": d.get("old_path"),
+                "new_path": d.get("new_path"),
+                "new_file": bool(d.get("new_file")),
+                "deleted_file": bool(d.get("deleted_file")),
+                "diff": str(d.get("diff") or "")[:16000],
+            }
+            for d in (cmp_data.get("diffs") or [])[:30]
+            if isinstance(d, dict)
+        ]
+        for c in (cmp_data.get("commits") or [])[:30]:
+            if isinstance(c, dict):
+                aname = str(c.get("author_name") or "")
+                commits.append({
+                    "id": str(c.get("id") or ""),
+                    "short_id": str(c.get("short_id") or str(c.get("id") or "")[:8]),
+                    "title": str(c.get("title") or ""),
+                    "author_name": aname,
+                    "is_ai": aname.lower().startswith("fde"),
+                    "created_at": c.get("created_at") or "",
+                })
+        if cache_key:
+            with _CACHE_LOCK:
+                _DIFF_CACHE[cache_key] = (diffs, commits)
+                _DIFF_CACHE.move_to_end(cache_key)
+                while len(_DIFF_CACHE) > _DIFF_CACHE_MAX:
+                    _DIFF_CACHE.popitem(last=False)
+    return diffs, commits
+
+
+def _summarize_test_file_ast(path: str, source_text: str) -> str:
+    """Extract compact test function/class/assertion skeleton via AST to keep prompts lean."""
+    if path.endswith(".py"):
+        try:
+            tree = ast.parse(source_text, filename=path)
+            lines = [f"# {path}"]
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef):
+                    lines.append(f"class {node.name}:")
+                    for sub in node.body:
+                        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name.startswith("test"):
+                            doc = ast.get_docstring(sub) or ""
+                            first_doc = f" # {doc.splitlines()[0][:60]}" if doc else ""
+                            lines.append(f"  def {sub.name}(){first_doc}")
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                    lines.append(f"def {node.name}()")
+            if len(lines) > 1:
+                return "\n".join(lines[:40])
+        except SyntaxError:
+            pass
+    # Fallback for non-Python tests: extract test names via regex
+    names = re.findall(r"(?:def\s+(test_[A-Za-z0-9_]+)|(?:it|test)\(\s*['\"]([^'\"]{1,80})['\"])", source_text)
+    flat = [a or b for a, b in names if (a or b)][:30]
+    return f"# {path}: " + (", ".join(flat) if flat else f"{len(source_text.splitlines())} lines")
 
 
 def _subtask_lock(subtask_id: str) -> threading.Lock:
@@ -191,7 +317,14 @@ def _strip_json_response(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
-def _call_llm_json(system_prompt: str, user_prompt: str, *, timeout: float = 180.0, stream: bool = True) -> dict[str, Any]:
+def _call_llm_json(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    timeout: float = 180.0,
+    stream: bool = True,
+    max_stream_bytes: int = 262144,
+) -> dict[str, Any]:
     settings = _load_settings()
     base_url = str(settings.get("model_base_url") or "").strip().rstrip("/")
     model_name = str(settings.get("model_name") or "").strip()
@@ -217,8 +350,8 @@ def _call_llm_json(system_prompt: str, user_prompt: str, *, timeout: float = 180
         headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    # Per-socket read timeout stays responsive (60s) while wall-clock deadline covers long reasoning streams
-    per_read_timeout = min(60.0, max(10.0, float(timeout))) if stream else float(timeout)
+    # Four guards: TTFT/chunk socket timeout (30-45s), max streamed bytes (256KB), wall-clock cap (timeout)
+    per_read_timeout = min(45.0, max(10.0, float(timeout))) if stream else float(timeout)
     deadline = time.monotonic() + float(timeout)
     with opener.open(req, timeout=per_read_timeout) as resp:
         ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -231,15 +364,19 @@ def _call_llm_json(system_prompt: str, user_prompt: str, *, timeout: float = 180
             content = (choices[0].get("message") or {}).get("content") or ""
             return _strip_json_response(content)
 
-        # Consume OpenAI-compatible SSE stream
+        # Consume OpenAI-compatible SSE stream with bounded size & wall-clock deadline
         parts: list[str] = []
         raw_fallback: list[str] = []
+        total_bytes = 0
         while True:
             if time.monotonic() > deadline:
                 raise TimeoutError(f"AI 模型流式生成超过总时限 ({int(timeout)}s)")
             raw_line = resp.readline(262144)
             if not raw_line:
                 break
+            total_bytes += len(raw_line)
+            if total_bytes > max_stream_bytes * 4:
+                raise RuntimeError("AI 流式响应超过安全字节上限，已中止")
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
@@ -257,6 +394,8 @@ def _call_llm_json(system_prompt: str, user_prompt: str, *, timeout: float = 180
                     chunk = delta.get("content")
                     if isinstance(chunk, str) and chunk:
                         parts.append(chunk)
+                        if sum(len(p) for p in parts) > max_stream_bytes:
+                            raise RuntimeError("AI 输出正文超过 256KB 安全上限，已中止")
                     elif isinstance(choices[0].get("message"), dict):
                         msg_c = choices[0]["message"].get("content")
                         if isinstance(msg_c, str) and msg_c:
@@ -887,8 +1026,9 @@ def run_subtask_ai_round(
                 for it in (main_tree if st_mt == 200 and isinstance(main_tree, list) else [])
                 if isinstance(it, dict) and str(it.get("path") or "").startswith("tests/")
             }
-            # Slim prompt: keep core source + base main tests; list branch auto-tests by path (and only include auto-test body if compact)
+            # Slim prompt: keep core source + base main tests; summarize branch auto-tests via AST skeleton!
             auto_test_paths = sorted(p for p in editable_files if p.startswith("tests/test_auto_"))
+            auto_test_skeletons = {p: _summarize_test_file_ast(p, editable_files[p]) for p in auto_test_paths}
             prompt_files = {k: v for k, v in editable_files.items() if not k.startswith("tests/test_auto_")}
             # Also track active cross-repo audit issues so manual rejections like "按发现的问题改" have full context!
             cross_audit = row.get("cross_repo_audit") if isinstance(row.get("cross_repo_audit"), dict) else {}
@@ -938,6 +1078,7 @@ def run_subtask_ai_round(
                     "scope": allowed_paths,
                     "immutable_main_tests": sorted(main_test_paths),
                     "existing_branch_auto_tests": auto_test_paths,
+                    "existing_branch_auto_tests_ast_summary": auto_test_skeletons,
                     "files": attempt_files,
                 }
                 if active_audit_issues:
@@ -945,7 +1086,7 @@ def run_subtask_ai_round(
                     usr_payload["cross_repo_audit_issues"] = active_audit_issues
                 if last_test_error:
                     usr_payload["previous_test_failure_to_fix"] = last_test_error
-                llm_obj = _call_llm_json(sys_prompt, json.dumps(usr_payload, ensure_ascii=False), timeout=300.0, stream=True)
+                llm_obj = _call_llm_json(sys_prompt, json.dumps(usr_payload, ensure_ascii=False), timeout=240.0, stream=True)
                 clean_files = []
                 for f_item in (llm_obj.get("files") or []):
                     if isinstance(f_item, dict) and isinstance(f_item.get("path"), str) and isinstance(f_item.get("content"), str):
@@ -1041,6 +1182,13 @@ def run_subtask_ai_round(
                 ).encode("utf-8")
             ).hexdigest()
 
+            modified_existing_tests = [p for p in changed_paths if p.startswith("tests/") and p in all_files]
+            if modified_existing_tests:
+                test_output = (
+                    f"⚠️ [测试断言变更提示] 本轮修改了前期自动测试文件：{', '.join(modified_existing_tests)}（请代码负责人重点核对测试 Diff）\n\n"
+                    + test_output
+                )
+
             with _db("control") as conn:
                 conn.execute(
                     """
@@ -1115,17 +1263,14 @@ def run_subtask_ai_round(
 
 
 def launch_subtask_ai_async(subtask_id: str, *, trigger_type: str, actor_name: str, feedback_text: str) -> None:
-    t = threading.Thread(
-        target=run_subtask_ai_round,
-        kwargs={
-            "subtask_id": subtask_id,
-            "trigger_type": trigger_type,
-            "actor_name": actor_name,
-            "feedback_text": feedback_text,
-        },
-        daemon=True,
+    """Submit AI round to bounded 4-worker pool so concurrent requests queue cleanly."""
+    _AI_EXECUTOR.submit(
+        run_subtask_ai_round,
+        subtask_id,
+        trigger_type=trigger_type,
+        actor_name=actor_name,
+        feedback_text=feedback_text,
     )
-    t.start()
 
 
 def takeover_subtask(subtask_id: str, *, actor_name: str) -> dict[str, Any]:
@@ -2050,21 +2195,23 @@ def maintainer_reject_main(subtask_id: str, *, gl_token: str, gl_user: dict[str,
 
 
 def _user_accessible_project_ids(gl_user: dict[str, Any] | None, gl_token: str | None) -> set[int] | None:
-    """Return set of local `projects.id` accessible to the GitLab SSO member, or None if unrestricted."""
+    """Return set of local `projects.id` accessible to the GitLab SSO member (30s read-only cache)."""
     if not gl_user or not gl_token:
         return set()
     if gl_user.get("is_admin"):
         return None
-    accessible_local_ids: set[int] = set()
     with _db("console") as conn:
         proj_rows = conn.execute("SELECT id, gitlab_project_id FROM projects").fetchall()
-    uid = gl_user["id"]
-    for p in proj_rows:
-        gpid = int(p["gitlab_project_id"])
-        m_st, member = _gitlab_api("GET", f"/api/v4/projects/{gpid}/members/all/{uid}", token=gl_token, use_bearer=True)
-        if m_st == 200 and isinstance(member, dict) and member.get("state") == "active" and int(member.get("access_level") or 0) >= 10:
-            accessible_local_ids.add(int(p["id"]))
-    return accessible_local_ids
+    if not proj_rows:
+        return set()
+
+    def _check(p):
+        lvl = _cached_member_level(int(p["gitlab_project_id"]), gl_user, gl_token)
+        return int(p["id"]) if lvl >= 10 else None
+
+    with ThreadPoolExecutor(max_workers=min(6, len(proj_rows))) as ex:
+        results = list(ex.map(_check, proj_rows))
+    return {pid for pid in results if pid is not None}
 
 
 def list_requirements(
@@ -2158,28 +2305,18 @@ def get_requirement_detail(
     total_subs = len(subs)
     dev_merged_subs = sum(1 for x in subs if x["status"] in ("merged_to_dev", "main_mr_open", "merged_to_main"))
     main_merged_subs = sum(1 for x in subs if x["status"] == "merged_to_main")
-    hidden_count = 0
 
-    enriched_subs = []
-    for raw_s in subs:
+    def _enrich_one(raw_s):
         s = dict(raw_s)
         gpid = int(s["gitlab_project_id"])
         cfg = s.pop("project_config", None) or {}
 
-        # Compute current user's live GitLab access level on this repo FIRST (fail-closed!)
-        user_level = 0
-        if gl_user and gl_token:
-            if gl_user.get("is_admin"):
-                user_level = 50
-            else:
-                m_st, member = _gitlab_api("GET", f"/api/v4/projects/{gpid}/members/all/{gl_user['id']}", token=gl_token, use_bearer=True)
-                if m_st == 200 and isinstance(member, dict) and member.get("state") == "active":
-                    user_level = int(member.get("access_level") or 0)
+        # Read-only 30s cached membership check (all write actions still hit GitLab live!)
+        user_level = _cached_member_level(gpid, gl_user, gl_token)
 
         # Strict repository isolation for GitLab SSO members: never expose unauthorized repos or their code!
         if role == "member" and user_level < 10:
-            hidden_count += 1
-            continue
+            return None
 
         default_branch = str(cfg.get("default_branch") or "main")
         branch_name = str(s["branch_name"])
@@ -2204,39 +2341,16 @@ def get_requirement_detail(
                         "commit_title": c_obj.get("title") or "",
                         "committed_date": c_obj.get("committed_date") or "",
                     }
-                st_cmp, cmp_data = _gitlab_api(
-                    "GET",
-                    f"/api/v4/projects/{gpid}/repository/compare?from={urllib.parse.quote(default_branch, safe='')}&to={enc_b}",
-                )
-                if st_cmp == 200 and isinstance(cmp_data, dict):
-                    diffs = [
-                        {
-                            "old_path": d.get("old_path"),
-                            "new_path": d.get("new_path"),
-                            "new_file": bool(d.get("new_file")),
-                            "deleted_file": bool(d.get("deleted_file")),
-                            "diff": str(d.get("diff") or "")[:16000],
-                        }
-                        for d in (cmp_data.get("diffs") or [])[:30]
-                        if isinstance(d, dict)
-                    ]
-                    for c in (cmp_data.get("commits") or [])[:30]:
-                        if isinstance(c, dict):
-                            aname = str(c.get("author_name") or "")
-                            commits.append({
-                                "id": str(c.get("id") or ""),
-                                "short_id": str(c.get("short_id") or str(c.get("id") or "")[:8]),
-                                "title": str(c.get("title") or ""),
-                                "author_name": aname,
-                                "is_ai": aname.lower().startswith("fde"),
-                                "created_at": c.get("created_at") or "",
-                            })
+                diffs, commits = _cached_compare_diff(gpid, default_branch, branch_name, live_head)
 
+        sub_iters = iters_by_sub.get(str(s["id"]), [])
+        latest_summary = str(sub_iters[0].get("sandbox_summary") or "") if sub_iters else ""
+        s["modified_existing_tests_alert"] = "[测试断言变更提示]" in latest_summary
         s["live_head_sha"] = live_head or s.get("current_head_sha") or ""
         s["human_drift"] = human_drift
         s["diffs"] = diffs
         s["commits"] = commits
-        s["iterations"] = iters_by_sub.get(str(s["id"]), [])
+        s["iterations"] = sub_iters
         s["clone_url_http"] = f"{gl_public}/{s['project_path']}.git" if (gl_public and role != "qa") else ""
         s["takeover_commands"] = (
             f"git fetch origin\n"
@@ -2252,7 +2366,15 @@ def get_requirement_detail(
         }
         s["test_jenkins_job"] = str(cfg.get("test_jenkins_job") or "")
         s["prod_jenkins_job"] = str(cfg.get("prod_jenkins_job") or "")
-        enriched_subs.append(s)
+        return s
+
+    if subs:
+        with ThreadPoolExecutor(max_workers=min(6, len(subs))) as ex:
+            mapped = list(ex.map(_enrich_one, subs))
+    else:
+        mapped = []
+    enriched_subs = [x for x in mapped if x is not None]
+    hidden_count = total_subs - len(enriched_subs)
 
     if role == "member" and total_subs > 0 and not enriched_subs:
         raise PermissionError("您当前登录的 GitLab 账号不是该需求涉及项目的成员，无权查看该需求")
@@ -2272,6 +2394,126 @@ def get_requirement_detail(
         "require_contract_approval": bool(settings.get("require_contract_approval", False)),
         "zentao_enabled": bool(settings.get("zentao_enabled", False)),
     }
+
+
+def get_requirement_light_status(req_id: str) -> dict[str, Any]:
+    """Ultra-fast (<15ms, zero GitLab calls) DB-only heartbeat fingerprint for zero-jitter polling."""
+    with _db("console") as conn:
+        req = conn.execute(
+            "SELECT id, code, status, updated_at, cross_repo_audit FROM requirements WHERE id = %s",
+            (req_id,),
+        ).fetchone()
+        if not req:
+            raise ValueError("需求单不存在")
+        subs = conn.execute(
+            "SELECT id, status, current_head_sha, iteration_count, dev_mr_iid, main_mr_iid, last_error, updated_at "
+            "FROM requirement_subtasks WHERE requirement_id = %s ORDER BY deploy_order ASC, project_id ASC",
+            (req_id,),
+        ).fetchall()
+        defects = conn.execute(
+            "SELECT id, status, left(triage_reason, 80) AS triage_reason, updated_at "
+            "FROM requirement_defects WHERE requirement_id = %s ORDER BY created_at DESC",
+            (req_id,),
+        ).fetchall()
+    audit = req.get("cross_repo_audit") if isinstance(req.get("cross_repo_audit"), dict) else {}
+    fp_obj = {
+        "req_status": req["status"],
+        "req_updated": str(req["updated_at"]),
+        "audit_status": audit.get("status") or "",
+        "audit_checked": audit.get("checked_at") or "",
+        "subs": [
+            (str(s["id"]), s["status"], s["current_head_sha"], s["iteration_count"], s["dev_mr_iid"], s["main_mr_iid"], s["last_error"])
+            for s in subs
+        ],
+        "defects": [(str(d["id"]), d["status"], d["triage_reason"]) for d in defects],
+    }
+    fingerprint = hashlib.sha256(json.dumps(fp_obj, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:24]
+    has_working = (
+        any(s["status"] == "ai_working" for s in subs)
+        or any(d["status"] == "fixing" and "正在后台" in str(d.get("triage_reason") or "") for d in defects)
+        or (audit.get("status") == "running")
+        or (req["status"] == "planning")
+    )
+    return {
+        "id": str(req["id"]),
+        "code": req["code"],
+        "status": req["status"],
+        "fingerprint": fingerprint,
+        "has_working": has_working,
+    }
+
+
+def get_my_todos(*, role: str = "admin", gl_user: dict[str, Any] | None = None, gl_token: str | None = None) -> dict[str, Any]:
+    """Return role-aware actionable todo counts and quick-jump items for the Overview dashboard."""
+    with _db("console") as conn:
+        reqs = conn.execute(
+            "SELECT id, code, title, status, updated_at FROM requirements WHERE status NOT IN ('released', 'cancelled') ORDER BY updated_at DESC LIMIT 60"
+        ).fetchall()
+        if not reqs:
+            return {"counts": {"contract_review": 0, "owner_review": 0, "testing": 0, "main_review": 0, "ai_working": 0}, "items": []}
+        req_ids = [str(r["id"]) for r in reqs]
+        subs = conn.execute(
+            "SELECT s.id, s.requirement_id, s.project_id, s.status, p.gitlab_project_id, p.label AS project_label "
+            "FROM requirement_subtasks s JOIN projects p ON p.id = s.project_id WHERE s.requirement_id = ANY(%s)",
+            (req_ids,),
+        ).fetchall()
+
+    # Preload cached member levels per repo if member
+    level_by_pid: dict[int, int] = {}
+    if role == "member":
+        unique_gpids = {int(s["project_id"]): int(s["gitlab_project_id"]) for s in subs}
+        with ThreadPoolExecutor(max_workers=min(6, max(1, len(unique_gpids)))) as ex:
+            lvls = list(ex.map(lambda kv: (kv[0], _cached_member_level(kv[1], gl_user, gl_token)), unique_gpids.items()))
+        level_by_pid = dict(lvls)
+
+    subs_by_req: dict[str, list[dict[str, Any]]] = {}
+    for s in subs:
+        subs_by_req.setdefault(str(s["requirement_id"]), []).append(dict(s))
+
+    counts = {"contract_review": 0, "owner_review": 0, "testing": 0, "main_review": 0, "ai_working": 0}
+    action_items: list[dict[str, Any]] = []
+
+    for r in reqs:
+        rid = str(r["id"])
+        r_subs = subs_by_req.get(rid, [])
+        if role == "member":
+            vis_subs = [s for s in r_subs if level_by_pid.get(int(s["project_id"]), 0) >= 10]
+            if r_subs and not vis_subs:
+                continue
+        else:
+            vis_subs = r_subs
+
+        tag = ""
+        priority = 9
+        if r["status"] == "contract_review" and role != "qa":
+            counts["contract_review"] += 1
+            tag, priority = "待确认接口契约", 1
+        elif role != "qa" and any(s["status"] == "main_mr_open" and (role == "admin" or level_by_pid.get(int(s["project_id"]), 0) >= 40) for s in vis_subs):
+            counts["main_review"] += 1
+            tag, priority = "待我终审合 main", 1
+        elif role != "qa" and any(s["status"] in ("owner_review", "manual_takeover", "failed") and (role == "admin" or level_by_pid.get(int(s["project_id"]), 0) >= 30) for s in vis_subs):
+            counts["owner_review"] += 1
+            tag, priority = "待我初审合 dev", 2
+        elif r["status"] in ("ready_for_test_deploy", "testing"):
+            counts["testing"] += 1
+            tag, priority = ("待部署测试环境" if r["status"] == "ready_for_test_deploy" else "整平台测试中"), (1 if role == "qa" else 3)
+        elif any(s["status"] == "ai_working" for s in vis_subs) or r["status"] == "planning":
+            counts["ai_working"] += 1
+            tag, priority = "AI 执行中", 5
+
+        if tag:
+            action_items.append({
+                "id": rid,
+                "code": r["code"],
+                "title": r["title"],
+                "status": r["status"],
+                "action_tag": tag,
+                "priority": priority,
+                "updated_at": str(r["updated_at"]),
+            })
+
+    action_items.sort(key=lambda x: (x["priority"], x["updated_at"]), reverse=False)
+    return {"counts": counts, "items": action_items[:8]}
 
 
 # ======================== Feishu Direct Multi-Repo Intake ========================
@@ -2928,11 +3170,7 @@ def maybe_trigger_cross_repo_audit_async(req_id: str) -> None:
         if prev.get("checked_shas") == current_shas and prev.get("status") in ("passed", "warning", "mismatch"):
             return
         settings = _load_settings()
-        auto_rework = bool(settings.get("auto_rework_on_cross_repo_mismatch", True))
-        threading.Thread(
-            target=run_cross_repo_audit,
-            kwargs={"req_id": req_id, "auto_rework": auto_rework, "force": False},
-            daemon=True,
-        ).start()
+        auto_rework = bool(settings.get("auto_rework_on_cross_repo_mismatch", False))
+        _AI_EXECUTOR.submit(run_cross_repo_audit, req_id, auto_rework=auto_rework, force=False)
     except Exception:
         pass

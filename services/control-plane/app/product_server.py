@@ -116,6 +116,7 @@ def _is_member_allowed(method: str, path: str, role: str = "member") -> bool:
         "/api/product/projects",
         "/api/product/knowledge",
         "/api/product/requirements",
+        "/api/product/my-todos",
     ):
         return method == "GET"
     if path == "/api/product/auth/logout":

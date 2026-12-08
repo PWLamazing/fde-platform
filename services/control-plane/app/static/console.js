@@ -11,6 +11,25 @@ function esc(value) {
     .replace(/'/g, '&#39;');
 }
 
+function fmtBjTime(raw, short = false) {
+  if (!raw) return '—';
+  let s = String(raw).trim();
+  if (!s) return '—';
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(s)) s = s.replace(' ', 'T');
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s)) s += 'Z';
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return String(raw);
+  const bj = new Date(d.getTime() + 8 * 3600 * 1000);
+  const pad = n => String(n).padStart(2, '0');
+  const Y = bj.getUTCFullYear();
+  const M = pad(bj.getUTCMonth() + 1);
+  const D = pad(bj.getUTCDate());
+  const h = pad(bj.getUTCHours());
+  const m = pad(bj.getUTCMinutes());
+  const sec = pad(bj.getUTCSeconds());
+  return short ? `${M}-${D} ${h}:${m}` : `${Y}-${M}-${D} ${h}:${m}:${sec}`;
+}
+
 function renderSafeMarkdown(text) {
   const escaped = esc(text);
   return escaped
@@ -661,9 +680,9 @@ async function loadOverview() {
     $('backup-p3-name').textContent = ov.backups?.p3?.archive || '暂无备份记录';
     $('backup-p3-time').textContent = ov.backups?.p3?.status ? `状态: ${ov.backups.p3.status}` : '未检测到本地备份回执';
     $('backup-plat-name').textContent = ov.backups?.platform?.gitlab_archive || '暂无备份记录';
-    $('backup-plat-time').textContent = ov.backups?.platform?.created_utc ? `时间: ${ov.backups.platform.created_utc}` : '未检测到平台备份回执';
+    $('backup-plat-time').textContent = ov.backups?.platform?.created_utc ? `时间: ${fmtBjTime(ov.backups.platform.created_utc)}` : '未检测到平台备份回执';
     $('backup-p7-name').textContent = ov.backups?.p7?.backup_name || '暂无备份记录';
-    $('backup-p7-time').textContent = ov.backups?.p7?.observed_at ? `时间: ${ov.backups.p7.observed_at}` : '未检测到知识库备份回执';
+    $('backup-p7-time').textContent = ov.backups?.p7?.observed_at ? `时间: ${fmtBjTime(ov.backups.p7.observed_at)}` : '未检测到知识库备份回执';
 
     loadOnboarding();
   } catch (e) {
@@ -685,7 +704,7 @@ $('btn-run-patrol').addEventListener('click', async () => {
       <div class="summary-grid">
         <div class="summary-cell"><div class="k">巡检结论</div><div class="v">${ok ? '<span class="pill pill-ok">巡检通过</span>' : '<span class="pill pill-err">发现异常</span>'}</div></div>
         <div class="summary-cell"><div class="k">服务健康数</div><div class="v num">${esc(parsed.healthy_count ?? '—')} / ${esc(parsed.total_count ?? '—')}</div></div>
-        <div class="summary-cell"><div class="k">观测时间</div><div class="v mono">${esc((parsed.observed_at || '').slice(0, 19).replace('T', ' ') || '刚刚')}</div></div>
+        <div class="summary-cell"><div class="k">观测时间</div><div class="v mono">${esc(parsed.observed_at ? fmtBjTime(parsed.observed_at) : '刚刚')}</div></div>
       </div>
       <details class="dev-drawer">
         <summary>查看巡检完整 JSON 证据</summary>
@@ -881,7 +900,7 @@ async function selectProductTask(taskId) {
               <strong>${esc(ev.action)}</strong>
               <span class="pill pill-nodot">${esc(ev.old_state || 'init')} → ${esc(ev.new_state)}</span>
             </div>
-            <div class="tl-sub">操作者: ${esc(ev.actor_name)} · <span class="mono">${esc(ev.created_at)}</span></div>
+            <div class="tl-sub">操作者: ${esc(ev.actor_name)} · <span class="mono">${esc(fmtBjTime(ev.created_at))}</span></div>
           </div>
         `).join('') + '</div>'
       : '<p class="card-sub">暂无事件流记录</p>';
@@ -924,7 +943,7 @@ async function selectProductTask(taskId) {
             <div class="review-note-item">
               <div class="review-note-meta">
                 <strong>@${esc(n.author)}</strong>
-                <span class="mono">${esc(String(n.created_at || '').slice(0, 19).replace('T', ' '))}</span>
+                <span class="mono">${esc(fmtBjTime(n.created_at))}</span>
               </div>
               <div style="line-height:1.65;">${renderSafeMarkdown(n.body)}</div>
             </div>
@@ -1016,7 +1035,7 @@ async function selectProductTask(taskId) {
         <div class="summary-cell"><div class="k">创建人</div><div class="v">${esc(t.creator_name)}</div></div>
         <div class="summary-cell"><div class="k">任务来源</div><div class="v mono">${esc(t.source)}</div></div>
         <div class="summary-cell"><div class="k">基线 Commit</div><div class="v mono">${esc((t.base_sha || '—').slice(0, 12))}</div></div>
-        <div class="summary-cell"><div class="k">更新时间</div><div class="v mono">${esc(String(t.updated_at || '').slice(0, 19))}</div></div>
+        <div class="summary-cell"><div class="k">更新时间</div><div class="v mono">${esc(fmtBjTime(t.updated_at))}</div></div>
       </div>
       <div class="proj-item" style="margin-bottom:12px;">
         <div style="font-size:12px;color:var(--ink-muted);margin-bottom:4px;">需求与复现描述</div>
@@ -1746,7 +1765,7 @@ async function loadKnowledgeAndBindings() {
           <td>${esc(b.gitlab_username)} <span class="mono" style="color:var(--ink-muted);">(UID: ${esc(b.gitlab_user_id)})</span></td>
           <td class="mono">v${esc(b.version)}</td>
           <td>${esc(b.display_reason || b.reason || '—')}</td>
-          <td class="mono">${esc(String(b.updated_at || '').slice(0, 19))}</td>
+          <td class="mono">${esc(fmtBjTime(b.updated_at))}</td>
         </tr>`;
       }
       html += '</tbody></table>';
@@ -1760,7 +1779,7 @@ async function loadKnowledgeAndBindings() {
       <div class="summary-grid" style="margin-bottom:0;">
         <div class="summary-cell"><div class="k">P7 知识检索服务</div><div class="v">${p7Ok ? '<span class="pill pill-ok">在线 (HTTP 200)</span>' : '<span class="pill pill-warn">未连接</span>'}</div></div>
         <div class="summary-cell"><div class="k">上下文同步状态</div><div class="v"><span class="pill pill-info">${esc(sync.status || '待同步')}</span></div></div>
-        <div class="summary-cell"><div class="k">最近同步时间</div><div class="v mono">${esc(sync.synced_at || sync.observed_at || '—')}</div></div>
+        <div class="summary-cell"><div class="k">最近同步时间</div><div class="v mono">${esc(fmtBjTime(sync.synced_at || sync.observed_at))}</div></div>
       </div>
     `;
     $('agents-md-preview').textContent = kb.agents_md_preview || kb.agents_md_content || '当前部署尚未加载本地 AGENTS.md 预览；P7 知识库就绪后即可提供文档检索。';
@@ -1897,7 +1916,7 @@ function renderAuditTable() {
     const chips = Object.entries(dataObj).slice(0, 4).map(([k, v]) => `<span class="kv-chip mono">${esc(k)}: ${esc(typeof v === 'object' ? JSON.stringify(v) : v)}</span>`).join('');
     html += `<tr>
       <td class="mono">#${esc(r.id)}</td>
-      <td class="mono">${esc(String(r.created_at || '').slice(0, 19))}</td>
+      <td class="mono">${esc(fmtBjTime(r.created_at))}</td>
       <td><strong>${esc(r.actor_name)}</strong></td>
       <td class="mono">#${esc(r.project_id)}</td>
       <td class="mono">${esc(r.action)}</td>
@@ -2223,7 +2242,7 @@ async function loadRequirements(skipAutoSelect = false) {
         <h4>${esc(r.title)}</h4>
         <div class="task-item-sub">
           <span>dev ${esc(r.dev_merged_count || 0)}/${esc(r.subtask_count || 0)} · main ${esc(r.main_merged_count || 0)}/${esc(r.subtask_count || 0)}</span>
-          ${bugTag || `<span>${esc(String(r.updated_at || '').slice(5, 16))}</span>`}
+          ${bugTag || `<span>${esc(fmtBjTime(r.updated_at, true))}</span>`}
         </div>
       `;
       btn.onclick = () => selectRequirement(r.id);
@@ -2469,7 +2488,7 @@ function renderRequirementDetail(detail) {
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <strong>🔗 前后端 Diff 自动交叉对账</strong>
             <span class="pill ${sm.pillCls} pill-nodot">${esc(sm.label)}</span>
-            ${audit.checked_at ? `<span class="card-sub">${esc(String(audit.checked_at).slice(0, 19))}</span>` : ''}
+            ${audit.checked_at ? `<span class="card-sub mono">${esc(fmtBjTime(audit.checked_at))}</span>` : ''}
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             ${canFixBtn ? `<button id="btn-v2-cross-audit-fix" type="button" class="btn btn-primary btn-sm">🤖 按对账建议一键自动对齐</button>` : ''}
@@ -2611,17 +2630,23 @@ function renderRequirementDetail(detail) {
               <strong style="margin-left:6px;">${esc(c.author_name)}</strong>
               <span style="margin-left:6px;">${esc(c.title)}</span>
             </div>
-            <span class="mono" style="color:var(--ink-muted);">${esc(c.short_id)}</span>
+            <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+              ${c.committed_date ? `<span class="mono" style="font-size:11.5px;color:var(--ink-muted);">${esc(fmtBjTime(c.committed_date, true))}</span>` : ''}
+              <span class="mono" style="color:var(--ink-muted);">${esc(c.short_id)}</span>
+            </div>
           </div>`).join('')
       : '<div class="card-sub">尚未产生分支提交</div>';
 
-    // Iteration history receipts
+    // Iteration history receipts (with Beijing Time)
     const itersHtml = (activeSub.iterations || []).length
       ? activeSub.iterations.map(it => `
           <div class="v2-commit-row" style="flex-direction:column;align-items:stretch;gap:4px;">
-            <div style="display:flex;justify-content:space-between;gap:8px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               <span><strong>Round ${esc(it.round_no)}</strong> · <code class="mono">${esc(it.trigger_type)}</code> · ${esc(it.actor_name)}</span>
-              <span class="pill ${it.sandbox_passed ? 'pill-ok' : 'pill-err'} pill-nodot">${it.sandbox_passed ? '✅ 沙盒单测通过' : '❌ 沙盒单测失败'}</span>
+              <div style="display:flex;align-items:center;gap:8px;">
+                ${it.created_at ? `<span class="mono" style="font-size:11.5px;color:var(--ink-muted);">${esc(fmtBjTime(it.created_at))}</span>` : ''}
+                <span class="pill ${it.sandbox_passed ? 'pill-ok' : 'pill-err'} pill-nodot">${it.sandbox_passed ? '✅ 沙盒单测通过' : '❌ 沙盒单测失败'}</span>
+              </div>
             </div>
             ${it.feedback_text ? `<div class="card-sub">意见：${esc(it.feedback_text)}</div>` : ''}
             ${it.sandbox_summary ? `<details><summary class="card-sub" style="cursor:pointer;">查看沙盒回执 (${esc(String(it.head_sha || '').slice(0, 8))})</summary><pre class="code-box" style="margin-top:6px;max-height:160px;overflow:auto;">${esc(it.sandbox_summary)}</pre></details>` : ''}
@@ -2674,10 +2699,10 @@ function renderRequirementDetail(detail) {
   const openDefectsCount = defects.filter(d => d.status === 'open').length;
   const deployInfo = req.test_deploy_info || {};
   const deploySummary = deployInfo.deployed_at
-    ? `<div class="card-sub" style="margin-bottom:8px;">最近测试环境部署：<strong>${esc(deployInfo.deployed_by)}</strong> (${esc(deployInfo.deployed_role)}) · ${esc(String(deployInfo.deployed_at).slice(0, 19))}</div>`
+    ? `<div class="card-sub" style="margin-bottom:8px;">最近测试环境部署：<strong>${esc(deployInfo.deployed_by)}</strong> (${esc(deployInfo.deployed_role)}) · <span class="mono">${esc(fmtBjTime(deployInfo.deployed_at))}</span></div>`
     : '';
   const qaSignoffSummary = (req.qa_signoff || {}).signed_at
-    ? `<div class="v2-alert-banner ok"><div>✅ <strong>整平台测试已签收通过</strong>：${esc(req.qa_signoff.actor_name)} (${esc(String(req.qa_signoff.signed_at).slice(0, 19))}) · ${esc(req.qa_signoff.comment || '无遗留 Bug')}</div></div>`
+    ? `<div class="v2-alert-banner ok"><div>✅ <strong>整平台测试已签收通过</strong>：${esc(req.qa_signoff.actor_name)} (<span class="mono">${esc(fmtBjTime(req.qa_signoff.signed_at))}</span>) · ${esc(req.qa_signoff.comment || '无遗留 Bug')}</div></div>`
     : '';
 
   const batchDispatchBanner = openDefectsCount > 0 ? `
@@ -2695,7 +2720,7 @@ function renderRequirementDetail(detail) {
             <div>
               <span class="pill ${stCls} pill-nodot">${esc(stTxt)}</span>
               <strong style="margin-left:6px;">${esc(d.title)}</strong>
-              <span class="card-sub" style="margin-left:6px;">[${esc(d.severity)}] by ${esc(d.reporter_name)}</span>
+              <span class="card-sub" style="margin-left:6px;">[${esc(d.severity)}] by ${esc(d.reporter_name)}${d.created_at ? ` · <span class="mono">${esc(fmtBjTime(d.created_at))}</span>` : ''}</span>
             </div>
             <div style="display:flex;gap:6px;">
               ${d.status !== 'closed' ? `<button type="button" class="btn btn-outline btn-sm btn-v2-close-defect" data-defect-id="${esc(d.id)}">确认关闭</button>` : ''}

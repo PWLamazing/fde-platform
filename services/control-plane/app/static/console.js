@@ -327,6 +327,7 @@ $('btn-gitlab-identity').addEventListener('click', async () => {
 
 // ---------------- Auth Status, Change Password & Logout ----------------
 function applyRoleVisibility() {
+  document.body.classList.toggle('role-admin', Boolean(state.isAdmin));
   document.querySelectorAll('[data-admin-only="true"]').forEach(el => {
     el.hidden = !state.isAdmin;
   });

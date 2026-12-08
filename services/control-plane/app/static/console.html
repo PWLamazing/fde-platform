@@ -205,7 +205,7 @@
                   <h3>核心服务与容器运行态</h3>
                   <p class="card-sub">实时检测各隔离容器与外部平台的健康端点状态</p>
                 </div>
-                <button id="btn-run-patrol" class="btn btn-secondary btn-sm" type="button">执行健康巡检</button>
+                <button id="btn-run-patrol" class="btn btn-secondary btn-sm" type="button" data-admin-only="true">执行健康巡检</button>
               </div>
               <div id="services-table-wrap" class="table-wrap"></div>
               <div id="patrol-result-wrap" style="margin-top:14px;" hidden></div>
@@ -217,7 +217,7 @@
                   <h3>已接入代码仓库与最新分支</h3>
                   <p class="card-sub">来自控制平面数据库与 GitLab 实时分支状态</p>
                 </div>
-                <button id="btn-jump-register" class="btn btn-outline btn-sm" type="button">＋ 接入新项目</button>
+                <button id="btn-jump-register" class="btn btn-outline btn-sm" type="button" data-admin-only="true">＋ 接入新项目</button>
               </div>
               <div id="projects-overview-list" class="stack-list"></div>
             </div>

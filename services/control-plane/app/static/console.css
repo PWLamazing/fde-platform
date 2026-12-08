@@ -54,6 +54,8 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body:not(.role-admin) [data-admin-only="true"] { display: none !important; }
 
 html, body {
   margin: 0;

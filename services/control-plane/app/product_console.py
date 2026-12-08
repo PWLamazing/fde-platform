@@ -27,10 +27,10 @@ from typing import Literal
 import urllib.error
 import urllib.parse
 import urllib.request
-from uuid import UUID, uuid4
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 from . import product_runtime
 
@@ -2440,18 +2440,18 @@ def v2_create_requirement(body: CreateRequirementRequest, request: Request):
     from . import requirement_engine
     actor = getattr(request.state, "console_user", None) or "admin"
     try:
-        detail = requirement_engine.create_requirement(
+        created = requirement_engine.create_requirement(
             title=body.title,
             description=body.description,
             project_ids=body.project_ids or None,
             reporter_name=str(actor),
             source_chat_id=body.source_chat_id,
         )
-        req_id = detail["requirement"]["id"]
+        req_id = created["id"]
         try:
             detail = _scoped_detail(req_id, request)
         except PermissionError:
-            pass
+            detail = requirement_engine.get_requirement_detail(req_id)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     except Exception as exc:
@@ -2690,7 +2690,7 @@ def v2_dispatch_open_defects(req_id: UUID, request: Request):
     from . import requirement_engine
     actor = getattr(request.state, "console_user", None) or "qa"
     try:
-        _, count = requirement_engine.dispatch_open_defects_to_ai(str(req_id), actor_name=str(actor))
+        count = requirement_engine.dispatch_open_defects_to_ai(str(req_id), actor_name=str(actor))
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
     return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": f"已打包 {count} 个测试 Bug，AI 正在后台批量判责并一次性修复"}

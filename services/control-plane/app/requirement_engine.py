@@ -20,7 +20,6 @@ from concurrent.futures import ThreadPoolExecutor
 import datetime
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -1038,7 +1037,7 @@ def create_requirement(
     else:
         _start_initial_subtasks_dag(req_id, reporter_name)
 
-    return get_requirement_detail(req_id)
+    return {"id": req_id, "code": code}
 
 
 def replan_requirement(req_id: str, *, actor_name: str, auto_start: bool = False) -> dict[str, Any]:
@@ -1085,7 +1084,7 @@ def replan_requirement(req_id: str, *, actor_name: str, auto_start: bool = False
                 (actor_name, req_id),
             )
         _start_initial_subtasks_dag(req_id, actor_name)
-    return get_requirement_detail(req_id)
+    return {"id": req_id}
 
 
 def extend_subtask_iterations(
@@ -1129,7 +1128,7 @@ def extend_subtask_iterations(
             actor_name=actor_name,
             feedback_text=feedback_text.strip(),
         )
-    return get_requirement_detail(req_id)
+    return {"id": req_id}
 
 
 def approve_contract_and_start(
@@ -1166,7 +1165,7 @@ def approve_contract_and_start(
                     (extra_spec.strip(), sid),
                 )
     _start_initial_subtasks_dag(req_id, actor_name)
-    return get_requirement_detail(req_id)
+    return {"id": req_id}
 
 
 def _run_isolated_tests(files: dict[str, str], command: list[str], *, timeout_seconds: int = 45) -> tuple[bool, str]:
@@ -1684,7 +1683,7 @@ def takeover_subtask(subtask_id: str, *, actor_name: str) -> dict[str, Any]:
             (actor_name, subtask_id),
         )
         req_id = str(sub["requirement_id"])
-    return get_requirement_detail(req_id)
+    return {"id": req_id}
 
 
 def sync_human_commits(subtask_id: str, *, actor_name: str, note: str = "") -> dict[str, Any]:
@@ -1806,7 +1805,7 @@ def sync_human_commits(subtask_id: str, *, actor_name: str, note: str = "") -> d
         _maybe_launch_downstream_subtasks(req_id_str, actor_name)
         _sync_requirement_candidate(req_id_str)
         maybe_trigger_cross_repo_audit_async(req_id_str)
-    return get_requirement_detail(str(row["requirement_id"]))
+    return {"id": str(row["requirement_id"])}
 
 
 def handback_to_ai(subtask_id: str, *, actor_name: str, feedback_text: str) -> dict[str, Any]:
@@ -1829,7 +1828,7 @@ def handback_to_ai(subtask_id: str, *, actor_name: str, feedback_text: str) -> d
         actor_name=actor_name,
         feedback_text=feedback_text or "人工接管后交回 AI 基于最新分支提交继续完善",
     )
-    return get_requirement_detail(req_id)
+    return {"id": req_id}
 
 
 def owner_reject_rework(subtask_id: str, *, gl_token: str, gl_user: dict[str, Any], comment: str) -> dict[str, Any]:
@@ -1883,7 +1882,7 @@ def owner_reject_rework(subtask_id: str, *, gl_token: str, gl_user: dict[str, An
         actor_name=str(gl_user["username"]),
         feedback_text=comment.strip(),
     )
-    return get_requirement_detail(str(row["requirement_id"]))
+    return {"id": str(row["requirement_id"])}
 
 
 def owner_approve_merge_dev(subtask_id: str, *, gl_token: str, gl_user: dict[str, Any], comment: str = "") -> dict[str, Any]:
@@ -1978,7 +1977,7 @@ def owner_approve_merge_dev(subtask_id: str, *, gl_token: str, gl_user: dict[str
             f"请测试人员 / 代码负责人前往 FDE 需求协同看板点击「🚀 部署测试环境」并开展整平台人工测试。",
             mentions=_qa_mentions(),
         )
-    return get_requirement_detail(req_id)
+    return {"id": req_id}
 
 
 def _trigger_jenkins_job(job_name: str, params: dict[str, str]) -> dict[str, Any]:
@@ -2226,7 +2225,7 @@ def submit_qa_defect(
             (req_id, title.strip()[:200], description.strip()),
         ).fetchone()
     if dup:
-        return get_requirement_detail(req_id)
+        return {"id": req_id, "dedup": True}
 
     defect_id = str(uuid4())
     sev = severity if severity in ("blocker", "high", "normal", "low") else "normal"
@@ -2254,7 +2253,7 @@ def submit_qa_defect(
 
     if auto_trigger_ai:
         _AI_EXECUTOR.submit(_dispatch_defects_background, req_id, [defect_id], reporter_name)
-    return get_requirement_detail(req_id)
+    return {"id": req_id, "defect_id": defect_id}
 
 
 def dispatch_open_defects_to_ai(req_id: str, *, actor_name: str) -> tuple[dict[str, Any], int]:
@@ -2274,7 +2273,7 @@ def dispatch_open_defects_to_ai(req_id: str, *, actor_name: str) -> tuple[dict[s
         )
         conn.execute("UPDATE requirements SET status = 'in_dev', updated_at = now() WHERE id = %s", (req_id,))
     _AI_EXECUTOR.submit(_dispatch_defects_background, req_id, defect_ids, actor_name)
-    return get_requirement_detail(req_id), len(defect_ids)
+    return len(defect_ids)
 
 
 def delete_qa_defect(req_id: str, defect_id: str) -> dict[str, Any]:
@@ -2285,7 +2284,7 @@ def delete_qa_defect(req_id: str, defect_id: str) -> dict[str, Any]:
         ).fetchone()
     if not row:
         raise ValueError("缺陷记录不存在")
-    return get_requirement_detail(req_id)
+    return {"id": req_id}
 
 
 def close_qa_defect(req_id: str, defect_id: str, *, actor_name: str) -> dict[str, Any]:
@@ -2296,7 +2295,7 @@ def close_qa_defect(req_id: str, defect_id: str, *, actor_name: str) -> dict[str
         ).fetchone()
     if not row:
         raise ValueError("缺陷记录不存在")
-    return get_requirement_detail(req_id)
+    return {"id": req_id}
 
 
 def qa_pass_and_open_main_mrs(req_id: str, *, actor_name: str, actor_role: str, comment: str = "") -> dict[str, Any]:
@@ -2454,7 +2453,7 @@ def qa_pass_and_open_main_mrs(req_id: str, *, actor_name: str, actor_role: str, 
         f"请各仓代码审核人（Maintainer）登录 FDE 需求协同看板完成终审并合入 `main`。",
         mentions=reviewer_mentions,
     )
-    return get_requirement_detail(req_id)
+    return {"id": req_id}
 
 
 def maintainer_merge_main(
@@ -2574,7 +2573,7 @@ def maintainer_merge_main(
             f"- 需求：{row['req_title']}\n"
             f"- 最终合入审核人：`@{gl_user['username']}`",
         )
-    return get_requirement_detail(req_id)
+    return {"id": req_id}
 
 
 def maintainer_reject_main(subtask_id: str, *, gl_token: str, gl_user: dict[str, Any], comment: str) -> dict[str, Any]:

@@ -2165,6 +2165,7 @@ const REQ_STATUS_META = {
 
 const SUBTASK_STATUS_META = {
   queued: { label: '等待契约确认', cls: 'pill-info' },
+  waiting_upstream: { label: '⏳ 等待后端落地接口后自动启动', cls: 'pill-info' },
   ai_working: { label: '🤖 AI 编码与单测中...', cls: 'pill-info' },
   owner_review: { label: '待负责人初审合 dev', cls: 'pill-warn' },
   manual_takeover: { label: '🧑‍💻 人工接管修改中', cls: 'pill-warn' },
@@ -2243,7 +2244,7 @@ async function loadRequirements(skipAutoSelect = false) {
 
 function detailHasWorking(detail) {
   if (!detail) return false;
-  return (detail.subtasks || []).some(s => s.status === 'ai_working')
+  return (detail.subtasks || []).some(s => s.status === 'ai_working' || s.status === 'waiting_upstream')
     || (detail.defects || []).some(d => d.status === 'fixing' && String(d.triage_reason || '').includes('正在后台'))
     || (detail.requirement?.cross_repo_audit?.status === 'running')
     || (detail.requirement?.status === 'planning');
@@ -2344,29 +2345,88 @@ function renderRequirementDetail(detail) {
     return `<div class="v2-step ${cls}">${esc(s)}</div>`;
   }).join('')}</div>`;
 
+  // Acceptance Criteria & AI Default Assumptions Card
+  const acList = Array.isArray(req.acceptance_criteria) ? req.acceptance_criteria : [];
+  const assumpList = Array.isArray(req.assumptions) ? req.assumptions : [];
+  let criteriaAssumpHtml = '';
+  if (acList.length || assumpList.length) {
+    const acRows = acList.map(ac => `
+      <div style="display:flex;align-items:flex-start;gap:6px;font-size:12.5px;margin-bottom:5px;">
+        <span class="pill pill-info pill-nodot" style="flex-shrink:0;">${esc(ac.id || 'AC')}</span>
+        <span>${esc(ac.text || '')}</span>
+      </div>`).join('');
+    const assumpRows = assumpList.map(a => `
+      <div style="padding:6px 10px;border-radius:6px;background:#fffbe6;border:1px solid #ffe58f;font-size:12.5px;margin-bottom:6px;">
+        <strong>${esc(a.topic || '默认约定')}：</strong>
+        <span style="color:#ad4e00;font-weight:600;">${esc(a.choice || '')}</span>
+        ${a.reason ? `<span class="card-sub" style="margin-left:6px;">（${esc(a.reason)}）</span>` : ''}
+      </div>`).join('');
+    criteriaAssumpHtml = `
+      <div class="v2-panel" style="background:#fcfdff;border-color:#d6e4ff;">
+        <div class="${acList.length && assumpList.length ? 'panel-grid-2' : ''}" style="gap:14px;">
+          ${acList.length ? `<div><strong style="display:block;margin-bottom:8px;font-size:13px;">📋 业务验收条件清单（共 ${esc(acList.length)} 项）</strong>${acRows}</div>` : ''}
+          ${assumpList.length ? `<div><strong style="display:block;margin-bottom:8px;font-size:13px;">💡 AI 自动拍板的默认假设（初审请顺手核对）</strong>${assumpRows}</div>` : ''}
+        </div>
+      </div>`;
+  }
+
+  // Immutable Integration Candidate (C1 / C2...) Locking Strip
+  const activeCand = detail.active_candidate || null;
+  const signedCand = detail.qa_signed_candidate || null;
+  const candHistory = Array.isArray(detail.candidates) ? detail.candidates : [];
+  const hasSuperseded = candHistory.some(c => c.qa_status === 'superseded');
+  let candidateHtml = '';
+  if (activeCand) {
+    const shaEntries = Object.entries(activeCand.repo_shas || {}).map(([pid, sha]) => {
+      const subMatch = subs.find(x => String(x.project_id) === String(pid));
+      const lbl = subMatch ? subMatch.project_label : `项目#${pid}`;
+      return `<span class="kv-chip"><strong>${esc(lbl)}</strong> <code class="mono">${esc(String(sha).slice(0, 8))}</code></span>`;
+    }).join('');
+    const isSignedMatch = signedCand && String(signedCand.id) === String(activeCand.id);
+    const qaBadge = isSignedMatch
+      ? `<span class="pill pill-ok pill-nodot">✅ QA 已签收 C${esc(activeCand.candidate_no)}（可终审合 main）</span>`
+      : (hasSuperseded
+          ? `<span class="pill pill-err pill-nodot">⚠️ 代码已更新为 C${esc(activeCand.candidate_no)}，早期 QA 签收已作废</span>`
+          : `<span class="pill pill-info pill-nodot">📦 候选版本 C${esc(activeCand.candidate_no)}（契约 v${esc(activeCand.contract_version || req.contract_version || 1)}）</span>`);
+    candidateHtml = `
+      <div class="v2-panel" style="padding:10px 14px;background:${isSignedMatch ? '#f6ffed' : (hasSuperseded ? '#fff7f6' : '#f8faff')};border-color:${isSignedMatch ? '#b7eb8f' : (hasSuperseded ? '#ffa39e' : '#d6e4ff')};">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <strong>📦 锁定集成候选版本 C${esc(activeCand.candidate_no)}</strong>
+            ${qaBadge}
+          </div>
+          <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">${shaEntries}</div>
+        </div>
+        ${hasSuperseded && !isSignedMatch ? `<div class="card-sub" style="margin-top:6px;color:#cf1322;">检测到新提交生成了候选版本 C${esc(activeCand.candidate_no)}，旧版本验收结论已自动失效；需重新部署验证并完成 QA 签收后才允许合入 main。</div>` : ''}
+      </div>`;
+  }
+
   // API Contract card
-  const contractJson = JSON.stringify(req.api_contract || {}, null, 2);
+  const contractObj = req.api_contract || {};
+  const contractJson = JSON.stringify(contractObj, null, 2);
   let contractHtml = '';
   if (req.status === 'contract_review') {
     const canApproveContract = !state.isQa;
+    const planFailed = Boolean(contractObj.planning_failed);
     contractHtml = `
-      <div class="v2-panel" style="border-color:#ffd591;background:#fffdf5;">
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
-          <strong>📜 待确认：前后端锁定接口契约 (api_contract)</strong>
-          <span class="pill pill-warn pill-nodot">契约确认开关已开启 · 等待研发确认开工</span>
+      <div class="v2-panel" style="border-color:${planFailed ? '#ffa39e' : '#ffd591'};background:${planFailed ? '#fff7f6' : '#fffdf5'};">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <strong>📜 ${planFailed ? '跨仓强契约规划暂停（防止前后端盲写）' : `待确认：前后端锁定接口契约 (api_contract v${esc(req.contract_version || 1)})`}</strong>
+          <span class="pill ${planFailed ? 'pill-err' : 'pill-warn'} pill-nodot">${planFailed ? '规划暂时超时 · 请重新生成强契约' : '契约确认开关已开启 · 等待研发确认开工'}</span>
         </div>
-        <p class="card-sub" style="margin-bottom:8px;">请核对或微调下方 JSON 接口契约，确认后前后端 AI Worker 将严格按此契约并行开发。</p>
+        <p class="card-sub" style="margin-bottom:8px;">${planFailed ? '跨仓强契约生成暂时超时，系统已自动暂停避免两端拿着空契约各写各的。点击下方「重新生成强契约并开工」即可按后端先行模式自动执行。' : '请核对或微调下方 JSON 接口契约，确认后系统将按「后端先行 → 前端对齐」顺序启动 AI 开发。'}</p>
         <textarea id="v2-contract-editor" rows="10" style="font-family:monospace;font-size:12px;">${esc(contractJson)}</textarea>
         ${canApproveContract ? `
-          <div style="display:flex;justify-content:flex-end;margin-top:10px;">
-            <button id="btn-v2-approve-contract" type="button" class="btn btn-primary btn-sm">✓ 锁定接口契约并启动各仓 AI 开发</button>
+          <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:10px;">
+            <button id="btn-v2-replan-only" type="button" class="btn btn-outline btn-sm">🔁 重新生成强契约</button>
+            ${planFailed ? `<button id="btn-v2-replan-start" type="button" class="btn btn-primary btn-sm">🚀 重新生成强契约并开工</button>` : `<button id="btn-v2-approve-contract" type="button" class="btn btn-primary btn-sm">✓ 锁定接口契约并启动 AI 开发</button>`}
           </div>` : `<div class="card-sub" style="margin-top:8px;">请由研发负责人或管理员确认接口契约。</div>`}
       </div>`;
   } else {
     contractHtml = `
       <details class="v2-panel" style="padding:10px 14px;">
         <summary style="cursor:pointer;font-weight:600;font-size:13px;">
-          📜 锁定版接口契约 (api_contract) — ${esc((req.api_contract || {}).summary || '已锁定')}
+          📜 锁定版接口契约 (api_contract v${esc(req.contract_version || 1)}) — ${esc(contractObj.summary || '已锁定')}
           <span style="font-weight:400;color:var(--ink-muted);margin-left:8px;">确认人：${esc(req.contract_approved_by || 'auto')}</span>
         </summary>
         <pre class="code-box" style="margin-top:10px;max-height:240px;overflow:auto;">${esc(contractJson)}</pre>
@@ -2455,10 +2515,24 @@ function renderRequirementDetail(detail) {
         ${!state.isQa ? `<button id="btn-v2-sync-drift" type="button" class="btn btn-primary btn-sm">🔄 同步提交并重跑沙盒测试</button>` : ''}
       </div>` : '';
 
+    const isAtLimit = activeSub.last_failure_kind === 'limit' || Number(activeSub.iteration_count || 0) >= Number(activeSub.max_iterations || 5);
+    const failBadgeMap = {
+      infra: '<span class="pill pill-warn pill-nodot" style="margin-right:6px;">⚡ 环境/模型超时（未扣迭代额度）</span>',
+      limit: '<span class="pill pill-warn pill-nodot" style="margin-right:6px;">🛑 已达迭代轮次上限</span>',
+      code: '<span class="pill pill-err pill-nodot" style="margin-right:6px;">🐞 代码/单测未通过</span>',
+    };
+    const failBadge = failBadgeMap[activeSub.last_failure_kind] || '';
     const errHtml = activeSub.last_error ? `
-      <div class="v2-alert-banner err">
-        <div style="white-space:pre-wrap;"><strong>⚠️ 最近一次执行提示：</strong>${esc(activeSub.last_error)}</div>
-        ${!state.isQa ? `<button id="btn-v2-retry-ai" type="button" class="btn btn-outline btn-sm">🔁 重试 AI 执行</button>` : ''}
+      <div class="v2-alert-banner ${activeSub.last_failure_kind === 'limit' ? '' : 'err'}">
+        <div style="white-space:pre-wrap;">${failBadge}<strong>最近一次执行提示：</strong>${esc(activeSub.last_error)}</div>
+        ${!state.isQa ? `<div style="display:flex;gap:6px;flex-wrap:wrap;">
+          ${isAtLimit ? `<button id="btn-v2-extend-iters" type="button" class="btn btn-primary btn-sm">➕ 追加 3 轮额度并继续</button>` : `<button id="btn-v2-retry-ai" type="button" class="btn btn-outline btn-sm">🔁 重试 AI 执行</button>`}
+        </div>` : ''}
+      </div>` : '';
+
+    const waitingUpHtml = activeSub.status === 'waiting_upstream' ? `
+      <div class="v2-alert-banner">
+        <div><strong>⏳ 后端先行模式（自动编排中）</strong> — 正在等待上游后端仓落地真实接口并通过单测，完成后本仓将自动携带后端真实代码与契约启动对齐开发，无需人工操作。</div>
       </div>` : '';
 
     const workingHtml = activeSub.status === 'ai_working' ? `
@@ -2569,6 +2643,7 @@ function renderRequirementDetail(detail) {
         <div style="display:flex;gap:6px;flex-wrap:wrap;">${mrLinks}</div>
       </div>
       <div class="card-sub" style="margin-bottom:10px;"><strong>子仓任务要点：</strong>${esc(activeSub.subtask_spec)}</div>
+      ${waitingUpHtml}
       ${workingHtml}
       ${testModHtml}
       ${driftHtml}
@@ -2692,6 +2767,8 @@ function renderRequirementDetail(detail) {
       <button id="btn-v2-refresh-one" type="button" class="btn btn-outline btn-sm">刷新详情</button>
     </div>
     ${stepperHtml}
+    ${criteriaAssumpHtml}
+    ${candidateHtml}
     ${contractHtml}
     ${crossAuditHtml}
     <div class="v2-subtabs">${subtabsHtml}</div>
@@ -2734,6 +2811,27 @@ function renderRequirementDetail(detail) {
     };
   });
 
+  if ($('btn-v2-replan-only')) {
+    $('btn-v2-replan-only').onclick = () => withBtnLoading($('btn-v2-replan-only'), '⏳ 正在重新规划强契约...', async () => {
+      try {
+        const res = await apiPost(`/api/product/requirements/${req.id}/replan`, { auto_start: false });
+        showToast(res.message);
+        renderRequirementDetail(res.detail);
+        loadRequirements(true);
+      } catch (err) { showToast(err.message, true); }
+    });
+  }
+  if ($('btn-v2-replan-start')) {
+    $('btn-v2-replan-start').onclick = () => withBtnLoading($('btn-v2-replan-start'), '⏳ 正在规划强契约并开工...', async () => {
+      try {
+        const res = await apiPost(`/api/product/requirements/${req.id}/replan`, { auto_start: true });
+        showToast(res.message);
+        renderRequirementDetail(res.detail);
+        syncPollingFromDetail(res.detail);
+        loadRequirements(true);
+      } catch (err) { showToast(err.message, true); }
+    });
+  }
   if ($('btn-v2-approve-contract')) {
     $('btn-v2-approve-contract').onclick = () => withBtnLoading($('btn-v2-approve-contract'), '⏳ 正在锁定契约并启动 AI...', async () => {
       try {
@@ -2796,6 +2894,17 @@ function renderRequirementDetail(detail) {
       $('btn-v2-retry-ai').onclick = () => withBtnLoading($('btn-v2-retry-ai'), '⏳ 正在重启 AI...', async () => {
         try {
           const res = await apiPost(`${subPrefix}/retry-ai`, { comment: getComment() });
+          showToast(res.message);
+          renderRequirementDetail(res.detail);
+          syncPollingFromDetail(res.detail);
+          loadRequirements(true);
+        } catch (err) { showToast(err.message, true); }
+      });
+    }
+    if ($('btn-v2-extend-iters')) {
+      $('btn-v2-extend-iters').onclick = () => withBtnLoading($('btn-v2-extend-iters'), '⏳ 正在追加额度并启动 AI...', async () => {
+        try {
+          const res = await apiPost(`${subPrefix}/extend-iterations`, { extra_rounds: 3, auto_retry: true, comment: getComment() });
           showToast(res.message);
           renderRequirementDetail(res.detail);
           syncPollingFromDetail(res.detail);

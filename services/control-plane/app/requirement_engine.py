@@ -544,19 +544,236 @@ def _generate_requirement_code() -> str:
     return f"{prefix}{seq:03d}"
 
 
+def _classify_failure_kind(exc: Exception) -> str:
+    """Classify failure as transient infra/timeout vs code/contract so infra faults never burn AI rounds."""
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    infra_markers = (
+        "timeout", "timed out", "readtimeout", "urlerror", "connection reset",
+        "remotedisconnected", "broken pipe", "http 429", "http 500", "http 502",
+        "http 503", "http 504", "sse 流式", "temporary failure", "name or service not known",
+    )
+    if any(m in msg for m in infra_markers):
+        return "infra"
+    return "code"
+
+
+def _sync_requirement_candidate(req_id: str) -> dict[str, Any] | None:
+    """Create or match an immutable multi-repo integration Candidate (C1/C2...) for current verified SHAs.
+
+    If a new SHA combination appears after QA signed off an earlier candidate, the old QA signoff is
+    automatically invalidated (`superseded`) so unverified code can NEVER ride an old QA approval into main.
+    """
+    with _db("control") as conn:
+        req = conn.execute(
+            "SELECT id, code, contract_version, active_candidate_id, qa_signed_candidate_id FROM requirements WHERE id = %s",
+            (req_id,),
+        ).fetchone()
+        if not req:
+            return None
+        subs = conn.execute(
+            "SELECT project_id, current_head_sha, status FROM requirement_subtasks WHERE requirement_id = %s ORDER BY deploy_order ASC, project_id ASC",
+            (req_id,),
+        ).fetchall()
+        if not subs or any(not str(s.get("current_head_sha") or "").strip() for s in subs):
+            return None
+
+        repo_shas = {str(int(s["project_id"])): str(s["current_head_sha"]).strip() for s in subs}
+        c_ver = int(req.get("contract_version") or 1)
+        existing = conn.execute(
+            "SELECT * FROM requirement_candidates WHERE requirement_id = %s ORDER BY candidate_no DESC",
+            (req_id,),
+        ).fetchall()
+
+        matched = None
+        for cand in existing:
+            if (cand.get("repo_shas") or {}) == repo_shas and int(cand.get("contract_version") or 1) == c_ver:
+                matched = dict(cand)
+                break
+
+        if matched:
+            cand_id = str(matched["id"])
+            if str(req.get("active_candidate_id") or "") != cand_id:
+                conn.execute(
+                    "UPDATE requirements SET active_candidate_id = %s, updated_at = now() WHERE id = %s",
+                    (cand_id, req_id),
+                )
+            return matched
+
+        next_no = (int(existing[0]["candidate_no"]) + 1) if existing else 1
+        cand_id = str(uuid4())
+        conn.execute(
+            """
+            INSERT INTO requirement_candidates
+                (id, requirement_id, candidate_no, repo_shas, contract_version, audit_status, qa_status)
+            VALUES (%s, %s, %s, %s, %s, 'pending', 'pending')
+            """,
+            (cand_id, req_id, next_no, Jsonb(repo_shas), c_ver),
+        )
+        old_signed_id = str(req.get("qa_signed_candidate_id") or "")
+        if old_signed_id and old_signed_id != cand_id:
+            conn.execute(
+                "UPDATE requirement_candidates SET qa_status = 'superseded', updated_at = now() WHERE id = %s",
+                (old_signed_id,),
+            )
+            conn.execute(
+                "UPDATE requirements SET active_candidate_id = %s, qa_signed_candidate_id = NULL, updated_at = now() WHERE id = %s",
+                (cand_id, req_id),
+            )
+            conn.execute(
+                "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(0,'fde-system',%s,'v2.candidate.superseded','ok',%s)",
+                (int(subs[0]["project_id"]), Jsonb({"requirement_id": req_id, "old_signed_candidate_id": old_signed_id, "new_candidate_id": cand_id, "new_candidate_no": next_no})),
+            )
+        else:
+            conn.execute(
+                "UPDATE requirements SET active_candidate_id = %s, updated_at = now() WHERE id = %s",
+                (cand_id, req_id),
+            )
+        return {
+            "id": cand_id,
+            "requirement_id": req_id,
+            "candidate_no": next_no,
+            "repo_shas": repo_shas,
+            "contract_version": c_ver,
+            "audit_status": "pending",
+            "qa_status": "pending",
+            "qa_signoff": {},
+        }
+
+
+def _collect_peer_repo_snapshots(req_id: str, exclude_subtask_id: str) -> list[dict[str, Any]]:
+    """Collect read-only implemented diffs from sibling repos (e.g. backend -> frontend handoff)."""
+    try:
+        with _db("console") as conn:
+            peers = conn.execute(
+                """
+                SELECT s.id, s.project_id, s.branch_name, s.current_head_sha, s.status, s.deploy_order,
+                       p.gitlab_project_id, p.label AS project_label, p.path AS project_path,
+                       rev.config AS project_config
+                FROM requirement_subtasks s
+                JOIN projects p ON p.id = s.project_id
+                LEFT JOIN project_config_heads h ON h.project_id = p.id
+                LEFT JOIN project_config_revisions rev ON rev.project_id = p.id AND rev.version = h.version
+                WHERE s.requirement_id = %s AND s.id <> %s AND s.current_head_sha <> ''
+                ORDER BY s.deploy_order ASC, s.project_id ASC
+                """,
+                (req_id, exclude_subtask_id),
+            ).fetchall()
+        out = []
+        for p in peers:
+            cfg = p.get("project_config") or {}
+            default_branch = str(cfg.get("default_branch") or "main")
+            diffs, _ = _cached_compare_diff(
+                int(p["gitlab_project_id"]),
+                default_branch,
+                str(p["branch_name"]),
+                str(p["current_head_sha"]),
+            )
+            impl_diffs = [
+                d for d in diffs
+                if not str(d.get("new_path") or "").startswith("tests/") and not str(d.get("new_path") or "").endswith(".md")
+            ]
+            if not impl_diffs:
+                impl_diffs = diffs[:3]
+            out.append({
+                "project_id": int(p["project_id"]),
+                "project_label": p["project_label"],
+                "project_path": p["project_path"],
+                "deploy_order": int(p["deploy_order"]),
+                "status": p["status"],
+                "head_sha": str(p["current_head_sha"])[:12],
+                "implemented_diffs": [
+                    {
+                        "path": str(d.get("new_path") or d.get("old_path") or ""),
+                        "diff": str(d.get("diff") or "")[:4000],
+                    }
+                    for d in impl_diffs[:6]
+                ],
+            })
+        return out
+    except Exception:
+        return []
+
+
+def _start_initial_subtasks_dag(req_id: str, actor_name: str) -> tuple[list[str], list[str]]:
+    """Launch Wave 1 (lowest deploy_order, e.g. backend=10) first; hold downstream waves (frontend=20) as waiting_upstream."""
+    with _db("control") as conn:
+        subs = conn.execute(
+            "SELECT id, deploy_order, status FROM requirement_subtasks WHERE requirement_id = %s ORDER BY deploy_order ASC, project_id ASC",
+            (req_id,),
+        ).fetchall()
+        if not subs:
+            return [], []
+        orders = sorted({int(s["deploy_order"]) for s in subs})
+        min_order = orders[0]
+        use_dag = len(orders) >= 2
+        launch_ids: list[str] = []
+        waiting_ids: list[str] = []
+        for s in subs:
+            sid = str(s["id"])
+            if use_dag and int(s["deploy_order"]) > min_order:
+                waiting_ids.append(sid)
+                conn.execute(
+                    "UPDATE requirement_subtasks SET status = 'waiting_upstream', last_error = '', last_failure_kind = '', updated_at = now() WHERE id = %s",
+                    (sid,),
+                )
+            else:
+                launch_ids.append(sid)
+                conn.execute(
+                    "UPDATE requirement_subtasks SET status = 'ai_working', last_error = '', last_failure_kind = '', updated_at = now() WHERE id = %s",
+                    (sid,),
+                )
+    for sid in launch_ids:
+        launch_subtask_ai_async(sid, trigger_type="initial", actor_name=actor_name, feedback_text="")
+    return launch_ids, waiting_ids
+
+
+def _maybe_launch_downstream_subtasks(req_id: str, actor_name: str) -> list[str]:
+    """Unblock and launch waiting_upstream subtasks once all upstream deploy_order waves have verified code."""
+    ready_states = ("owner_review", "merged_to_dev", "main_mr_open", "merged_to_main")
+    to_launch: list[str] = []
+    with _db("control") as conn:
+        subs = conn.execute(
+            "SELECT id, deploy_order, status, current_head_sha FROM requirement_subtasks WHERE requirement_id = %s ORDER BY deploy_order ASC, project_id ASC",
+            (req_id,),
+        ).fetchall()
+        if not subs:
+            return []
+        for s in subs:
+            if s["status"] != "waiting_upstream":
+                continue
+            my_order = int(s["deploy_order"])
+            upstreams = [u for u in subs if int(u["deploy_order"]) < my_order]
+            if upstreams and all(u["status"] in ready_states and str(u.get("current_head_sha") or "").strip() for u in upstreams):
+                sid = str(s["id"])
+                conn.execute(
+                    "UPDATE requirement_subtasks SET status = 'ai_working', last_error = '', last_failure_kind = '', updated_at = now() WHERE id = %s",
+                    (sid,),
+                )
+                to_launch.append(sid)
+    for sid in to_launch:
+        launch_subtask_ai_async(
+            sid,
+            trigger_type="initial",
+            actor_name=actor_name,
+            feedback_text="上游后端仓已落地并通过单测，请严格参照锁定契约与 peer_repos_implemented_snapshot 中的后端真实实现完成前端对齐开发。",
+        )
+    return to_launch
+
+
 def _plan_with_llm(title: str, description: str, projects: list[dict[str, Any]], selected_project_ids: list[int] | None) -> dict[str, Any]:
-    """Use LLM to split requirement into repo subtasks and generate locked api_contract."""
+    """Use streaming LLM to split requirement into repo subtasks, strong api_contract, acceptance_criteria & assumptions."""
     repo_summaries = []
     for p in projects:
         cfg = p.get("current_config") or {}
         files = _gitlab_repo_files(int(p["gitlab_project_id"]), cfg.get("default_branch") or "main", allowed_paths=cfg.get("allowed_paths") or [])
+        impl_files = [(k, v) for k, v in files.items() if not k.startswith("tests/")][:4]
         repo_summaries.append({
             "project_id": int(p["id"]),
             "path": p["path"],
             "label": p["label"],
             "allowed_paths": cfg.get("allowed_paths") or [],
-            "files": list(files.keys()),
-            "snippets": {k: v[:1200] for k, v in list(files.items())[:4]},
+            "files": list(files.keys())[:25],
+            "snippets": {k: v[:1200] for k, v in impl_files},
         })
 
     if selected_project_ids:
@@ -565,17 +782,37 @@ def _plan_with_llm(title: str, description: str, projects: list[dict[str, Any]],
         target_hint = "请根据业务需求与仓库代码，自动判断需要修改哪些项目（单仓或前后端多仓联动）。"
 
     system_prompt = (
-        "你是企业级研发架构师。请将业务需求拆解为跨仓库执行计划，并锁定前后端接口契约（api_contract）。\n"
-        "严格输出 JSON 对象，不要包含 Markdown 解释文字。JSON 结构如下：\n"
+        "你是企业级全栈研发架构师。请将业务需求拆解为跨仓库执行计划，并输出【可执行级强契约（api_contract）】、【验收条件清单（acceptance_criteria）】和【默认假设清单（assumptions）】。\n"
+        "核心要求：\n"
+        "1. 凡涉及表单/接口字段，必须把每个字段的 name、type、required、min/max、max_length、展示顺序 field_order、错误码与 boundary_cases（前后端共用边界测试用例）全部明确写死，绝不留模糊口径。\n"
+        "2. 若原始需求存在未说明的细节（如字段顺序、最小值 0 还是 1、最大长度等），请你按最佳业务常识统一拍板写入契约，并把这些自动拍板的决策逐条列在 `assumptions` 中，便于负责人初审时一眼核对。\n"
+        "3. `acceptance_criteria` 列出 3-6 条清晰、可验证的业务验收条件。\n"
+        "严格输出 JSON 对象，不要包含 Markdown 解释文字：\n"
         "{\n"
         '  "summary": "整体实现方案一句话摘要",\n'
+        '  "acceptance_criteria": [\n'
+        '    {"id": "AC-1", "category": "functional", "text": "清晰可验证的验收条件"}\n'
+        "  ],\n"
+        '  "assumptions": [\n'
+        '    {"topic": "字段边界/顺序等未明确项", "choice": "统一采用的默认约定", "reason": "简明理由"}\n'
+        "  ],\n"
         '  "api_contract": {\n'
-        '    "summary": "前后端约定概要（纯单仓需求可写无接口变更）",\n'
-        '    "endpoints": [{"method": "GET/POST", "path": "/api/...", "request": {}, "response": {}, "notes": ""}],\n'
-        '    "shared_conventions": ["字段名、错误码、编码等共同约定"]\n'
+        '    "summary": "前后端统一接口与字段约定概要",\n'
+        '    "field_order": ["name", "quantity", "unit", "message"],\n'
+        '    "endpoints": [{\n'
+        '      "method": "POST", "path": "/api/...",\n'
+        '      "request_fields": [{"name": "quantity", "type": "integer", "required": true, "min": 1, "max": 1000000, "max_length": null, "example": 1}],\n'
+        '      "response_fields": [{"name": "id", "type": "integer"}],\n'
+        '      "error_responses": [{"status": 400, "body": {"error": "..."}, "when": "校验失败"}],\n'
+        '      "notes": ""\n'
+        "    }],\n"
+        '    "boundary_cases": [\n'
+        '      {"name": "quantity_zero_rejected", "input": {"quantity": 0}, "expect_valid": false, "http_status": 400, "note": "前后端统一拒绝0"}\n'
+        "    ],\n"
+        '    "shared_conventions": ["字段名、上下限、最大长度、错误码、顺序等两端必须完全一致的约定"]\n'
         "  },\n"
         '  "subtasks": [\n'
-        '    {"project_id": 2, "deploy_order": 10, "spec": "该仓库具体修改要点、接口实现要求与测试验收标准"}\n'
+        '    {"project_id": 2, "deploy_order": 10, "spec": "该仓库具体修改要点、契约字段落地要求与必须覆盖的边界测试"}\n'
         "  ]\n"
         "}"
     )
@@ -588,60 +825,103 @@ def _plan_with_llm(title: str, description: str, projects: list[dict[str, Any]],
         },
         ensure_ascii=False,
     )
-    try:
-        plan = _call_llm_json(system_prompt, user_prompt, timeout=150.0)
-        valid_pids = {int(p["id"]) for p in projects}
-        raw_subs = plan.get("subtasks") or []
-        subs = []
-        seen_pids: set[int] = set()
-        for item in raw_subs:
-            if not isinstance(item, dict):
-                continue
-            pid = item.get("project_id")
-            if isinstance(pid, int) and pid in valid_pids and pid not in seen_pids:
-                if selected_project_ids and pid not in selected_project_ids:
+    last_exc: Exception | None = None
+    for _attempt in range(2):
+        try:
+            plan = _call_llm_json(system_prompt, user_prompt, timeout=150.0, stream=True)
+            valid_pids = {int(p["id"]) for p in projects}
+            raw_subs = plan.get("subtasks") or []
+            subs = []
+            seen_pids: set[int] = set()
+            for item in raw_subs:
+                if not isinstance(item, dict):
                     continue
-                seen_pids.add(pid)
-                subs.append({
-                    "project_id": pid,
-                    "deploy_order": int(item.get("deploy_order") or _infer_deploy_order(next(p for p in projects if int(p["id"]) == pid))),
-                    "spec": str(item.get("spec") or f"根据需求「{title}」完成本仓代码修改并补充单元测试。"),
-                })
-        if selected_project_ids:
-            for pid in selected_project_ids:
-                if pid in valid_pids and pid not in seen_pids:
-                    proj = next(p for p in projects if int(p["id"]) == pid)
+                pid = item.get("project_id")
+                if isinstance(pid, int) and pid in valid_pids and pid not in seen_pids:
+                    if selected_project_ids and pid not in selected_project_ids:
+                        continue
+                    seen_pids.add(pid)
                     subs.append({
                         "project_id": pid,
-                        "deploy_order": _infer_deploy_order(proj),
-                        "spec": f"根据需求「{title}」及接口契约完成「{proj['label']}」修改与单元测试。",
+                        "deploy_order": int(item.get("deploy_order") or _infer_deploy_order(next(p for p in projects if int(p["id"]) == pid))),
+                        "spec": str(item.get("spec") or f"根据需求「{title}」完成本仓代码修改并补充单元测试。"),
                     })
-        if not subs:
-            raise ValueError("empty subtasks from planner")
-        contract = plan.get("api_contract") if isinstance(plan.get("api_contract"), dict) else {}
-        contract.setdefault("summary", str(plan.get("summary") or title))
-        contract.setdefault("endpoints", [])
-        contract.setdefault("shared_conventions", [])
-        return {"api_contract": contract, "subtasks": subs}
-    except Exception as exc:
-        chosen = [p for p in projects if (not selected_project_ids or int(p["id"]) in selected_project_ids)]
-        if not chosen:
-            chosen = projects[:1]
-        return {
-            "api_contract": {
-                "summary": f"{title}（自动规划降级模式：{type(exc).__name__}）",
-                "endpoints": [],
-                "shared_conventions": ["保持现有 API 向后兼容，所有变更附带单元测试"],
-            },
-            "subtasks": [
-                {
-                    "project_id": int(p["id"]),
-                    "deploy_order": _infer_deploy_order(p),
-                    "spec": f"结合需求「{title}」与说明：\n{description}\n完成「{p['label']}」仓库改造并补充自动化单测。",
-                }
-                for p in chosen
-            ],
-        }
+            if selected_project_ids:
+                for pid in selected_project_ids:
+                    if pid in valid_pids and pid not in seen_pids:
+                        proj = next(p for p in projects if int(p["id"]) == pid)
+                        subs.append({
+                            "project_id": pid,
+                            "deploy_order": _infer_deploy_order(proj),
+                            "spec": f"根据需求「{title}」及接口契约完成「{proj['label']}」修改与单元测试。",
+                        })
+            if not subs:
+                raise ValueError("empty subtasks from planner")
+            contract = plan.get("api_contract") if isinstance(plan.get("api_contract"), dict) else {}
+            contract.setdefault("summary", str(plan.get("summary") or title))
+            contract.setdefault("endpoints", [])
+            contract.setdefault("shared_conventions", [])
+            contract.setdefault("boundary_cases", [])
+            contract["planning_failed"] = False
+            raw_ac = plan.get("acceptance_criteria") if isinstance(plan.get("acceptance_criteria"), list) else []
+            ac_list = []
+            for idx, item in enumerate(raw_ac[:10], 1):
+                if isinstance(item, dict) and str(item.get("text") or "").strip():
+                    ac_list.append({
+                        "id": str(item.get("id") or f"AC-{idx}")[:16],
+                        "category": str(item.get("category") or "functional")[:24],
+                        "text": str(item.get("text")).strip()[:300],
+                    })
+                elif isinstance(item, str) and item.strip():
+                    ac_list.append({"id": f"AC-{idx}", "category": "functional", "text": item.strip()[:300]})
+            raw_assump = plan.get("assumptions") if isinstance(plan.get("assumptions"), list) else []
+            assump_list = []
+            for item in raw_assump[:8]:
+                if isinstance(item, dict) and str(item.get("choice") or "").strip():
+                    assump_list.append({
+                        "topic": str(item.get("topic") or "默认约定")[:80],
+                        "choice": str(item.get("choice")).strip()[:200],
+                        "reason": str(item.get("reason") or "")[:240],
+                    })
+            return {
+                "api_contract": contract,
+                "acceptance_criteria": ac_list,
+                "assumptions": assump_list,
+                "subtasks": subs,
+                "planning_failed": False,
+            }
+        except Exception as exc:
+            last_exc = exc
+            time.sleep(1.5)
+
+    chosen = [p for p in projects if (not selected_project_ids or int(p["id"]) in selected_project_ids)]
+    if not chosen:
+        chosen = projects[:1]
+    is_multi = len(chosen) >= 2
+    err_name = f"{type(last_exc).__name__}: {last_exc}" if last_exc else "UnknownError"
+    return {
+        "api_contract": {
+            "summary": f"{title}（跨仓强契约规划失败：{type(last_exc).__name__ if last_exc else 'Error'}，已暂停开工避免前后端盲写）" if is_multi else f"{title}（单仓快速模式）",
+            "endpoints": [],
+            "shared_conventions": ["保持现有 API 向后兼容，所有变更附带单元测试"],
+            "boundary_cases": [],
+            "planning_failed": is_multi,
+            "planning_error": err_name[:300] if is_multi else "",
+        },
+        "acceptance_criteria": [
+            {"id": "AC-1", "category": "functional", "text": f"完成需求「{title}」核心功能并通过所有单元测试"}
+        ],
+        "assumptions": [],
+        "subtasks": [
+            {
+                "project_id": int(p["id"]),
+                "deploy_order": _infer_deploy_order(p),
+                "spec": f"结合需求「{title}」与说明：\n{description}\n完成「{p['label']}」仓库改造并补充自动化单测。",
+            }
+            for p in chosen
+        ],
+        "planning_failed": is_multi,
+    }
 
 
 def create_requirement(
@@ -668,7 +948,9 @@ def create_requirement(
     max_iters = max(1, min(15, int(settings.get("max_ai_iterations") or 5)))
 
     plan = _plan_with_llm(title, description, enabled_projects, project_ids or None)
-    initial_status = "contract_review" if require_approval else "in_dev"
+    # Never let multi-repo subtasks blindly start coding on a failed/empty contract!
+    pause_for_contract = require_approval or bool(plan.get("planning_failed"))
+    initial_status = "contract_review" if pause_for_contract else "in_dev"
 
     subtask_ids: list[str] = []
     proj_map = {int(p["id"]): p for p in enabled_projects}
@@ -677,9 +959,10 @@ def create_requirement(
             """
             INSERT INTO requirements
                 (id, code, title, description, status, api_contract,
+                 acceptance_criteria, assumptions, contract_version,
                  contract_approved_by, contract_approved_at,
                  source_chat_id, reporter_name, reporter_open_id)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s)
             """,
             (
                 req_id,
@@ -688,8 +971,10 @@ def create_requirement(
                 description.strip(),
                 initial_status,
                 Jsonb(plan["api_contract"]),
-                "" if require_approval else "auto-approved",
-                None if require_approval else datetime.datetime.now(datetime.timezone.utc),
+                Jsonb(plan.get("acceptance_criteria") or []),
+                Jsonb(plan.get("assumptions") or []),
+                "" if pause_for_contract else "auto-approved",
+                None if pause_for_contract else datetime.datetime.now(datetime.timezone.utc),
                 source_chat_id,
                 reporter_name,
                 reporter_open_id,
@@ -712,7 +997,7 @@ def create_requirement(
                     (id, requirement_id, project_id, branch_name, base_main_sha,
                      current_head_sha, execution_owner, iteration_count, max_iterations,
                      subtask_spec, status, deploy_order)
-                VALUES (%s, %s, %s, %s, %s, '', 'ai', 0, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, '', 'ai', 0, %s, %s, 'queued', %s)
                 """,
                 (
                     sid,
@@ -722,7 +1007,6 @@ def create_requirement(
                     base_sha,
                     max_iters,
                     sub["spec"],
-                    "queued" if require_approval else "ai_working",
                     sub["deploy_order"],
                 ),
             )
@@ -731,25 +1015,120 @@ def create_requirement(
             (
                 reporter_name,
                 plan["subtasks"][0]["project_id"],
-                Jsonb({"requirement_id": req_id, "code": code, "subtask_count": len(subtask_ids), "require_contract_approval": require_approval}),
+                Jsonb({"requirement_id": req_id, "code": code, "subtask_count": len(subtask_ids), "pause_for_contract": pause_for_contract, "planning_failed": bool(plan.get("planning_failed"))}),
             ),
         )
 
-    if require_approval:
+    if pause_for_contract:
         mentions: list[tuple[str, str]] = []
         for sub in plan["subtasks"]:
             mentions.extend(_project_people_mentions(proj_map[sub["project_id"]].get("current_config") or {}, "owner"))
+        reason_tip = (
+            "跨仓强契约生成暂时超时，已自动暂停避免前后端盲写，请在看板点击「🔁 重新生成强契约」重试。"
+            if plan.get("planning_failed")
+            else "当前处于「待确认接口契约」状态，请代码负责人登录 FDE 需求协同看板确认契约后启动 AI 开发。"
+        )
         _feishu_notify(
             source_chat_id,
-            f"📋 [FDE 需求单 {code}] 已完成跨仓规划与接口契约生成：{title}\n"
+            f"📋 [FDE 需求单 {code}] 跨仓规划通知：{title}\n"
             f"涉及仓库：{', '.join(proj_map[s['project_id']]['label'] for s in plan['subtasks'])}\n"
-            f"当前处于「待确认接口契约」状态，请代码负责人登录 FDE 需求协同看板确认契约后启动 AI 开发。",
+            f"{reason_tip}",
             mentions=mentions,
         )
     else:
-        for sid in subtask_ids:
-            launch_subtask_ai_async(sid, trigger_type="initial", actor_name=reporter_name, feedback_text="")
+        _start_initial_subtasks_dag(req_id, reporter_name)
 
+    return get_requirement_detail(req_id)
+
+
+def replan_requirement(req_id: str, *, actor_name: str, auto_start: bool = False) -> dict[str, Any]:
+    """Re-run streaming LLM planning to regenerate strong api_contract, acceptance_criteria & assumptions."""
+    with _db("console") as conn:
+        req = conn.execute("SELECT * FROM requirements WHERE id = %s", (req_id,)).fetchone()
+        if not req:
+            raise ValueError("需求单不存在")
+        subs = conn.execute("SELECT project_id FROM requirement_subtasks WHERE requirement_id = %s", (req_id,)).fetchall()
+    projects = _load_registered_projects()
+    pids = [int(s["project_id"]) for s in subs]
+    plan = _plan_with_llm(req["title"], req["description"], projects, pids or None)
+    if plan.get("planning_failed"):
+        raise RuntimeError(f"重新生成跨仓强契约失败：{plan['api_contract'].get('planning_error') or '模型暂时超时'}，请稍后重试")
+    next_ver = int(req.get("contract_version") or 1) + 1
+    with _db("control") as conn:
+        conn.execute(
+            """
+            UPDATE requirements
+            SET api_contract = %s,
+                acceptance_criteria = %s,
+                assumptions = %s,
+                contract_version = %s,
+                updated_at = now()
+            WHERE id = %s
+            """,
+            (
+                Jsonb(plan["api_contract"]),
+                Jsonb(plan.get("acceptance_criteria") or []),
+                Jsonb(plan.get("assumptions") or []),
+                next_ver,
+                req_id,
+            ),
+        )
+        for sub in plan["subtasks"]:
+            conn.execute(
+                "UPDATE requirement_subtasks SET subtask_spec = %s, updated_at = now() WHERE requirement_id = %s AND project_id = %s",
+                (sub["spec"], req_id, sub["project_id"]),
+            )
+    if auto_start and req["status"] == "contract_review":
+        with _db("control") as conn:
+            conn.execute(
+                "UPDATE requirements SET status = 'in_dev', contract_approved_by = %s, contract_approved_at = now(), updated_at = now() WHERE id = %s",
+                (actor_name, req_id),
+            )
+        _start_initial_subtasks_dag(req_id, actor_name)
+    return get_requirement_detail(req_id)
+
+
+def extend_subtask_iterations(
+    subtask_id: str,
+    *,
+    actor_name: str,
+    extra_rounds: int = 3,
+    auto_retry: bool = True,
+    feedback_text: str = "",
+) -> dict[str, Any]:
+    """Grant extra AI iteration rounds to a subtask that hit max_iterations and optionally trigger AI immediately."""
+    extra = max(1, min(10, int(extra_rounds or 3)))
+    with _db("control") as conn:
+        sub = conn.execute("SELECT * FROM requirement_subtasks WHERE id = %s", (subtask_id,)).fetchone()
+        if not sub:
+            raise ValueError("子任务不存在")
+        new_max = min(30, max(int(sub.get("max_iterations") or 5), int(sub.get("iteration_count") or 0)) + extra)
+        next_status = "ai_working" if auto_retry else ("owner_review" if sub.get("last_verified_sha") else sub["status"])
+        conn.execute(
+            """
+            UPDATE requirement_subtasks
+            SET max_iterations = %s,
+                execution_owner = 'ai',
+                status = %s,
+                last_error = '',
+                last_failure_kind = '',
+                updated_at = now()
+            WHERE id = %s
+            """,
+            (new_max, next_status, subtask_id),
+        )
+        req_id = str(sub["requirement_id"])
+        conn.execute(
+            "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(0,%s,%s,'v2.subtask.extend_iterations','ok',%s)",
+            (actor_name, int(sub["project_id"]), Jsonb({"subtask_id": subtask_id, "new_max_iterations": new_max, "auto_retry": auto_retry})),
+        )
+    if auto_retry:
+        launch_subtask_ai_async(
+            subtask_id,
+            trigger_type="owner_reject" if feedback_text.strip() else "initial",
+            actor_name=actor_name,
+            feedback_text=feedback_text.strip(),
+        )
     return get_requirement_detail(req_id)
 
 
@@ -767,6 +1146,7 @@ def approve_contract_and_start(
         if req["status"] != "contract_review":
             raise ValueError(f"当前状态为 {req['status']}，仅「待确认契约 (contract_review)」状态可执行确认开工")
         new_contract = api_contract if isinstance(api_contract, dict) else (req.get("api_contract") or {})
+        new_contract["planning_failed"] = False
         conn.execute(
             """
             UPDATE requirements
@@ -777,21 +1157,15 @@ def approve_contract_and_start(
             (Jsonb(new_contract), actor_name, req_id),
         )
         subs = conn.execute("SELECT id FROM requirement_subtasks WHERE requirement_id = %s", (req_id,)).fetchall()
-        sub_ids = [str(r["id"]) for r in subs]
-        for sid in sub_ids:
+        for r in subs:
+            sid = str(r["id"])
             extra_spec = (subtask_specs or {}).get(sid)
             if extra_spec is not None:
                 conn.execute(
-                    "UPDATE requirement_subtasks SET subtask_spec = %s, status = 'ai_working', updated_at = now() WHERE id = %s",
+                    "UPDATE requirement_subtasks SET subtask_spec = %s, updated_at = now() WHERE id = %s",
                     (extra_spec.strip(), sid),
                 )
-            else:
-                conn.execute(
-                    "UPDATE requirement_subtasks SET status = 'ai_working', updated_at = now() WHERE id = %s",
-                    (sid,),
-                )
-    for sid in sub_ids:
-        launch_subtask_ai_async(sid, trigger_type="initial", actor_name=actor_name, feedback_text="")
+    _start_initial_subtasks_dag(req_id, actor_name)
     return get_requirement_detail(req_id)
 
 
@@ -961,7 +1335,7 @@ def run_subtask_ai_round(
             row = conn.execute(
                 """
                 SELECT s.*, r.code AS req_code, r.title AS req_title, r.description AS req_description,
-                       r.api_contract, r.cross_repo_audit, r.source_chat_id,
+                       r.api_contract, r.acceptance_criteria, r.assumptions, r.cross_repo_audit, r.source_chat_id,
                        p.gitlab_project_id, p.path AS project_path, p.label AS project_label,
                        rev.config AS project_config
                 FROM requirement_subtasks s
@@ -980,11 +1354,12 @@ def run_subtask_ai_round(
         round_no = int(row["iteration_count"] or 0) + 1
         max_iters = int(row["max_iterations"] or 5)
         if round_no > max_iters:
-            msg = f"已达到最大 AI 自动迭代轮次上限（{max_iters} 轮），请代码负责人点击「我来接管修改」人工介入"
+            msg = f"已达到最大 AI 自动迭代轮次上限（{max_iters} 轮），可点击「➕ 追加 3 轮额度并继续」或「🧑‍💻 我来接管修改」"
+            keep_status = "owner_review" if str(row.get("last_verified_sha") or "").strip() else "failed"
             with _db("control") as conn:
                 conn.execute(
-                    "UPDATE requirement_subtasks SET status='failed', last_error=%s, updated_at=now() WHERE id=%s",
-                    (msg, subtask_id),
+                    "UPDATE requirement_subtasks SET status=%s, last_failure_kind='limit', last_error=%s, updated_at=now() WHERE id=%s",
+                    (keep_status, msg, subtask_id),
                 )
             raise RuntimeError(msg)
 
@@ -1030,9 +1405,10 @@ def run_subtask_ai_round(
             auto_test_paths = sorted(p for p in editable_files if p.startswith("tests/test_auto_"))
             auto_test_skeletons = {p: _summarize_test_file_ast(p, editable_files[p]) for p in auto_test_paths}
             prompt_files = {k: v for k, v in editable_files.items() if not k.startswith("tests/test_auto_")}
-            # Also track active cross-repo audit issues so manual rejections like "按发现的问题改" have full context!
+            # Also track active cross-repo audit issues & sibling implemented diffs (backend -> frontend handoff!)
             cross_audit = row.get("cross_repo_audit") if isinstance(row.get("cross_repo_audit"), dict) else {}
             active_audit_issues = cross_audit.get("issues") if cross_audit.get("status") in ("mismatch", "warning") else []
+            peer_snapshots = _collect_peer_repo_snapshots(str(row["requirement_id"]), subtask_id)
 
             # 3. Call LLM (streaming SSE, with 1 automatic self-heal retry if unit tests fail)
             last_test_error = ""
@@ -1054,19 +1430,24 @@ def run_subtask_ai_round(
                             attempt_files[tp] = editable_files[tp]
 
                 sys_prompt = (
-                    "你是 FDE 企业级自动研发工程师。请严格按业务需求、锁定版接口契约（api_contract）、跨仓对账问题（如有）和当前最新代码生成精准代码补丁。\n"
+                    "你是 FDE 企业级自动研发工程师。请严格按业务需求、验收条件（acceptance_criteria）、锁定版强契约（api_contract 及 boundary_cases）、"
+                    "兄弟仓已落地的真实代码快照（peer_repos_implemented_snapshot，如有）、跨仓对账问题（如有）和当前最新代码生成精准代码补丁。\n"
                     "【强制要求】\n"
-                    "1. 只能修改或新增 `scope`（allowed_paths）允许范围内的文件，严禁触碰范围外文件；只输出需要修改或新增的文件，未改动的文件不要输出。\n"
-                    "2. 严禁修改主干 `main` 原有的基础测试文件（`immutable_main_tests`）；若需新增回归测试，文件名必须严格匹配 `tests/test_auto_<小写字母数字下划线>.py`（例如 `tests/test_auto_req_r"
+                    "1. 若 `peer_repos_implemented_snapshot` 中已有上游/兄弟仓的真实实现，必须与其路由路径、字段名、类型、校验上下限、最大长度、错误码和字段顺序保持 100% 一致，绝不自行另起口径。\n"
+                    "2. 必须覆盖 `api_contract.boundary_cases` 中的边界校验，并在 `tests/test_auto_*.py` 中编写对应断言验证。\n"
+                    "3. 只能修改或新增 `scope`（allowed_paths）允许范围内的文件，严禁触碰范围外文件；只输出需要修改或新增的文件，未改动的文件不要输出。\n"
+                    "4. 严禁修改主干 `main` 原有的基础测试文件（`immutable_main_tests`）；若需新增回归测试，文件名必须严格匹配 `tests/test_auto_<小写字母数字下划线>.py`（例如 `tests/test_auto_req_r"
                     + str(round_no)
                     + ".py`）。若本需求前几轮新增的 `existing_branch_auto_tests` 中有与最新口径冲突的旧断言，可同步更新该 `tests/test_auto_*.py` 文件，确保全套单元测试全部通过。\n"
-                    "3. 只返回严格 JSON，顶层仅允许 `summary` 和 `files` 两个字段（files 中每个元素仅含 `path` 和完整 UTF-8 `content`）：\n"
+                    "5. 只返回严格 JSON，顶层仅允许 `summary` 和 `files` 两个字段（files 中每个元素仅含 `path` 和完整 UTF-8 `content`）：\n"
                     '{"summary": "一句话改动说明", "files": [{"path": "相对路径", "content": "完整UTF-8文件内容"}]}'
                 )
                 usr_payload: dict[str, Any] = {
                     "requirement_code": row["req_code"],
                     "requirement_title": row["req_title"],
                     "requirement_description": row["req_description"],
+                    "acceptance_criteria": row.get("acceptance_criteria") or [],
+                    "assumptions": row.get("assumptions") or [],
                     "api_contract": row.get("api_contract") or {},
                     "repo_label": row["project_label"],
                     "repo_path": row["project_path"],
@@ -1081,6 +1462,8 @@ def run_subtask_ai_round(
                     "existing_branch_auto_tests_ast_summary": auto_test_skeletons,
                     "files": attempt_files,
                 }
+                if peer_snapshots:
+                    usr_payload["peer_repos_implemented_snapshot"] = peer_snapshots
                 if active_audit_issues:
                     usr_payload["cross_repo_audit_summary"] = cross_audit.get("summary") or ""
                     usr_payload["cross_repo_audit_issues"] = active_audit_issues
@@ -1201,6 +1584,7 @@ def run_subtask_ai_round(
                         dev_mr_iid = %s,
                         dev_mr_url = %s,
                         last_error = '',
+                        last_failure_kind = '',
                         updated_at = now()
                     WHERE id = %s
                     """,
@@ -1231,24 +1615,34 @@ def run_subtask_ai_round(
                     (str(row["requirement_id"]),),
                 )
 
+            req_id_str = str(row["requirement_id"])
+            unblocked = _maybe_launch_downstream_subtasks(req_id_str, actor_name)
+            _sync_requirement_candidate(req_id_str)
             mentions = _project_people_mentions(project_cfg, "owner")
+            downstream_note = "\n⏩ 下游依赖仓库（前端）已自动携带本仓最新实现启动对齐开发！" if unblocked else ""
             _feishu_notify(
                 row.get("source_chat_id") or "",
                 f"🤖 [FDE {row['req_code']}] 「{row['project_label']}」第 {round_no} 轮代码已完成并通过沙盒单测！\n"
                 f"- 分支：`{branch_name}` (Commit `{new_head_sha[:8]}`)\n"
-                f"- 联调 MR (!{dev_mr_iid} → dev)：{dev_mr_url}\n"
+                f"- 联调 MR (!{dev_mr_iid} → dev)：{dev_mr_url}{downstream_note}\n"
                 f"请代码负责人前往 FDE 需求协同看板进行初审（通过合入 dev / 驳回重改 / 我来接管修改）。",
                 mentions=mentions,
             )
-            maybe_trigger_cross_repo_audit_async(str(row["requirement_id"]))
+            maybe_trigger_cross_repo_audit_async(req_id_str)
             return {"ok": True, "head_sha": new_head_sha, "round_no": round_no, "dev_mr_iid": dev_mr_iid}
 
         except Exception as exc:
-            err_msg = str(exc)[:1500]
+            fkind = _classify_failure_kind(exc)
+            raw_err = str(exc)[:1500]
+            err_msg = (
+                f"⚡ [环境/模型瞬态故障 · 未扣除 AI 迭代额度] {raw_err}"
+                if fkind == "infra"
+                else raw_err
+            )
             with _db("control") as conn:
                 conn.execute(
-                    "UPDATE requirement_subtasks SET status = 'failed', last_error = %s, updated_at = now() WHERE id = %s",
-                    (err_msg, subtask_id),
+                    "UPDATE requirement_subtasks SET status = 'failed', last_failure_kind = %s, last_error = %s, updated_at = now() WHERE id = %s",
+                    (fkind, err_msg, subtask_id),
                 )
                 conn.execute(
                     """
@@ -1257,9 +1651,9 @@ def run_subtask_ai_round(
                          base_sha, head_sha, changed_paths, sandbox_passed, sandbox_summary, receipt_digest)
                     VALUES (%s, %s, %s, %s, %s, %s, '', '[]'::jsonb, false, %s, '')
                     """,
-                    (subtask_id, round_no, trigger_type, "FDE AI Worker", feedback_text, str(row.get("current_head_sha") or ""), err_msg),
+                    (subtask_id, round_no if fkind != "infra" else int(row["iteration_count"] or 0), trigger_type, "FDE AI Worker", feedback_text, str(row.get("current_head_sha") or ""), err_msg),
                 )
-            return {"ok": False, "error": err_msg}
+            return {"ok": False, "error": err_msg, "failure_kind": fkind}
 
 
 def launch_subtask_ai_async(subtask_id: str, *, trigger_type: str, actor_name: str, feedback_text: str) -> None:
@@ -1408,7 +1802,10 @@ def sync_human_commits(subtask_id: str, *, actor_name: str, note: str = "") -> d
             ),
         )
     if ok:
-        maybe_trigger_cross_repo_audit_async(str(row["requirement_id"]))
+        req_id_str = str(row["requirement_id"])
+        _maybe_launch_downstream_subtasks(req_id_str, actor_name)
+        _sync_requirement_candidate(req_id_str)
+        maybe_trigger_cross_repo_audit_async(req_id_str)
     return get_requirement_detail(str(row["requirement_id"]))
 
 
@@ -1655,11 +2052,14 @@ def deploy_test_environment(req_id: str, *, actor_name: str, actor_role: str, je
         )
         results.append({"project_id": int(sub["project_id"]), "project_label": sub["project_label"], **res})
 
+    active_cand = _sync_requirement_candidate(req_id)
     deploy_info = {
         "deployed_by": actor_name,
         "deployed_role": actor_role,
         "deployed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "note": note.strip(),
+        "candidate_id": str(active_cand["id"]) if active_cand else "",
+        "candidate_no": int(active_cand["candidate_no"]) if active_cand else None,
         "jobs": results,
     }
     with _db("control") as conn:
@@ -1667,6 +2067,11 @@ def deploy_test_environment(req_id: str, *, actor_name: str, actor_role: str, je
             "UPDATE requirements SET status = 'testing', test_deploy_info = %s, updated_at = now() WHERE id = %s",
             (Jsonb(deploy_info), req_id),
         )
+        if active_cand:
+            conn.execute(
+                "UPDATE requirement_candidates SET qa_status = 'deployed', updated_at = now() WHERE id = %s AND qa_status = 'pending'",
+                (str(active_cand["id"]),),
+            )
         # Mark defects under fixing as resolved so QA can verify them in test env
         conn.execute(
             "UPDATE requirement_defects SET status = 'resolved', updated_at = now() WHERE requirement_id = %s AND status = 'fixing'",
@@ -1848,11 +2253,7 @@ def submit_qa_defect(
             conn.execute("UPDATE requirements SET status = 'in_dev', updated_at = now() WHERE id = %s", (req_id,))
 
     if auto_trigger_ai:
-        threading.Thread(
-            target=_dispatch_defects_background,
-            args=(req_id, [defect_id], reporter_name),
-            daemon=True,
-        ).start()
+        _AI_EXECUTOR.submit(_dispatch_defects_background, req_id, [defect_id], reporter_name)
     return get_requirement_detail(req_id)
 
 
@@ -1872,11 +2273,7 @@ def dispatch_open_defects_to_ai(req_id: str, *, actor_name: str) -> tuple[dict[s
             (defect_ids,),
         )
         conn.execute("UPDATE requirements SET status = 'in_dev', updated_at = now() WHERE id = %s", (req_id,))
-    threading.Thread(
-        target=_dispatch_defects_background,
-        args=(req_id, defect_ids, actor_name),
-        daemon=True,
-    ).start()
+    _AI_EXECUTOR.submit(_dispatch_defects_background, req_id, defect_ids, actor_name)
     return get_requirement_detail(req_id), len(defect_ids)
 
 
@@ -1940,12 +2337,16 @@ def qa_pass_and_open_main_mrs(req_id: str, *, actor_name: str, actor_role: str, 
     internal = str(settings.get("gitlab_internal_url") or "").rstrip("/")
     public = str(settings.get("gitlab_public_url") or "").rstrip("/")
 
+    active_cand = _sync_requirement_candidate(req_id)
+    cand_tag = f"C{active_cand['candidate_no']}" if active_cand else "最新组合"
     batch_items = []
     reviewer_mentions: list[tuple[str, str]] = []
     signoff_obj = {
         "actor_name": actor_name,
         "actor_role": actor_role,
         "comment": comment.strip(),
+        "candidate_id": str(active_cand["id"]) if active_cand else "",
+        "candidate_no": int(active_cand["candidate_no"]) if active_cand else None,
         "signed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
 
@@ -1979,6 +2380,7 @@ def qa_pass_and_open_main_mrs(req_id: str, *, actor_name: str, actor_role: str, 
                 f"### 🚀 正式发布申请（干净功能分支 → `{default_branch}`）\n\n"
                 f"- **需求单号**：`{req['code']}`\n"
                 f"- **需求标题**：{req['title']}\n"
+                f"- **锁定集成候选版本**：`{cand_tag}`（Commit `{str(sub.get('current_head_sha') or '')[:12]}`）\n"
                 f"- **干净源分支**：`{branch_name}`（绝不经过 `dev` 合入 `main`）\n"
                 f"- **代码负责人初审**：✅ `{(sub.get('owner_approval') or {}).get('actor_name') or '已通过'}`\n"
                 f"- **QA 整平台验收签收**：✅ `{actor_name}` ({comment.strip() or '整平台测试通过，无遗留缺陷'})\n\n"
@@ -2027,9 +2429,14 @@ def qa_pass_and_open_main_mrs(req_id: str, *, actor_name: str, actor_role: str, 
             (req_id,),
         )
         conn.execute(
-            "UPDATE requirements SET status = 'release_pending', qa_signoff = %s, updated_at = now() WHERE id = %s",
-            (Jsonb(signoff_obj), req_id),
+            "UPDATE requirements SET status = 'release_pending', qa_signoff = %s, qa_signed_candidate_id = %s, updated_at = now() WHERE id = %s",
+            (Jsonb(signoff_obj), str(active_cand["id"]) if active_cand else None, req_id),
         )
+        if active_cand:
+            conn.execute(
+                "UPDATE requirement_candidates SET qa_status = 'passed', qa_signoff = %s, updated_at = now() WHERE id = %s",
+                (Jsonb(signoff_obj), str(active_cand["id"])),
+            )
         conn.execute(
             "INSERT INTO release_batches (id, requirement_id, status, ordered_subtasks) VALUES (%s, %s, 'pending_approvals', %s)",
             (batch_id, req_id, Jsonb(batch_items)),
@@ -2063,6 +2470,7 @@ def maintainer_merge_main(
         row = conn.execute(
             """
             SELECT s.*, r.code AS req_code, r.title AS req_title, r.source_chat_id,
+                   r.active_candidate_id, r.qa_signed_candidate_id,
                    p.gitlab_project_id, p.label AS project_label, rev.config AS project_config
             FROM requirement_subtasks s
             JOIN requirements r ON r.id = s.requirement_id
@@ -2073,6 +2481,12 @@ def maintainer_merge_main(
             """,
             (subtask_id,),
         ).fetchone()
+        signed_cand = None
+        if row and row.get("qa_signed_candidate_id"):
+            signed_cand = conn.execute(
+                "SELECT * FROM requirement_candidates WHERE id = %s",
+                (str(row["qa_signed_candidate_id"]),),
+            ).fetchone()
     if not row:
         raise ValueError("子任务不存在")
     gpid = int(row["gitlab_project_id"])
@@ -2080,6 +2494,21 @@ def maintainer_merge_main(
         m_st, member = _gitlab_api("GET", f"/api/v4/projects/{gpid}/members/all/{gl_user['id']}", token=gl_token, use_bearer=True)
         if m_st != 200 or int((member or {}).get("access_level") or 0) < 40:
             raise PermissionError(f"您的 GitLab 账号 ({gl_user['username']}) 在该项目缺少 Maintainer (40+) 权限，不可合入 main")
+
+    # HARD CANDIDATE GATE: Prevent stale QA signoff from merging newly altered unverified code into main!
+    if row.get("active_candidate_id"):
+        if not row.get("qa_signed_candidate_id") or str(row["qa_signed_candidate_id"]) != str(row["active_candidate_id"]):
+            raise RuntimeError("检测到代码已产生新的集成候选版本，原 QA 验收签收已自动失效！请先重新验证新候选版本并由 QA 签收后再合入 main")
+        if signed_cand:
+            expected_sha = str((signed_cand.get("repo_shas") or {}).get(str(int(row["project_id"]))) or "")
+            enc_b = urllib.parse.quote(str(row["branch_name"]), safe="")
+            st_live, live_b = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/{enc_b}", token=gl_token, use_bearer=True)
+            live_sha = str((live_b.get("commit") or {}).get("id") or "") if st_live == 200 and isinstance(live_b, dict) else ""
+            if expected_sha and live_sha and live_sha != expected_sha:
+                raise RuntimeError(
+                    f"检测到分支 {row['branch_name']} 最新提交 ({live_sha[:8]}) 与 QA 签收的候选版本 C{signed_cand['candidate_no']} ({expected_sha[:8]}) 不一致！"
+                    f"为防止未测代码合入 main，已拦截本次合并，请先同步提交复测并重新完成 QA 签收。"
+                )
 
     mr_iid = row.get("main_mr_iid")
     if not mr_iid:
@@ -2294,6 +2723,10 @@ def get_requirement_detail(
             "SELECT * FROM release_batches WHERE requirement_id = %s ORDER BY created_at DESC LIMIT 3",
             (req_id,),
         ).fetchall()
+        candidates = conn.execute(
+            "SELECT * FROM requirement_candidates WHERE requirement_id = %s ORDER BY candidate_no DESC LIMIT 10",
+            (req_id,),
+        ).fetchall()
 
     settings = _load_settings()
     gl_public = str(settings.get("gitlab_public_url") or "").rstrip("/")
@@ -2379,6 +2812,12 @@ def get_requirement_detail(
     if role == "member" and total_subs > 0 and not enriched_subs:
         raise PermissionError("您当前登录的 GitLab 账号不是该需求涉及项目的成员，无权查看该需求")
 
+    cand_list = [dict(c) for c in candidates]
+    active_cid = str(req.get("active_candidate_id") or "")
+    signed_cid = str(req.get("qa_signed_candidate_id") or "")
+    active_cand = next((c for c in cand_list if str(c["id"]) == active_cid), cand_list[0] if cand_list else None)
+    signed_cand = next((c for c in cand_list if str(c["id"]) == signed_cid), None)
+
     return {
         "requirement": dict(req),
         "subtasks": enriched_subs,
@@ -2389,6 +2828,9 @@ def get_requirement_detail(
             "dev_merged": dev_merged_subs,
             "main_merged": main_merged_subs,
         },
+        "candidates": cand_list,
+        "active_candidate": active_cand,
+        "qa_signed_candidate": signed_cand,
         "defects": [dict(d) for d in defects],
         "release_batches": [dict(b) for b in batches],
         "require_contract_approval": bool(settings.get("require_contract_approval", False)),
@@ -2400,13 +2842,13 @@ def get_requirement_light_status(req_id: str) -> dict[str, Any]:
     """Ultra-fast (<15ms, zero GitLab calls) DB-only heartbeat fingerprint for zero-jitter polling."""
     with _db("console") as conn:
         req = conn.execute(
-            "SELECT id, code, status, updated_at, cross_repo_audit FROM requirements WHERE id = %s",
+            "SELECT id, code, status, updated_at, cross_repo_audit, active_candidate_id, qa_signed_candidate_id, contract_version FROM requirements WHERE id = %s",
             (req_id,),
         ).fetchone()
         if not req:
             raise ValueError("需求单不存在")
         subs = conn.execute(
-            "SELECT id, status, current_head_sha, iteration_count, dev_mr_iid, main_mr_iid, last_error, updated_at "
+            "SELECT id, status, current_head_sha, iteration_count, max_iterations, dev_mr_iid, main_mr_iid, last_failure_kind, last_error, updated_at "
             "FROM requirement_subtasks WHERE requirement_id = %s ORDER BY deploy_order ASC, project_id ASC",
             (req_id,),
         ).fetchall()
@@ -2419,17 +2861,20 @@ def get_requirement_light_status(req_id: str) -> dict[str, Any]:
     fp_obj = {
         "req_status": req["status"],
         "req_updated": str(req["updated_at"]),
+        "active_candidate_id": str(req.get("active_candidate_id") or ""),
+        "qa_signed_candidate_id": str(req.get("qa_signed_candidate_id") or ""),
+        "contract_version": int(req.get("contract_version") or 1),
         "audit_status": audit.get("status") or "",
         "audit_checked": audit.get("checked_at") or "",
         "subs": [
-            (str(s["id"]), s["status"], s["current_head_sha"], s["iteration_count"], s["dev_mr_iid"], s["main_mr_iid"], s["last_error"])
+            (str(s["id"]), s["status"], s["current_head_sha"], s["iteration_count"], s["max_iterations"], s["dev_mr_iid"], s["main_mr_iid"], s["last_failure_kind"], s["last_error"])
             for s in subs
         ],
         "defects": [(str(d["id"]), d["status"], d["triage_reason"]) for d in defects],
     }
     fingerprint = hashlib.sha256(json.dumps(fp_obj, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:24]
     has_working = (
-        any(s["status"] == "ai_working" for s in subs)
+        any(s["status"] in ("ai_working", "waiting_upstream") for s in subs)
         or any(d["status"] == "fixing" and "正在后台" in str(d.get("triage_reason") or "") for d in defects)
         or (audit.get("status") == "running")
         or (req["status"] == "planning")
@@ -2497,7 +2942,7 @@ def get_my_todos(*, role: str = "admin", gl_user: dict[str, Any] | None = None, 
         elif r["status"] in ("ready_for_test_deploy", "testing"):
             counts["testing"] += 1
             tag, priority = ("待部署测试环境" if r["status"] == "ready_for_test_deploy" else "整平台测试中"), (1 if role == "qa" else 3)
-        elif any(s["status"] == "ai_working" for s in vis_subs) or r["status"] == "planning":
+        elif any(s["status"] in ("ai_working", "waiting_upstream") for s in vis_subs) or r["status"] == "planning":
             counts["ai_working"] += 1
             tag, priority = "AI 执行中", 5
 
@@ -2672,7 +3117,8 @@ def _finalize_feishu_requirement_async(
         proj_map = {int(p["id"]): p for p in chosen_projects}
 
         plan = _plan_with_llm(title, description, chosen_projects, chosen_ids)
-        next_status = "contract_review" if require_approval else "in_dev"
+        pause_for_contract = require_approval or bool(plan.get("planning_failed"))
+        next_status = "contract_review" if pause_for_contract else "in_dev"
 
         subtask_ids: list[str] = []
         with _db("control") as conn:
@@ -2681,6 +3127,9 @@ def _finalize_feishu_requirement_async(
                 UPDATE requirements
                 SET status = %s,
                     api_contract = %s,
+                    acceptance_criteria = %s,
+                    assumptions = %s,
+                    contract_version = 1,
                     contract_approved_by = %s,
                     contract_approved_at = %s,
                     updated_at = now()
@@ -2689,8 +3138,10 @@ def _finalize_feishu_requirement_async(
                 (
                     next_status,
                     Jsonb(plan["api_contract"]),
-                    "" if require_approval else "auto-approved",
-                    None if require_approval else datetime.datetime.now(datetime.timezone.utc),
+                    Jsonb(plan.get("acceptance_criteria") or []),
+                    Jsonb(plan.get("assumptions") or []),
+                    "" if pause_for_contract else "auto-approved",
+                    None if pause_for_contract else datetime.datetime.now(datetime.timezone.utc),
                     req_id,
                 ),
             )
@@ -2711,7 +3162,7 @@ def _finalize_feishu_requirement_async(
                         (id, requirement_id, project_id, branch_name, base_main_sha,
                          current_head_sha, execution_owner, iteration_count, max_iterations,
                          subtask_spec, status, deploy_order)
-                    VALUES (%s, %s, %s, %s, %s, '', 'ai', 0, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, '', 'ai', 0, %s, %s, 'queued', %s)
                     ON CONFLICT (requirement_id, project_id) DO NOTHING
                     """,
                     (
@@ -2722,26 +3173,29 @@ def _finalize_feishu_requirement_async(
                         base_sha,
                         max_iters,
                         sub["spec"],
-                        "queued" if require_approval else "ai_working",
                         sub["deploy_order"],
                     ),
                 )
 
-        if require_approval:
+        if pause_for_contract:
             mentions: list[tuple[str, str]] = []
             for sub in plan["subtasks"]:
                 mentions.extend(_project_people_mentions(proj_map[sub["project_id"]].get("current_config") or {}, "owner"))
+            tip_line = (
+                "跨仓强契约生成暂时超时，已自动暂停避免盲写，请点击看板「🔁 重新生成强契约」重试。"
+                if plan.get("planning_failed")
+                else "请代码负责人打开 FDE「需求协同看板」核对并点击「确认接口契约并启动 AI 开发」。"
+            )
             _feishu_notify(
                 source_chat_id,
-                f"📜 [FDE {code}] 跨仓接口契约已生成，等待研发确认后开工！\n"
+                f"📜 [FDE {code}] 跨仓规划通知\n"
                 f"- 涉及仓库：{', '.join(proj_map[s['project_id']]['label'] for s in plan['subtasks'])}\n"
                 f"- 契约摘要：{(plan['api_contract'] or {}).get('summary') or title}\n"
-                f"请代码负责人打开 FDE「需求协同看板」核对并点击「确认接口契约并启动 AI 开发」。",
+                f"{tip_line}",
                 mentions=mentions,
             )
         else:
-            for sid in subtask_ids:
-                launch_subtask_ai_async(sid, trigger_type="initial", actor_name=reporter_name, feedback_text="")
+            _start_initial_subtasks_dag(req_id, reporter_name)
     except Exception as exc:
         with _db("control") as conn:
             conn.execute(
@@ -2837,11 +3291,16 @@ def create_requirement_from_feishu(
         )
 
     # Kick off full contract planning + subtask AI coding asynchronously so Feishu replies in ~2s!
-    threading.Thread(
-        target=_finalize_feishu_requirement_async,
-        args=(req_id, code, title, description, chosen_projects, reporter_name, chat_id),
-        daemon=True,
-    ).start()
+    _AI_EXECUTOR.submit(
+        _finalize_feishu_requirement_async,
+        req_id,
+        code,
+        title,
+        description,
+        chosen_projects,
+        reporter_name,
+        chat_id,
+    )
 
     return {
         "task_id": req_id,
@@ -3129,6 +3588,11 @@ def run_cross_repo_audit(
                 (Jsonb(audit_result), req_id),
             )
             conn.execute(
+                "UPDATE requirement_candidates SET audit_status = %s, updated_at = now() "
+                "WHERE id = (SELECT active_candidate_id FROM requirements WHERE id = %s)",
+                (final_status, req_id),
+            )
+            conn.execute(
                 "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(0,%s,%s,'v2.requirement.cross_repo_audit','ok',%s)",
                 (actor_name, int(subs[0]["project_id"]), Jsonb({"requirement_id": req_id, "status": final_status, "issue_count": len(issues), "auto_reworked": auto_reworked})),
             )
@@ -3163,7 +3627,7 @@ def maybe_trigger_cross_repo_audit_async(req_id: str) -> None:
             ).fetchall()
         if not req or len(subs) < 2:
             return
-        if any(s["status"] in ("queued", "ai_working", "failed", "cancelled") or not s.get("current_head_sha") for s in subs):
+        if any(s["status"] in ("queued", "waiting_upstream", "ai_working", "failed", "cancelled") or not s.get("current_head_sha") for s in subs):
             return
         current_shas = {str(s["project_id"]): str(s["current_head_sha"]) for s in subs}
         prev = req.get("cross_repo_audit") if isinstance(req.get("cross_repo_audit"), dict) else {}

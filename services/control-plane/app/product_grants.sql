@@ -40,5 +40,5 @@ GRANT USAGE ON SEQUENCE audit_logs_id_seq, external_action_events_id_seq TO fde_
 GRANT EXECUTE ON FUNCTION feishu_lock_binding(text) TO fde_publication;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON console_users, requirements, requirement_subtasks,
-    requirement_iterations, requirement_defects, release_batches TO fde_control, fde_product_console;
+    requirement_iterations, requirement_defects, release_batches, requirement_candidates TO fde_control, fde_product_console;
 GRANT USAGE ON SEQUENCE console_users_id_seq, requirement_iterations_id_seq TO fde_control, fde_product_console;

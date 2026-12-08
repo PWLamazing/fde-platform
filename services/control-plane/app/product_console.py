@@ -2378,6 +2378,18 @@ class QaPassRequest(BaseModel):
     comment: str = Field(default="", max_length=2000)
 
 
+class ReplanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    auto_start: bool = False
+
+
+class ExtendIterationsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    extra_rounds: int = Field(default=3, ge=1, le=10)
+    auto_retry: bool = True
+    comment: str = Field(default="", max_length=2000)
+
+
 def _require_live_gitlab_identity(request: Request) -> tuple[str, dict]:
     sess = _current_gitlab_session(request)
     if not sess:
@@ -2484,6 +2496,23 @@ def v2_get_requirement_detail(req_id: UUID, request: Request):
     return detail
 
 
+@router.post("/requirements/{req_id}/replan")
+def v2_replan_requirement(req_id: UUID, body: ReplanRequest, request: Request):
+    from . import requirement_engine
+    role = getattr(request.state, "console_role", "admin")
+    if role == "qa":
+        raise HTTPException(403, "测试人员账号不可重新规划研发接口契约")
+    actor = getattr(request.state, "console_user", None) or "admin"
+    try:
+        requirement_engine.replan_requirement(str(req_id), actor_name=str(actor), auto_start=body.auto_start)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from None
+    msg = "已重新生成跨仓强契约并按后端先行顺序启动 AI 开发" if body.auto_start else "已重新生成跨仓强契约、验收条件与默认假设，请核对后开工"
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": msg}
+
+
 @router.post("/requirements/{req_id}/approve-contract")
 def v2_approve_contract(req_id: UUID, body: ApproveContractRequest, request: Request):
     from . import requirement_engine
@@ -2492,7 +2521,7 @@ def v2_approve_contract(req_id: UUID, body: ApproveContractRequest, request: Req
         raise HTTPException(403, "测试人员账号不可确认研发接口契约，请由研发负责人或管理员确认")
     actor = getattr(request.state, "console_user", None) or "admin"
     try:
-        detail = requirement_engine.approve_contract_and_start(
+        requirement_engine.approve_contract_and_start(
             str(req_id),
             actor_name=str(actor),
             api_contract=body.api_contract,
@@ -2502,7 +2531,7 @@ def v2_approve_contract(req_id: UUID, body: ApproveContractRequest, request: Req
         raise HTTPException(422, str(exc)) from None
     except Exception as exc:
         raise HTTPException(500, f"确认契约启动失败: {exc}") from None
-    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "接口契约已锁定，AI 已启动各仓并发开发"}
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "接口契约已锁定，AI 已按依赖顺序启动开发"}
 
 
 @router.post("/requirements/{req_id}/subtasks/{subtask_id}/owner-approve-dev")
@@ -2510,7 +2539,7 @@ def v2_owner_approve_dev(req_id: UUID, subtask_id: UUID, body: SubtaskCommentReq
     from . import requirement_engine
     token, live_user = _require_live_gitlab_identity(request)
     try:
-        detail = requirement_engine.owner_approve_merge_dev(
+        requirement_engine.owner_approve_merge_dev(
             str(subtask_id), gl_token=token, gl_user=live_user, comment=body.comment
         )
     except PermissionError as exc:
@@ -2525,7 +2554,7 @@ def v2_owner_reject(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRequest,
     from . import requirement_engine
     token, live_user = _require_live_gitlab_identity(request)
     try:
-        detail = requirement_engine.owner_reject_rework(
+        requirement_engine.owner_reject_rework(
             str(subtask_id), gl_token=token, gl_user=live_user, comment=body.comment
         )
     except PermissionError as exc:
@@ -2545,7 +2574,7 @@ def v2_subtask_takeover(req_id: UUID, subtask_id: UUID, request: Request):
         raise HTTPException(403, "测试人员账号不可接管代码分支")
     actor = getattr(request.state, "console_user", None) or "developer"
     try:
-        detail = requirement_engine.takeover_subtask(str(subtask_id), actor_name=str(actor))
+        requirement_engine.takeover_subtask(str(subtask_id), actor_name=str(actor))
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
     return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已切换为人工接管模式（AI 已暂停），请本地修改并 push 到原分支"}
@@ -2559,7 +2588,7 @@ def v2_subtask_sync_human(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRe
         raise HTTPException(403, "测试人员账号不可同步代码分支")
     actor = getattr(request.state, "console_user", None) or "developer"
     try:
-        detail = requirement_engine.sync_human_commits(str(subtask_id), actor_name=str(actor), note=body.comment)
+        requirement_engine.sync_human_commits(str(subtask_id), actor_name=str(actor), note=body.comment)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
     return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已拉取人工最新提交并完成沙盒单测复验"}
@@ -2573,7 +2602,7 @@ def v2_subtask_handback_ai(req_id: UUID, subtask_id: UUID, body: SubtaskCommentR
         raise HTTPException(403, "测试人员账号不可交回 AI 代码分支")
     actor = getattr(request.state, "console_user", None) or "developer"
     try:
-        detail = requirement_engine.handback_to_ai(str(subtask_id), actor_name=str(actor), feedback_text=body.comment)
+        requirement_engine.handback_to_ai(str(subtask_id), actor_name=str(actor), feedback_text=body.comment)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
     return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已交回 AI，AI 将基于分支最新人工提交继续增量修改"}
@@ -2585,7 +2614,7 @@ def v2_subtask_retry_ai(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRequ
     actor = getattr(request.state, "console_user", None) or "admin"
     with requirement_engine._db("control") as conn:
         conn.execute(
-            "UPDATE requirement_subtasks SET execution_owner = 'ai', status = 'ai_working', last_error = '', updated_at = now() WHERE id = %s",
+            "UPDATE requirement_subtasks SET execution_owner = 'ai', status = 'ai_working', last_error = '', last_failure_kind = '', updated_at = now() WHERE id = %s",
             (str(subtask_id),),
         )
     requirement_engine.launch_subtask_ai_async(
@@ -2597,13 +2626,34 @@ def v2_subtask_retry_ai(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRequ
     return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已重新启动 AI 增量执行"}
 
 
+@router.post("/requirements/{req_id}/subtasks/{subtask_id}/extend-iterations")
+def v2_subtask_extend_iterations(req_id: UUID, subtask_id: UUID, body: ExtendIterationsRequest, request: Request):
+    from . import requirement_engine
+    role = getattr(request.state, "console_role", "admin")
+    if role == "qa":
+        raise HTTPException(403, "测试人员账号不可调整 AI 迭代轮次上限")
+    actor = getattr(request.state, "console_user", None) or "developer"
+    try:
+        requirement_engine.extend_subtask_iterations(
+            str(subtask_id),
+            actor_name=str(actor),
+            extra_rounds=body.extra_rounds,
+            auto_retry=body.auto_retry,
+            feedback_text=body.comment,
+        )
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from None
+    msg = f"已追加 {body.extra_rounds} 轮 AI 额度并重新启动执行" if body.auto_retry else f"已追加 {body.extra_rounds} 轮 AI 额度"
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": msg}
+
+
 @router.post("/requirements/{req_id}/deploy-test")
 def v2_deploy_test(req_id: UUID, body: DeployTestEnvRequest, request: Request):
     from . import requirement_engine
     actor = getattr(request.state, "console_user", None) or "qa"
     role = getattr(request.state, "console_role", "qa")
     try:
-        detail = requirement_engine.deploy_test_environment(
+        requirement_engine.deploy_test_environment(
             str(req_id),
             actor_name=str(actor),
             actor_role=str(role),
@@ -2669,7 +2719,6 @@ def v2_delete_defect(req_id: UUID, defect_id: UUID, request: Request):
 
 @router.post("/requirements/{req_id}/cross-repo-audit")
 def v2_trigger_cross_repo_audit(req_id: UUID, body: CrossRepoAuditRequest, request: Request):
-    import threading
     from . import requirement_engine
     role = getattr(request.state, "console_role", "admin")
     actor = getattr(request.state, "console_user", None) or "admin"
@@ -2705,7 +2754,7 @@ def v2_qa_pass(req_id: UUID, body: QaPassRequest, request: Request):
     actor = getattr(request.state, "console_user", None) or "qa"
     role = getattr(request.state, "console_role", "qa")
     try:
-        detail = requirement_engine.qa_pass_and_open_main_mrs(
+        requirement_engine.qa_pass_and_open_main_mrs(
             str(req_id), actor_name=str(actor), actor_role=str(role), comment=body.comment
         )
     except (ValueError, RuntimeError) as exc:
@@ -2718,7 +2767,7 @@ def v2_maintainer_merge_main(req_id: UUID, subtask_id: UUID, body: SubtaskCommen
     from . import requirement_engine
     token, live_user = _require_live_gitlab_identity(request)
     try:
-        detail = requirement_engine.maintainer_merge_main(
+        requirement_engine.maintainer_merge_main(
             str(subtask_id),
             gl_token=token,
             gl_user=live_user,
@@ -2737,7 +2786,7 @@ def v2_maintainer_reject_main(req_id: UUID, subtask_id: UUID, body: SubtaskComme
     from . import requirement_engine
     token, live_user = _require_live_gitlab_identity(request)
     try:
-        detail = requirement_engine.maintainer_reject_main(
+        requirement_engine.maintainer_reject_main(
             str(subtask_id), gl_token=token, gl_user=live_user, comment=body.comment
         )
     except PermissionError as exc:

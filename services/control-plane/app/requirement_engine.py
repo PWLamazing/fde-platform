@@ -22,6 +22,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -1225,6 +1226,17 @@ def approve_contract_and_start(
     return {"id": req_id}
 
 
+def _sandbox_runtime_info() -> dict[str, Any]:
+    """Report actual binaries available inside the isolated sandbox so AI never invokes missing tools like node."""
+    bins = {name: bool(shutil.which(name)) for name in ("python3", "node", "npm", "go")}
+    note = (
+        "当前沙盒仅含 Python3 标准库环境（无 node/npm/浏览器），前端测试严禁调用 subprocess(['node', ...])，请纯用 Python 标准库（unittest / html.parser / re / pathlib）校验 HTML/JS/CSS。"
+        if not bins["node"]
+        else "请仅使用 available_tools 中为 true 的命令编写测试。"
+    )
+    return {"available_tools": bins, "note": note}
+
+
 def _run_isolated_tests(files: dict[str, str], command: list[str], *, timeout_seconds: int = 45) -> tuple[bool, str]:
     """Execute project unit tests in a clean /tmp directory with zero secret env vars."""
     if not command:
@@ -1468,6 +1480,7 @@ def run_subtask_ai_round(
 
             # 3. Call LLM (streaming SSE, with 1 automatic self-heal retry if unit tests fail)
             last_test_error = ""
+            sandbox_rt = _sandbox_runtime_info()
             final_patch = None
             final_merged_files = None
             test_passed = False
@@ -1490,7 +1503,7 @@ def run_subtask_ai_round(
                     "兄弟仓已落地的真实代码快照（peer_repos_implemented_snapshot，如有）、跨仓对账问题（如有）和当前最新代码生成精准代码补丁。\n"
                     "【强制要求】\n"
                     "1. 若 `peer_repos_implemented_snapshot` 中已有上游/兄弟仓的真实实现，必须与其路由路径、字段名、类型、校验上下限、最大长度、错误码和字段顺序保持 100% 一致，绝不自行另起口径。\n"
-                    "2. 必须覆盖 `api_contract.boundary_cases` 中的边界校验，并在 `tests/test_auto_*.py` 中编写对应断言验证。\n"
+                    "2. 必须覆盖 `api_contract.boundary_cases` 中的边界校验，并在 `tests/test_auto_*.py` 中编写对应断言验证；严禁在测试中调用 `sandbox_runtime` 中未安装的工具（如无 node 时禁止用 subprocess 调 node，须纯用 Python 标准库校验）。\n"
                     "3. 只能修改或新增 `scope`（allowed_paths）允许范围内的文件，严禁触碰范围外文件；只输出需要修改或新增的文件，未改动的文件不要输出。\n"
                     "4. 严禁修改主干 `main` 原有的基础测试文件（`immutable_main_tests`）；若需新增回归测试，文件名必须严格匹配 `tests/test_auto_<小写字母数字下划线>.py`（例如 `tests/test_auto_req_r"
                     + str(round_no)
@@ -1515,6 +1528,7 @@ def run_subtask_ai_round(
                     "feedback_from_human": feedback_text,
                     "base_sha": live_head_sha,
                     "scope": allowed_paths,
+                    "sandbox_runtime": sandbox_rt,
                     "immutable_main_tests": sorted(main_test_paths),
                     "existing_branch_auto_tests": auto_test_paths,
                     "existing_branch_auto_tests_ast_summary": auto_test_skeletons,
@@ -1691,12 +1705,15 @@ def run_subtask_ai_round(
 
         except Exception as exc:
             fkind = _classify_failure_kind(exc)
-            raw_err = str(exc)[:1500]
+            raw_err = str(exc)[:1000]
+            prior_test_note = ""
+            if "last_test_error" in locals() and last_test_error:
+                prior_test_note = f"\n\n【首轮沙盒单测报错（触发自愈重跑的真因）】\n{str(last_test_error)[:700]}"
             err_msg = (
-                f"⚡ [环境/模型瞬态故障 · 未扣除 AI 迭代额度] {raw_err}"
+                f"⚡ [环境/模型瞬态故障 · 未扣除 AI 迭代额度] {raw_err}{prior_test_note}"
                 if fkind == "infra"
-                else raw_err
-            )
+                else f"{raw_err}{prior_test_note}"
+            )[:1800]
             with _db("control") as conn:
                 conn.execute(
                     "UPDATE requirement_subtasks SET status = 'failed', last_failure_kind = %s, last_error = %s, updated_at = now() WHERE id = %s",

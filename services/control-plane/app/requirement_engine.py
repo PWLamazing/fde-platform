@@ -2088,7 +2088,7 @@ def deploy_test_environment(req_id: str, *, actor_name: str, actor_role: str, je
         f"- 若测出问题请在需求看板提交测试 Bug（AI 自动判责修复）；验收无误请点击「✅ 测试通过，申请合入 main」。",
         mentions=_qa_mentions(),
     )
-    return get_requirement_detail(req_id)
+    return {"id": req_id}
 
 
 def _triage_bug_subtasks(req: dict[str, Any], subs: list[dict[str, Any]], bug_title: str, bug_desc: str, explicit_subtask_ids: list[str] | None) -> tuple[list[str], str]:
@@ -2619,7 +2619,7 @@ def maintainer_reject_main(subtask_id: str, *, gl_token: str, gl_user: dict[str,
         actor_name=str(gl_user["username"]),
         feedback_text=comment.strip(),
     )
-    return get_requirement_detail(req_id)
+    return {"id": req_id}
 
 
 def _user_accessible_project_ids(gl_user: dict[str, Any] | None, gl_token: str | None) -> set[int] | None:

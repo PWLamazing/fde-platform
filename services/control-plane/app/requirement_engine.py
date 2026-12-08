@@ -324,6 +324,36 @@ def _call_llm_json(
     stream: bool = True,
     max_stream_bytes: int = 524288,
 ) -> dict[str, Any]:
+    """Call OpenAI-compatible LLM with SSE streaming, 120s per-chunk guard, and 1 auto-retry on transient infra blips."""
+    attempts = 2 if float(timeout) >= 30.0 else 1
+    last_exc: Exception | None = None
+    for idx in range(attempts):
+        try:
+            return _call_llm_json_once(
+                system_prompt,
+                user_prompt,
+                timeout=timeout,
+                stream=stream,
+                max_stream_bytes=max_stream_bytes,
+            )
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < attempts and _classify_failure_kind(exc) == "infra":
+                time.sleep(3.0)
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def _call_llm_json_once(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    timeout: float = 180.0,
+    stream: bool = True,
+    max_stream_bytes: int = 524288,
+) -> dict[str, Any]:
     settings = _load_settings()
     base_url = str(settings.get("model_base_url") or "").strip().rstrip("/")
     model_name = str(settings.get("model_name") or "").strip()
@@ -349,8 +379,8 @@ def _call_llm_json(
         headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    # Four guards: TTFT/chunk socket timeout (30-45s), max streamed bytes (256KB), wall-clock cap (timeout)
-    per_read_timeout = min(45.0, max(10.0, float(timeout))) if stream else float(timeout)
+    # Four guards: TTFT/chunk socket timeout (up to 120s for slow reasoning models), content/reasoning 512KB caps, wall-clock cap
+    per_read_timeout = min(120.0, max(15.0, float(timeout))) if stream else float(timeout)
     deadline = time.monotonic() + float(timeout)
     with opener.open(req, timeout=per_read_timeout) as resp:
         ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -1480,7 +1510,7 @@ def run_subtask_ai_round(
                     usr_payload["cross_repo_audit_issues"] = active_audit_issues
                 if last_test_error:
                     usr_payload["previous_test_failure_to_fix"] = last_test_error
-                llm_obj = _call_llm_json(sys_prompt, json.dumps(usr_payload, ensure_ascii=False), timeout=240.0, stream=True)
+                llm_obj = _call_llm_json(sys_prompt, json.dumps(usr_payload, ensure_ascii=False), timeout=270.0, stream=True)
                 clean_files = []
                 for f_item in (llm_obj.get("files") or []):
                     if isinstance(f_item, dict) and isinstance(f_item.get("path"), str) and isinstance(f_item.get("content"), str):

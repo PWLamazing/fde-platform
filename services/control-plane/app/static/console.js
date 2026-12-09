@@ -2716,7 +2716,7 @@ function renderRequirementDetail(detail) {
     const u = String(j.preview_url || '').trim();
     if (u && !previewUrls.includes(u)) previewUrls.push(u);
   }
-  for (const s of subtasks) {
+  for (const s of subs) {
     const u = String(s.test_preview_url || '').trim();
     if (u && !previewUrls.includes(u)) previewUrls.push(u);
   }

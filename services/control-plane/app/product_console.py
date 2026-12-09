@@ -672,6 +672,25 @@ def product_toggle_project(project_id: int, body: ProjectToggleRequest):
     }
 
 
+class ProjectResetDevRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(default="管理员通过项目管理一键重置 dev 对齐 main 基线", max_length=240)
+
+
+@router.post("/projects/{project_id}/reset-dev")
+def product_reset_project_dev(project_id: int, body: ProjectResetDevRequest, request: Request):
+    """Admin-only maintenance action: reset a project's `dev` branch back to its protected default branch (`main`)."""
+    from . import requirement_engine
+    actor = getattr(request.state, "console_user", None) or "admin"
+    try:
+        res = requirement_engine.reset_project_dev_to_main(project_id, actor_name=str(actor), reason=body.reason)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {**res, "message": f"项目「{res['project_label']}」的 dev 分支已重置对齐 main ({res['main_sha'][:8]})"}
+
+
 @router.put("/projects/{project_id}")
 def product_update_project(project_id: int, body: ProjectBoundaryUpdateRequest):
     """Update an already-registered project's allowed paths, test command, branch, label, or test image."""
@@ -2568,6 +2587,26 @@ def v2_owner_approve_dev(req_id: UUID, subtask_id: UUID, body: SubtaskCommentReq
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
     return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "初审通过并已合入 dev 联调分支（源分支已保留）"}
+
+
+@router.post("/requirements/{req_id}/subtasks/{subtask_id}/resolve-dev-conflict")
+def v2_resolve_dev_conflict(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRequest, request: Request):
+    from . import requirement_engine
+    token, live_user = _require_live_gitlab_identity(request)
+    try:
+        res = requirement_engine.ai_resolve_dev_conflict_cleanly(
+            str(subtask_id), gl_token=token, gl_user=live_user, comment=body.comment
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from None
+    sha_short = str(res.get("dev_merge_sha") or "")[:8]
+    return {
+        "ok": True,
+        "detail": _scoped_detail(str(req_id), request),
+        "message": f"AI 已在 dev 侧完成无污染三方融合并跑通沙盒单测（提交 {sha_short or 'ok'}，源分支保持 100% 干净）",
+    }
 
 
 @router.post("/requirements/{req_id}/subtasks/{subtask_id}/owner-reject")

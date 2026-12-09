@@ -1384,7 +1384,10 @@ function renderRegisteredProjectsGrid() {
         </div>
       </div>
       <div style="display:flex;gap:8px;justify-content:space-between;align-items:center;border-top:1px solid var(--border-card);padding-top:10px;flex-wrap:wrap;">
-        <button type="button" class="btn ${isEnabled ? 'btn-ghost' : 'btn-primary'} btn-sm" data-toggle-project="${esc(p.id)}" data-next-enabled="${isEnabled ? '0' : '1'}">${isEnabled ? '停用项目' : '✓ 启用收单'}</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn ${isEnabled ? 'btn-ghost' : 'btn-primary'} btn-sm" data-toggle-project="${esc(p.id)}" data-next-enabled="${isEnabled ? '0' : '1'}">${isEnabled ? '停用项目' : '✓ 启用收单'}</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-reset-dev="${esc(p.id)}" title="将测试联调分支 dev 重置对齐为受保护默认分支（清理废弃试验提交）">重置 dev</button>
+        </div>
         <div style="display:flex;gap:8px;">
           <button type="button" class="btn btn-outline btn-sm" data-edit-project="${esc(p.id)}">编辑边界与命令</button>
           <button type="button" class="btn ${isActive ? 'btn-primary' : 'btn-secondary'} btn-sm" data-select-project="${esc(p.id)}">${isActive ? '正在配置模块' : '管理模块分工'}</button>
@@ -1392,7 +1395,7 @@ function renderRegisteredProjectsGrid() {
       </div>
     `;
     card.addEventListener('click', ev => {
-      if (ev.target.closest('[data-edit-project]') || ev.target.closest('[data-toggle-project]')) return;
+      if (ev.target.closest('[data-edit-project]') || ev.target.closest('[data-toggle-project]') || ev.target.closest('[data-reset-dev]')) return;
       const sel = $('matrix-project-select');
       if (sel) {
         sel.value = String(p.id);
@@ -1428,6 +1431,27 @@ function renderRegisteredProjectsGrid() {
       editBtn.addEventListener('click', ev => {
         ev.stopPropagation();
         openEditProjectModal(p);
+      });
+    }
+    const resetDevBtn = card.querySelector('[data-reset-dev]');
+    if (resetDevBtn) {
+      resetDevBtn.addEventListener('click', async ev => {
+        ev.stopPropagation();
+        const defBr = p.default_branch || cfg.default_branch || 'main';
+        if (!window.confirm(`确认将「${p.label}」的测试联调分支 dev 重置对齐为 ${defBr} 吗？\n\n这会清除 dev 上尚未合入 ${defBr} 的历史试验提交（不会影响各需求自己的干净功能分支）。`)) return;
+        resetDevBtn.disabled = true;
+        resetDevBtn.textContent = '重置中...';
+        try {
+          const res = await apiPost(`/api/product/projects/${encodeURIComponent(p.id)}/reset-dev`, {
+            reason: `管理员手动重置 ${p.label} 的 dev 分支对齐 ${defBr}`,
+          });
+          showToast(res.message || 'dev 分支已重置对齐主干');
+        } catch (err) {
+          showToast('重置 dev 失败: ' + err.message, true);
+        } finally {
+          resetDevBtn.disabled = false;
+          resetDevBtn.textContent = '重置 dev';
+        }
       });
     }
     wrap.appendChild(card);
@@ -2576,6 +2600,25 @@ function renderRequirementDetail(detail) {
         <div><strong>⚠️ 本轮改动了前期自动测试断言</strong> — AI 在本轮修改了分支内已有的 <code>tests/</code> 自动测试文件，请代码负责人重点核对下方测试 Diff，确认是合理更新业务断言而非放宽测试标准。</div>
       </div>` : '';
 
+    const devConf = activeSub.dev_conflict && activeSub.dev_conflict.has_conflicts ? activeSub.dev_conflict : null;
+    const devConflictHtml = (devConf && !state.isQa) ? `
+      <div class="v2-alert-banner err" style="align-items:flex-start;flex-direction:column;gap:8px;">
+        <div>
+          <strong>⚠️ 与共享联调分支 <code>dev</code> 存在代码冲突（MR !${esc(devConf.mr_iid)}）</strong>
+          <div class="card-sub" style="margin-top:4px;color:#7f1d1d;">
+            冲突文件：${(devConf.conflicting_files || []).map(f => `<code class="mono" style="background:#fee2e2;padding:1px 5px;border-radius:4px;margin-right:4px;">${esc(f)}</code>`).join('') || '待确认'}
+            ${(devConf.dev_commits || []).length ? `<br>dev 上未上线提交：${devConf.dev_commits.slice(0, 3).map(c => `<code class="mono">${esc(c)}</code>`).join(' · ')}` : ''}
+          </div>
+          <div class="card-sub" style="margin-top:4px;color:#991b1b;">
+            🛑 <strong>切勿在 GitLab 把 <code>dev</code> 反向合并回当前分支</strong>（否则会把未验收需求污染进 <code>main</code>）。请点击下方按钮让 AI 仅在 <code>dev</code> 侧完成三方融合并跑通沙盒单测，当前功能分支保持 100% 干净。
+          </div>
+        </div>
+        ${(perms.can_owner_review || !state.gitlabOAuth?.connected) ? `
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="btn-v2-resolve-dev-conflict" type="button" class="btn btn-primary btn-sm">🤖 AI 在 dev 侧无污染融合（保持源分支干净）</button>
+          </div>` : ''}
+      </div>` : '';
+
     // Takeover CLI guide when human takeover is active
     const takeoverGuide = activeSub.execution_owner === 'human' ? `
       <div class="v2-panel" style="background:#f8faff;border-color:#d6e4ff;">
@@ -2683,6 +2726,7 @@ function renderRequirementDetail(detail) {
       ${waitingUpHtml}
       ${workingHtml}
       ${testModHtml}
+      ${devConflictHtml}
       ${driftHtml}
       ${errHtml}
       ${takeoverGuide}
@@ -2997,6 +3041,19 @@ function renderRequirementDetail(detail) {
           loadRequirements(true);
         } catch (err) { showToast(err.message, true); }
       });
+    }
+    if ($('btn-v2-resolve-dev-conflict')) {
+      $('btn-v2-resolve-dev-conflict').onclick = () => {
+        if (!window.confirm(`确认让 AI 仅在 dev 分支侧执行无污染三方融合并运行隔离沙盒单测吗？\n\n源分支 ${activeSub.branch_name} 将保持 100% 干净不动。`)) return;
+        withBtnLoading($('btn-v2-resolve-dev-conflict'), '⏳ AI 正在 dev 侧三方融合并跑单测...', async () => {
+          try {
+            const res = await apiPost(`${subPrefix}/resolve-dev-conflict`, { comment: getComment() });
+            showToast(res.message);
+            renderRequirementDetail(res.detail);
+            loadRequirements(true);
+          } catch (err) { showToast(err.message, true); }
+        });
+      };
     }
     if ($('btn-v2-owner-reject')) {
       $('btn-v2-owner-reject').onclick = () => {

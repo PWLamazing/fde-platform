@@ -2053,16 +2053,73 @@ def owner_reject_rework(subtask_id: str, *, gl_token: str, gl_user: dict[str, An
     return {"id": str(row["requirement_id"])}
 
 
+def _inspect_dev_conflict(
+    gpid: int,
+    default_branch: str,
+    branch_name: str,
+    mr_iid: int,
+    *,
+    token: str | None = None,
+    use_bearer: bool = False,
+    mr_obj: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Detect dev MR merge conflicts and pinpoint exact overlapping files & unmerged dev commits."""
+    mr = mr_obj
+    if mr is None:
+        st_mr, data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}", token=token, use_bearer=use_bearer)
+        if st_mr != 200 or not isinstance(data, dict):
+            return None
+        mr = data
+    if mr.get("state") != "opened":
+        return None
+    if mr.get("has_conflicts") is not True and mr.get("detailed_merge_status") != "conflict":
+        return None
+
+    enc_main = urllib.parse.quote(default_branch, safe="")
+    enc_branch = urllib.parse.quote(branch_name, safe="")
+    dev_paths: set[str] = set()
+    dev_commits: list[str] = []
+    st_d, cmp_d = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/compare?from={enc_main}&to=dev", token=token, use_bearer=use_bearer)
+    if st_d == 200 and isinstance(cmp_d, dict):
+        for d in (cmp_d.get("diffs") or []):
+            p = str(d.get("new_path") or d.get("old_path") or "")
+            if p:
+                dev_paths.add(p)
+        for c in (cmp_d.get("commits") or [])[-5:]:
+            title = str(c.get("title") or "").strip()
+            sha = str(c.get("short_id") or c.get("id") or "")[:8]
+            if title:
+                dev_commits.append(f"{sha} {title}".strip())
+
+    br_paths: set[str] = set()
+    st_b, cmp_b = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/compare?from={enc_main}&to={enc_branch}", token=token, use_bearer=use_bearer)
+    if st_b == 200 and isinstance(cmp_b, dict):
+        for d in (cmp_b.get("diffs") or []):
+            p = str(d.get("new_path") or d.get("old_path") or "")
+            if p:
+                br_paths.add(p)
+
+    overlapping = sorted(dev_paths & br_paths) or sorted(br_paths)[:6]
+    return {
+        "has_conflicts": True,
+        "mr_iid": int(mr_iid),
+        "conflicting_files": overlapping,
+        "dev_commits": list(reversed(dev_commits)),
+    }
+
+
 def owner_approve_merge_dev(subtask_id: str, *, gl_token: str, gl_user: dict[str, Any], comment: str = "") -> dict[str, Any]:
     """Code Owner approves and merges `fde/req-... -> dev` keeping source branch intact."""
     with _db("console") as conn:
         row = conn.execute(
             """
             SELECT s.*, r.code AS req_code, r.title AS req_title, r.source_chat_id,
-                   p.gitlab_project_id, p.label AS project_label
+                   p.gitlab_project_id, p.label AS project_label, rev.config AS project_config
             FROM requirement_subtasks s
             JOIN requirements r ON r.id = s.requirement_id
             JOIN projects p ON p.id = s.project_id
+            LEFT JOIN project_config_heads h ON h.project_id = p.id
+            LEFT JOIN project_config_revisions rev ON rev.project_id = p.id AND rev.version = h.version
             WHERE s.id = %s
             """,
             (subtask_id,),
@@ -2070,6 +2127,8 @@ def owner_approve_merge_dev(subtask_id: str, *, gl_token: str, gl_user: dict[str
     if not row:
         raise ValueError("子任务不存在")
     gpid = int(row["gitlab_project_id"])
+    cfg = row.get("project_config") or {}
+    default_branch = str(cfg.get("default_branch") or "main")
     if not gl_user.get("is_admin"):
         m_st, member = _gitlab_api("GET", f"/api/v4/projects/{gpid}/members/all/{gl_user['id']}", token=gl_token, use_bearer=True)
         if m_st != 200 or int((member or {}).get("access_level") or 0) < 30:
@@ -2090,6 +2149,18 @@ def owner_approve_merge_dev(subtask_id: str, *, gl_token: str, gl_user: dict[str
     if st_mr != 200 or not isinstance(mr, dict):
         raise RuntimeError(f"读取 dev 联调 MR !{mr_iid} 失败 (HTTP {st_mr})")
     if mr.get("state") == "opened":
+        conflict = _inspect_dev_conflict(
+            gpid, default_branch, str(row["branch_name"]), int(mr_iid),
+            token=gl_token, use_bearer=True, mr_obj=mr,
+        )
+        if conflict:
+            cfiles = "、".join(conflict.get("conflicting_files") or []) or "未知文件"
+            ccommits = "；".join((conflict.get("dev_commits") or [])[:2])
+            commit_hint = f"；dev 上存在未上线提交：{ccommits}" if ccommits else ""
+            raise RuntimeError(
+                f"与测试联调分支 dev 存在代码冲突（冲突文件：{cfiles}{commit_hint}）。"
+                f"切勿在 GitLab 把 dev 反向合并回当前分支！请直接点击看板「🤖 AI 在 dev 侧无污染融合」按钮，在保持源分支 100% 干净的前提下完成联调融合。"
+            )
         title = str(mr.get("title") or "")
         if mr.get("draft") or re.match(r"^(Draft|WIP):\s*", title, re.I):
             clean = re.sub(r"^(Draft|WIP):\s*", "", title, flags=re.I).strip()
@@ -2108,7 +2179,7 @@ def owner_approve_merge_dev(subtask_id: str, *, gl_token: str, gl_user: dict[str
         )
         if m_st not in (200, 201):
             msg = m_resp.get("message") if isinstance(m_resp, dict) else str(m_resp)
-            raise RuntimeError(f"合入 dev 失败 (HTTP {m_st})：{msg}（请确认 GitLab 仓库的 dev 分支已允许 Developers 合并且无冲突）")
+            raise RuntimeError(f"合入 dev 失败 (HTTP {m_st})：{msg}（若为代码冲突请使用「AI 在 dev 侧无污染融合」按钮）")
     elif mr.get("state") != "merged":
         raise RuntimeError(f"MR !{mr_iid} 状态为 {mr.get('state')}，无法合入")
 
@@ -2146,6 +2217,318 @@ def owner_approve_merge_dev(subtask_id: str, *, gl_token: str, gl_user: dict[str
             mentions=_qa_mentions(),
         )
     return {"id": req_id}
+
+
+def ai_resolve_dev_conflict_cleanly(
+    subtask_id: str,
+    *,
+    gl_token: str,
+    gl_user: dict[str, Any],
+    comment: str = "",
+) -> dict[str, Any]:
+    """Perform a clean forward-only 3-way AI merge onto `dev` WITHOUT ever modifying the clean `fde/req-*` source branch."""
+    with _db("console") as conn:
+        row = conn.execute(
+            """
+            SELECT s.*, r.code AS req_code, r.title AS req_title, r.source_chat_id,
+                   p.gitlab_project_id, p.label AS project_label, p.path AS project_path,
+                   rev.config AS project_config
+            FROM requirement_subtasks s
+            JOIN requirements r ON r.id = s.requirement_id
+            JOIN projects p ON p.id = s.project_id
+            LEFT JOIN project_config_heads h ON h.project_id = p.id
+            LEFT JOIN project_config_revisions rev ON rev.project_id = p.id AND rev.version = h.version
+            WHERE s.id = %s
+            """,
+            (subtask_id,),
+        ).fetchone()
+    if not row:
+        raise ValueError("子任务不存在")
+    gpid = int(row["gitlab_project_id"])
+    cfg = row.get("project_config") or {}
+    default_branch = str(cfg.get("default_branch") or "main")
+    branch_name = str(row["branch_name"])
+    test_command = list(cfg.get("command") or cfg.get("test_command") or [])
+
+    if not gl_user.get("is_admin"):
+        m_st, member = _gitlab_api("GET", f"/api/v4/projects/{gpid}/members/all/{gl_user['id']}", token=gl_token, use_bearer=True)
+        if m_st != 200 or int((member or {}).get("access_level") or 0) < 30:
+            raise PermissionError(f"您的 GitLab 账号 ({gl_user['username']}) 在该项目缺少 Developer (30+) 权限")
+
+    # Verify source branch head matches verified SHA
+    enc_b = urllib.parse.quote(branch_name, safe="")
+    st_b, b_data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/{enc_b}", token=gl_token, use_bearer=True)
+    if st_b == 200 and isinstance(b_data, dict):
+        live_sha = str((b_data.get("commit") or {}).get("id") or "")
+        if live_sha and row.get("last_verified_sha") and live_sha != row["last_verified_sha"]:
+            raise RuntimeError("检测到源分支有尚未复测的新提交，请先点击「同步提交并重跑沙盒测试」后再融合")
+
+    pub_token = str((_load_broker_tokens().get(gpid) or {}).get("publication_token") or "")
+    read_tok = pub_token or None
+    main_files = _gitlab_repo_files(gpid, default_branch, token=read_tok)
+    dev_files = _gitlab_repo_files(gpid, "dev", token=read_tok)
+    branch_files = _gitlab_repo_files(gpid, branch_name, token=read_tok)
+    if not dev_files or not branch_files:
+        raise RuntimeError("无法读取 GitLab 的 dev 或功能分支完整代码，请稍后重试")
+
+    dev_changed = {p for p in (set(main_files) | set(dev_files)) if dev_files.get(p) != main_files.get(p)}
+    branch_changed = {p for p in (set(main_files) | set(branch_files)) if branch_files.get(p) != main_files.get(p)}
+    overlapping = sorted(dev_changed & branch_changed)
+    non_overlapping = sorted(branch_changed - dev_changed)
+
+    base_merged = dict(dev_files)
+    for p in non_overlapping:
+        if p in branch_files:
+            base_merged[p] = branch_files[p]
+        else:
+            base_merged.pop(p, None)
+
+    merge_summary = f"正向合入 {len(non_overlapping)} 个无冲突文件"
+    merged_dev_files = dict(base_merged)
+    last_test_err = ""
+    passed = False
+
+    if not overlapping:
+        ok, test_out = _run_isolated_tests(merged_dev_files, test_command)
+        passed, last_test_err = ok, test_out
+    else:
+        sys_prompt = (
+            "你是资深 Git 三方合并专家。现在需要将一个干净功能分支的改动【正向融合到共享联调分支 dev】。\n"
+            "严格要求：\n"
+            "1. 你会收到每个冲突文件的三个版本：`base_main`（共同基线）、`dev_current`（已包含其他并行联调需求的 dev 代码）、`incoming_feature`（本次需融合的新需求代码）。\n"
+            "2. **必须同时完整保留 `dev_current` 中已有的并行需求改动 AND `incoming_feature` 的全部新需求改动**，严禁丢弃任何一方的功能、字段或校验。\n"
+            "3. 不能遗留任何 `<<<<<<<` / `=======` / `>>>>>>>` 冲突标记；保持代码语法完整并能通过全部单元测试。\n"
+            "4. 仅输出冲突文件列表的最终完整内容，严格返回 JSON：\n"
+            '{"summary": "一句话说明如何融合两端改动", "merged_files": [{"path": "form.js", "content": "完整合并后文件内容"}]}'
+        )
+        for attempt in range(2):
+            conflict_payload = [
+                {
+                    "path": p,
+                    "base_main": main_files.get(p, ""),
+                    "dev_current": dev_files.get(p, ""),
+                    "incoming_feature": branch_files.get(p, ""),
+                }
+                for p in overlapping
+            ]
+            usr_obj: dict[str, Any] = {
+                "requirement_code": row["req_code"],
+                "requirement_title": row["req_title"],
+                "subtask_spec": row.get("subtask_spec") or "",
+                "non_overlapping_applied": non_overlapping,
+                "conflicting_files": conflict_payload,
+            }
+            if last_test_err:
+                usr_obj["previous_attempt_test_error"] = last_test_err[:2500]
+                usr_obj["fix_instruction"] = "上一轮融合后的代码在隔离沙盒中运行单元测试失败，请结合报错修复融合代码，确保两端功能与所有测试均通过。"
+            res = _call_llm_json(sys_prompt, json.dumps(usr_obj, ensure_ascii=False), timeout=180.0, stream=True)
+            cand_files = dict(base_merged)
+            returned = res.get("merged_files") or []
+            applied_paths: list[str] = []
+            for item in returned:
+                if not isinstance(item, dict):
+                    continue
+                fp = str(item.get("path") or "").strip()
+                content = item.get("content")
+                if fp in overlapping and isinstance(content, str):
+                    if any(mk in content for mk in ("<<<<<<<", "=======", ">>>>>>>")):
+                        raise RuntimeError(f"AI 融合结果中残留冲突标记：{fp}")
+                    cand_files[fp] = content
+                    applied_paths.append(fp)
+            if set(applied_paths) != set(overlapping):
+                missing = sorted(set(overlapping) - set(applied_paths))
+                last_test_err = f"缺少冲突文件的融合输出：{', '.join(missing)}"
+                continue
+            ok, test_out = _run_isolated_tests(cand_files, test_command)
+            if ok:
+                merged_dev_files = cand_files
+                merge_summary = str(res.get("summary") or f"AI 完成 {', '.join(overlapping)} 三方无污染融合并通过沙盒单测")
+                passed = True
+                last_test_err = test_out
+                break
+            last_test_err = test_out
+
+    if not passed:
+        raise RuntimeError(
+            f"AI 在 dev 侧三方融合后沙盒单测未通过，已中止写入 dev（源分支 {branch_name} 保持干净未动）：{last_test_err[:420]}"
+        )
+
+    # Compute exact GitLab commit actions relative to current `dev`
+    actions: list[dict[str, Any]] = []
+    for p in sorted(set(dev_files) | set(merged_dev_files)):
+        old_v = dev_files.get(p)
+        new_v = merged_dev_files.get(p)
+        if old_v == new_v:
+            continue
+        if new_v is None:
+            actions.append({"action": "delete", "file_path": p})
+        elif old_v is None:
+            actions.append({"action": "create", "file_path": p, "content": new_v})
+        else:
+            actions.append({"action": "update", "file_path": p, "content": new_v})
+
+    new_dev_sha = ""
+    if actions:
+        commit_msg = (
+            f"merge(dev): clean 3-way integration of {row['req_code']} ({branch_name})\n\n"
+            f"Approved-By: @{gl_user['username']}\n"
+            f"Summary: {merge_summary}\n"
+            f"Note: Source branch {branch_name} kept 100% clean from main."
+        )
+        c_payload = {
+            "branch": "dev",
+            "commit_message": commit_msg,
+            "author_name": str(gl_user.get("name") or gl_user.get("username") or "fde-owner"),
+            "author_email": str(gl_user.get("email") or f"{gl_user.get('username') or 'fde'}@fde.local"),
+            "actions": actions,
+        }
+        c_st, c_resp = _gitlab_api(
+            "POST", f"/api/v4/projects/{gpid}/repository/commits",
+            token=gl_token, use_bearer=True, payload=c_payload,
+        )
+        if c_st not in (200, 201) and pub_token:
+            c_st, c_resp = _gitlab_api(
+                "POST", f"/api/v4/projects/{gpid}/repository/commits",
+                token=pub_token, use_bearer=False, payload=c_payload,
+            )
+        if c_st not in (200, 201) or not isinstance(c_resp, dict):
+            msg = c_resp.get("message") if isinstance(c_resp, dict) else str(c_resp)
+            raise RuntimeError(f"向 dev 分支提交融合结果失败 (HTTP {c_st})：{msg}")
+        new_dev_sha = str(c_resp.get("id") or "")
+
+    # Close the conflicting dev MR with a transparent audit comment (source branch stays untouched!)
+    mr_iid = row.get("dev_mr_iid")
+    if mr_iid:
+        note = (
+            f"🤖 **[FDE AI 在 dev 侧完成无污染三方融合]**\n\n"
+            f"- 审批人：`@{gl_user['username']}`\n"
+            f"- 冲突文件：{', '.join(overlapping) if overlapping else '无'}\n"
+            f"- 融合摘要：{merge_summary}\n"
+            f"- dev 融合提交：`{new_dev_sha[:10] or 'no-op'}`（已通过隔离沙盒全量单测）\n"
+            f"- ✅ 源分支 `{branch_name}` 保持 100% 干净未动，绝不向 `main` 夹带其他未上线需求。"
+        )
+        if comment.strip():
+            note += f"\n- 审批备注：{comment.strip()}"
+        _gitlab_api("POST", f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}/notes", token=gl_token, use_bearer=True, payload={"body": note})
+        _gitlab_api("PUT", f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}", token=gl_token, use_bearer=True, payload={"state_event": "close"})
+
+    req_id = str(row["requirement_id"])
+    approval_obj = {
+        "actor_id": int(gl_user["id"]),
+        "actor_name": str(gl_user["username"]),
+        "comment": comment.strip() or merge_summary,
+        "merge_mode": "ai_clean_dev_3way",
+        "dev_merge_sha": new_dev_sha,
+        "conflicting_files": overlapping,
+        "approved_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    all_ready = False
+    with _db("control") as conn:
+        conn.execute(
+            "UPDATE requirement_subtasks SET status = 'merged_to_dev', owner_approval = %s, last_error = '', updated_at = now() WHERE id = %s",
+            (Jsonb(approval_obj), subtask_id),
+        )
+        subs = conn.execute("SELECT status FROM requirement_subtasks WHERE requirement_id = %s", (req_id,)).fetchall()
+        if subs and all(s["status"] in ("merged_to_dev", "main_mr_open", "merged_to_main") for s in subs):
+            conn.execute("UPDATE requirements SET status = 'ready_for_test_deploy', updated_at = now() WHERE id = %s", (req_id,))
+            all_ready = True
+        conn.execute(
+            "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(%s,%s,%s,'v2.subtask.dev_clean_merge','ok',%s)",
+            (
+                int(gl_user["id"]),
+                str(gl_user["username"]),
+                int(row["project_id"]),
+                Jsonb({"subtask_id": subtask_id, "dev_mr_iid": mr_iid, "dev_merge_sha": new_dev_sha, "conflicting_files": overlapping}),
+            ),
+        )
+
+    if all_ready:
+        _feishu_notify(
+            row.get("source_chat_id") or "",
+            f"🎯 [FDE {row['req_code']}] 全部关联仓库均已初审通过并完成 `dev` 无污染融合（源分支保持干净）！\n"
+            f"- 需求：{row['req_title']}\n"
+            f"请测试人员 / 代码负责人前往 FDE 需求协同看板点击「🚀 部署测试环境」并开展整平台人工测试。",
+            mentions=_qa_mentions(),
+        )
+    return {"id": req_id, "dev_merge_sha": new_dev_sha, "summary": merge_summary}
+
+
+def reset_project_dev_to_main(project_id: int, *, actor_name: str, reason: str = "") -> dict[str, Any]:
+    """Admin maintenance tool: cleanly reset a repository's `dev` branch back to `default_branch` (`main`)."""
+    with _db("console") as conn:
+        proj = conn.execute(
+            """
+            SELECT p.id, p.gitlab_project_id, p.path, p.label, rev.config AS current_config
+            FROM projects p
+            LEFT JOIN project_config_heads h ON h.project_id = p.id
+            LEFT JOIN project_config_revisions rev ON rev.project_id = p.id AND rev.version = h.version
+            WHERE p.id = %s
+            """,
+            (int(project_id),),
+        ).fetchone()
+    if not proj:
+        raise ValueError("项目不存在")
+    gpid = int(proj["gitlab_project_id"])
+    cfg = proj.get("current_config") or {}
+    default_branch = str(cfg.get("default_branch") or "main")
+    pub_token = str((_load_broker_tokens().get(gpid) or {}).get("publication_token") or "")
+    if not pub_token:
+        raise RuntimeError(f"项目 {proj['label']} 未配置 publication_token，无法重置 dev 分支")
+
+    enc_main = urllib.parse.quote(default_branch, safe="")
+    st_m, m_data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/{enc_main}", token=pub_token)
+    if st_m != 200 or not isinstance(m_data, dict):
+        raise RuntimeError(f"读取默认分支 {default_branch} 失败 (HTTP {st_m})")
+    main_sha = str((m_data.get("commit") or {}).get("id") or "")
+    if not main_sha:
+        raise RuntimeError(f"无法获取默认分支 {default_branch} 最新提交 SHA")
+
+    mode = "recreated"
+    new_sha = main_sha
+    # Try fast hard reset via delete + recreate `dev` at main_sha
+    st_del, _ = _gitlab_api("DELETE", f"/api/v4/projects/{gpid}/repository/branches/dev", token=pub_token)
+    if st_del in (200, 204, 404):
+        st_cr, cr_resp = _gitlab_api(
+            "POST", f"/api/v4/projects/{gpid}/repository/branches",
+            token=pub_token, payload={"branch": "dev", "ref": main_sha},
+        )
+        if st_cr not in (200, 201):
+            raise RuntimeError(f"重建 dev 分支失败 (HTTP {st_cr})：{cr_resp}")
+    else:
+        # Protected dev branch fallback: commit exact tree diff aligning dev back to main
+        mode = "aligned_commit"
+        main_files = _gitlab_repo_files(gpid, default_branch, token=pub_token)
+        dev_files = _gitlab_repo_files(gpid, "dev", token=pub_token)
+        actions: list[dict[str, Any]] = []
+        for p in sorted(set(dev_files) | set(main_files)):
+            if dev_files.get(p) == main_files.get(p):
+                continue
+            if p not in main_files:
+                actions.append({"action": "delete", "file_path": p})
+            elif p not in dev_files:
+                actions.append({"action": "create", "file_path": p, "content": main_files[p]})
+            else:
+                actions.append({"action": "update", "file_path": p, "content": main_files[p]})
+        if actions:
+            st_c, c_resp = _gitlab_api(
+                "POST", f"/api/v4/projects/{gpid}/repository/commits",
+                token=pub_token,
+                payload={
+                    "branch": "dev",
+                    "commit_message": f"chore(dev): reset dev to match {default_branch} ({main_sha[:8]})",
+                    "actions": actions,
+                },
+            )
+            if st_c not in (200, 201) or not isinstance(c_resp, dict):
+                raise RuntimeError(f"对齐 dev 分支失败 (HTTP {st_c})：{c_resp}")
+            new_sha = str(c_resp.get("id") or main_sha)
+
+    with _db("control") as conn:
+        conn.execute(
+            "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(0,%s,%s,'console.project.reset_dev','ok',%s)",
+            (actor_name, int(project_id), Jsonb({"default_branch": default_branch, "main_sha": main_sha, "dev_sha": new_sha, "mode": mode, "reason": reason.strip()})),
+        )
+    return {"ok": True, "project_id": int(project_id), "project_label": proj["label"], "main_sha": main_sha, "dev_sha": new_sha, "mode": mode}
 
 
 def _trigger_jenkins_job(job_name: str, params: dict[str, str]) -> dict[str, Any]:
@@ -2993,6 +3376,13 @@ def get_requirement_detail(
         s["test_jenkins_job"] = str(cfg.get("test_jenkins_job") or "")
         s["prod_jenkins_job"] = str(cfg.get("prod_jenkins_job") or "")
         s["test_preview_url"] = str(cfg.get("test_preview_url") or "")
+        dev_conflict = None
+        if role != "qa" and s.get("status") in ("owner_review", "manual_takeover") and s.get("dev_mr_iid"):
+            try:
+                dev_conflict = _inspect_dev_conflict(gpid, default_branch, branch_name, int(s["dev_mr_iid"]))
+            except Exception:
+                dev_conflict = None
+        s["dev_conflict"] = dev_conflict
         return s
 
     if subs:

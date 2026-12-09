@@ -98,7 +98,7 @@ func taskCommandText(messageType, raw string) (string, bool) {
 	if index := strings.IndexByte(first, '\n'); index >= 0 {
 		first = first[:index]
 	}
-	if strings.HasPrefix(strings.TrimSpace(first), "FDE ") || naturalTaskCandidate(value) {
+	if strings.HasPrefix(strings.TrimSpace(first), "FDE ") {
 		return value, true
 	}
 	return "", false
@@ -738,14 +738,6 @@ func (p *Platform) interceptTask(event *larkim.P2MessageReceiveV1) (bool, error)
 		commandRaw = content.Text
 	}
 	commandText, ok := taskCommandText(messageType, commandRaw)
-	if !ok && messageType == "text" {
-		// Plain natural-language bug reports are accepted as an intake-only
-		// receipt.  The backend still receives the canonical command form, so
-		// its existing authorization, deduplication, and audit rules remain in
-		// force.  Non-bug conversation remains model-routed.
-		commandText = commandRaw
-		ok = naturalTaskCandidate(commandText)
-	}
 	if !ok {
 		return false, nil
 	}
@@ -757,7 +749,6 @@ func (p *Platform) interceptTask(event *larkim.P2MessageReceiveV1) (bool, error)
 		}
 	}
 	trimmedCandidate := strings.TrimSpace(candidate)
-	natural := naturalTaskCandidate(trimmedCandidate)
 	operation := ""
 	if strings.HasPrefix(trimmedCandidate, "FDE 创建缺陷") {
 		operation = "intake"
@@ -767,19 +758,13 @@ func (p *Platform) interceptTask(event *larkim.P2MessageReceiveV1) (bool, error)
 		operation = "cancel"
 	} else if strings.HasPrefix(trimmedCandidate, "FDE 任务结果") {
 		operation = "result"
-	} else if natural {
-		operation = "intake"
-		// Keep the downstream contract explicit while allowing the user to
-		// speak naturally.  The original text is retained as the task title
-		// and audited through the normal intake path.
-		trimmedCandidate = "FDE 创建缺陷 " + trimmedCandidate
 	} else {
 		return false, nil
 	}
 	// Commands are never passed to a model, even with malformed identity or config.
 	sender := event.Event.Sender
 	bot := p.getBotOpenID()
-	if (!strings.HasPrefix(text, "FDE 创建缺陷") && !strings.HasPrefix(text, "FDE 查询任务") && !strings.HasPrefix(text, "FDE 取消任务") && !strings.HasPrefix(text, "FDE 任务结果") && !natural) || p.isMessageRecalled(stringValue(msg.MessageId)) {
+	if (!strings.HasPrefix(text, "FDE 创建缺陷") && !strings.HasPrefix(text, "FDE 查询任务") && !strings.HasPrefix(text, "FDE 取消任务") && !strings.HasPrefix(text, "FDE 任务结果")) || p.isMessageRecalled(stringValue(msg.MessageId)) {
 		return true, fmt.Errorf("feishu: ambiguous or recalled task command")
 	}
 	if p.taskRelay == nil || event.EventV2Base == nil || event.EventV2Base.Header == nil || event.EventV2Base.Header.AppID != p.appID ||
@@ -794,12 +779,106 @@ func (p *Platform) interceptTask(event *larkim.P2MessageReceiveV1) (bool, error)
 	if err != nil || age < 0 || age > 900000 || len([]byte(text)) > 32768 || event.EventV2Base.Header.EventID == "" || stringValue(msg.MessageId) == "" {
 		return true, fmt.Errorf("feishu: invalid task command envelope")
 	}
-	if natural {
-		text = trimmedCandidate
-	}
 	envelope := taskEnvelope{SchemaVersion: 1, AppID: p.appID, EventID: event.EventV2Base.Header.EventID,
 		MessageID: stringValue(msg.MessageId), ChatID: stringValue(msg.ChatId), SenderOpenID: *sender.SenderId.OpenId,
 		BotOpenID: bot, SenderType: "user", ChatType: "group", MessageType: "text", BotMentioned: true,
 		CreatedAtMS: created, RootID: stringValue(msg.RootId), ThreadID: stringValue(msg.ThreadId), Text: text}
 	return true, p.taskRelay.enqueue(envelope, operation)
+}
+
+// AnswerProjectQuestion forwards non-command @mentions to the signed read-only
+// project Q&A endpoint so users can ask any project/code/error question without
+// creating a task or modifying any code.
+func (p *Platform) AnswerProjectQuestion(ctx context.Context, msg *core.Message) (string, error) {
+	if p == nil || p.taskRelay == nil || msg == nil {
+		return "", fmt.Errorf("feishu: qa relay unavailable")
+	}
+	var chatID, messageID string
+	switch rc := msg.ReplyCtx.(type) {
+	case replyContext:
+		chatID, messageID = rc.chatID, rc.messageID
+	case *replyContext:
+		if rc != nil {
+			chatID, messageID = rc.chatID, rc.messageID
+		}
+	}
+	if messageID == "" {
+		messageID = msg.MessageID
+	}
+	bot := p.getBotOpenID()
+	if chatID == "" || messageID == "" || msg.UserID == "" || bot == "" {
+		return "", fmt.Errorf("feishu: incomplete qa message context")
+	}
+	question := strings.TrimSpace(msg.Content)
+	if extra := strings.TrimSpace(msg.ExtraContent); extra != "" {
+		if question != "" {
+			question = question + "\n\n【引用消息】\n" + extra
+		} else {
+			question = extra
+		}
+	}
+	if question == "" {
+		return "", fmt.Errorf("feishu: empty question")
+	}
+	if runes := []rune(question); len(runes) > 3500 {
+		question = string(runes[:3500]) + "..."
+	}
+	nowMS := time.Now().UnixMilli()
+	evSum := sha256.Sum256([]byte(messageID + "|" + strconv.FormatInt(nowMS, 10)))
+	env := taskEnvelope{
+		SchemaVersion: 1,
+		AppID:         p.appID,
+		EventID:       "qa_" + hex.EncodeToString(evSum[:12]),
+		MessageID:     messageID,
+		ChatID:        chatID,
+		SenderOpenID:  msg.UserID,
+		BotOpenID:     bot,
+		SenderType:    "user",
+		ChatType:      "group",
+		MessageType:   "text",
+		BotMentioned:  true,
+		CreatedAtMS:   nowMS,
+		Text:          question,
+	}
+	body, err := json.Marshal(env)
+	if err != nil {
+		return "", err
+	}
+	r := p.taskRelay
+	stamp := strconv.FormatInt(time.Now().Unix(), 10)
+	endpoint := strings.TrimSuffix(r.endpoint, "/internal/feishu/messages") + "/internal/feishu/ask"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-FDE-Relay-ID", r.id)
+	req.Header.Set("X-FDE-Relay-Time", stamp)
+	req.Header.Set("X-FDE-Relay-Signature", taskSignature(body, r.key, r.id, stamp))
+	qaClient := &http.Client{
+		Timeout:   62 * time.Second,
+		Transport: r.client.Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := qaClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("feishu: qa transport error: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("feishu: qa backend status=%d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 32769))
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		Answer string `json:"answer"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil || strings.TrimSpace(out.Answer) == "" {
+		return "", fmt.Errorf("feishu: invalid qa response")
+	}
+	return strings.TrimSpace(out.Answer), nil
 }

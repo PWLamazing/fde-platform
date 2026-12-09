@@ -56,6 +56,10 @@ func loadPlatform(data []byte, stateDir string) (core.Platform, error) {
 	return feishu.New(opts)
 }
 
+type projectQAPlatform interface {
+	AnswerProjectQuestion(ctx context.Context, msg *core.Message) (string, error)
+}
+
 func run(ctx context.Context, configPath, stateDir string) {
 	var active core.Platform
 	var previous []byte
@@ -72,9 +76,9 @@ func run(ctx context.Context, configPath, stateDir string) {
 
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
-	const usageReply = "收到你的消息，但未识别为任务指令或完整缺陷描述：\n" +
-		"• 触发 AI 自动改代码并提 MR：请以「FDE 创建缺陷 FDE-AUTO <问题标题>」开头\n" +
-		"• 仅建单并自动分派研发：请说明涉及的「项目/仓库」、具体问题（如 bug/报错/修复）及「期望」结果"
+	const fallbackReply = "项目只读问答暂时繁忙，请稍后再试。\n" +
+		"• 直接 @我 提问即可获取项目代码、报错排查与需求进度解答（只读不改代码）\n" +
+		"• 如需 AI 实际改代码并提 MR：请以「FDE 创建缺陷 FDE-AUTO <需求标题>」开头"
 	for {
 		data, err := os.ReadFile(configPath)
 		if err != nil {
@@ -94,18 +98,31 @@ func run(ctx context.Context, configPath, stateDir string) {
 			if err != nil {
 				slog.Error("Feishu bridge configuration rejected")
 			} else if next != nil {
-				// The platform forwards signed FDE commands itself. Ordinary chat
-				// does not launch a coding agent in this transport container, but
-				// replies with concise usage guidance when explicitly @mentioned.
+				// Explicit FDE commands are intercepted by task_intake.go. All other
+				// @mentions go through strictly read-only project Q&A without ever
+				// creating a task or modifying code.
 				if err = next.Start(func(plat core.Platform, msg *core.Message) {
 					if plat == nil || msg == nil || msg.ReplyCtx == nil {
 						return
 					}
-					rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-					defer cancel()
-					if replyErr := plat.Reply(rctx, msg.ReplyCtx, usageReply); replyErr != nil {
-						slog.Warn("Feishu guidance reply failed", "err", replyErr)
-					}
+					go func() {
+						replyText := fallbackReply
+						if qa, ok := plat.(projectQAPlatform); ok {
+							qctx, qcancel := context.WithTimeout(ctx, 65*time.Second)
+							ans, qerr := qa.AnswerProjectQuestion(qctx, msg)
+							qcancel()
+							if qerr == nil && ans != "" {
+								replyText = ans
+							} else if qerr != nil {
+								slog.Warn("Feishu read-only QA failed", "err", qerr)
+							}
+						}
+						rctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+						defer cancel()
+						if replyErr := plat.Reply(rctx, msg.ReplyCtx, replyText); replyErr != nil {
+							slog.Warn("Feishu QA reply failed", "err", replyErr)
+						}
+					}()
 				}); err != nil {
 					_ = next.Stop()
 					slog.Error("Feishu bridge start failed")

@@ -473,6 +473,96 @@ def _call_llm_json_once(
         return _strip_json_response(content)
 
 
+def _call_llm_text(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    timeout: float = 55.0,
+    reasoning_effort: str = "low",
+    max_stream_bytes: int = 131072,
+) -> str:
+    """Read-only plain-text streaming LLM call (used for Feishu project Q&A)."""
+    settings = _load_settings()
+    base_url = str(settings.get("model_base_url") or "").strip().rstrip("/")
+    model_name = str(settings.get("model_name") or "").strip()
+    api_key = str(settings.get("model_api_key") or "").strip()
+    if not base_url or not model_name:
+        raise RuntimeError("系统尚未配置 AI 大模型接口或模型名称")
+    url = base_url + "/chat/completions"
+    body: dict[str, Any] = {
+        "model": model_name,
+        "temperature": 0.2,
+        "stream": True,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    eff = (reasoning_effort or str(settings.get("model_reasoning_effort") or "")).strip().lower()
+    if eff in ("low", "medium", "high", "xhigh"):
+        body["reasoning_effort"] = eff
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    per_read_timeout = min(45.0, max(12.0, float(timeout)))
+    deadline = time.monotonic() + float(timeout)
+    req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+    try:
+        resp_cm = opener.open(req, timeout=per_read_timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 400 and "reasoning_effort" in body:
+            body.pop("reasoning_effort", None)
+            req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+            resp_cm = opener.open(req, timeout=per_read_timeout)
+        else:
+            raise
+    with resp_cm as resp:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if "application/json" in ctype:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            choices = data.get("choices") or []
+            raw = (choices[0].get("message") or {}).get("content") or "" if choices and isinstance(choices[0], dict) else ""
+            return re.sub(r"<think>.*?</think>", "", str(raw), flags=re.DOTALL).strip()
+        parts: list[str] = []
+        content_chars = 0
+        reasoning_chars = 0
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"只读问答流式生成超过时限 ({int(timeout)}s)")
+            raw_line = resp.readline(131072)
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            payload_str = line[5:].strip()
+            if payload_str == "[DONE]":
+                break
+            try:
+                evt = json.loads(payload_str)
+            except ValueError:
+                continue
+            choices = evt.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                delta = choices[0].get("delta") or {}
+                rchunk = delta.get("reasoning_content") or delta.get("reasoning")
+                if isinstance(rchunk, str) and rchunk:
+                    reasoning_chars += len(rchunk)
+                    if reasoning_chars > 262144:
+                        break
+                chunk = delta.get("content")
+                if isinstance(chunk, str) and chunk:
+                    parts.append(chunk)
+                    content_chars += len(chunk)
+                    if content_chars > max_stream_bytes:
+                        break
+        text = re.sub(r"<think>.*?</think>", "", "".join(parts), flags=re.DOTALL).strip()
+        if not text:
+            raise RuntimeError("AI 模型返回内容为空")
+        return text
+
+
 def _feishu_notify(chat_id: str, text: str, mentions: list[tuple[str, str]] | None = None) -> None:
     """Best-effort native Feishu group message with `<at user_id="...">` mentions."""
     try:
@@ -3480,6 +3570,156 @@ def get_requirement_status_summary(req_id: str) -> dict[str, Any] | None:
             ],
         },
     }
+
+
+# ======================== Feishu Read-Only Project Q&A ========================
+
+_QA_CTX_LOCK = threading.Lock()
+_QA_CTX_CACHE: dict[str, Any] = {"ts": 0.0, "text": ""}
+
+
+def _build_readonly_qa_context() -> str:
+    """Build a bounded read-only snapshot of enabled projects (code + modules + test env) & recent requirements."""
+    now = time.monotonic()
+    with _QA_CTX_LOCK:
+        if _QA_CTX_CACHE["text"] and (now - _QA_CTX_CACHE["ts"]) < 45.0:
+            return str(_QA_CTX_CACHE["text"])
+
+    projects = _load_registered_projects()
+    enabled = [p for p in projects if (p.get("current_config") or {}).get("enabled", True)] or projects
+
+    sections: list[str] = []
+    # 1. Projects metadata + latest code snapshot (prefer dev branch since test env runs dev, fallback to main)
+    total_code_budget = 42000
+    used_code = 0
+    proj_lines: list[str] = []
+    for p in enabled:
+        cfg = p.get("current_config") or {}
+        gpid = int(p["gitlab_project_id"])
+        default_branch = str(cfg.get("default_branch") or "main")
+        mods_desc = []
+        for m in (cfg.get("modules") or []):
+            if not isinstance(m, dict):
+                continue
+            own = (m.get("owner") or {}).get("username") or (m.get("owner") or {}).get("name") or ""
+            rev = (m.get("reviewer") or {}).get("username") or (m.get("reviewer") or {}).get("name") or ""
+            mods_desc.append(f"{m.get('name') or m.get('key')}({','.join(m.get('path_prefixes') or [])}: 负责人={own}, 审核人={rev})")
+        proj_lines.append(
+            f"### 仓库：{p['label']} (`{p['path']}`, GitLab#{gpid})\n"
+            f"- 默认分支：`{default_branch}` | 测试命令：`{' '.join(cfg.get('command') or cfg.get('test_command') or [])}`\n"
+            f"- 测试环境 Jenkins Job：`{cfg.get('test_jenkins_job') or '未配置'}` | 测试预览地址：`{cfg.get('test_preview_url') or '未配置'}`\n"
+            f"- 模块分工：{'；'.join(mods_desc) if mods_desc else '默认模块'}"
+        )
+        # Prefer dev branch (reflects latest deployed test code), fallback to default_branch
+        chosen_ref = default_branch
+        files: dict[str, str] = {}
+        try:
+            st_dev, _ = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/dev")
+            if st_dev == 200:
+                chosen_ref = "dev"
+            files = _gitlab_repo_files(gpid, chosen_ref, allowed_paths=None)
+        except Exception:
+            files = {}
+        if files and used_code < total_code_budget:
+            # Prioritize main source/config files before tests
+            ordered_paths = sorted(
+                files.keys(),
+                key=lambda fp: (1 if fp.lower().startswith("tests/") or "test_" in fp.lower() else 0, len(fp), fp),
+            )
+            file_blocks: list[str] = []
+            for fp in ordered_paths:
+                if used_code >= total_code_budget:
+                    break
+                content = str(files[fp] or "")
+                if len(content) > 6000:
+                    content = content[:6000] + "\n...<已截断>"
+                block = f"#### 文件 `{p['path']}` ({chosen_ref}) : `{fp}`\n```\n{content}\n```"
+                if used_code + len(block) > total_code_budget:
+                    continue
+                file_blocks.append(block)
+                used_code += len(block)
+            if file_blocks:
+                proj_lines.append("\n".join(file_blocks))
+    sections.append("## 一、已接入代码仓库与最新代码（只读快照）\n" + ("\n\n".join(proj_lines) if proj_lines else "暂无已接入仓库"))
+
+    # 2. Recent requirements, subtasks, deploy info & defects
+    req_lines: list[str] = []
+    try:
+        with _db("console") as conn:
+            reqs = conn.execute(
+                "SELECT id, code, title, status, api_contract, test_deploy_info, updated_at "
+                "FROM requirements ORDER BY updated_at DESC LIMIT 8"
+            ).fetchall()
+            for r in reqs:
+                subs = conn.execute(
+                    "SELECT p.label, s.status, s.branch_name, s.dev_mr_iid, s.main_mr_iid, s.last_error "
+                    "FROM requirement_subtasks s JOIN projects p ON p.id = s.project_id "
+                    "WHERE s.requirement_id = %s ORDER BY s.deploy_order ASC",
+                    (str(r["id"]),),
+                ).fetchall()
+                defects = conn.execute(
+                    "SELECT title, status, severity FROM requirement_defects "
+                    "WHERE requirement_id = %s ORDER BY created_at DESC LIMIT 5",
+                    (str(r["id"]),),
+                ).fetchall()
+                rcn = _REQ_STATUS_CN.get(str(r["status"]), str(r["status"]))
+                sub_s = "；".join(
+                    f"{s['label']}={_SUBTASK_STATUS_CN.get(str(s['status']), s['status'])}(分支 {s['branch_name']})"
+                    + (f"[异常:{str(s['last_error'])[:80]}]" if s.get("last_error") else "")
+                    for s in subs
+                )
+                dep = r.get("test_deploy_info") if isinstance(r.get("test_deploy_info"), dict) else {}
+                dep_s = f"最近部署: {dep.get('deployed_by') or ''}" if dep.get("deployed_at") else "未部署测试"
+                def_s = "；".join(f"[{d['status']}] {d['title']}" for d in defects) if defects else "无"
+                req_lines.append(
+                    f"- {r['code']}（{rcn}）：{r['title']}\n"
+                    f"  子仓：{sub_s or '无'} | {dep_s} | 缺陷：{def_s}"
+                )
+    except Exception:
+        pass
+    sections.append("## 二、近期需求单与测试状态\n" + ("\n".join(req_lines) if req_lines else "暂无需求记录"))
+
+    ctx_text = "\n\n".join(sections)
+    with _QA_CTX_LOCK:
+        _QA_CTX_CACHE["ts"] = now
+        _QA_CTX_CACHE["text"] = ctx_text
+    return ctx_text
+
+
+def answer_project_question_readonly(
+    question: str,
+    *,
+    chat_id: str = "",
+    sender_name: str = "",
+) -> dict[str, Any]:
+    """Strictly read-only Feishu project Q&A: inspects code & requirement state, NEVER edits code or creates tasks."""
+    q = (question or "").strip()
+    if not q:
+        return {
+            "mode": "read-only-qa",
+            "answer": "你好！直接 @我 提问项目代码、接口、报错排查、模块负责人或需求进度即可（只读解答，不改代码）。\n如需让 AI 改代码，请发送「FDE 创建缺陷 FDE-AUTO <需求描述>」。",
+        }
+    context_snapshot = _build_readonly_qa_context()
+    sys_prompt = (
+        "你是 FDE 企业研发协同平台的【只读项目研发助手】，正在飞书项目群里直接回答成员提问。\n"
+        "必须严格遵守以下 5 条铁律：\n"
+        "1. 【严格只读】你绝对不会修改代码、创建分支、提交 MR 或创建任务单；也绝不要声称自己已经修改了代码或创建了任务。\n"
+        "2. 【基于真实代码与状态】回答必须严格依据下方提供的真实代码仓库快照、模块分工、测试环境配置和需求单状态；"
+        "当用户排查页面/接口报错或询问字段规则时，直接精准指出具体文件名、配置项、代码逻辑和根因，禁止猜测或编造不存在的文件。\n"
+        "3. 【范围约束】只解答与当前接入项目代码、报错排查、测试环境、模块负责人、需求进度及 FDE 平台使用相关的问题；"
+        "若提问与项目和研发完全无关（如天气、闲聊、写诗等），请简短礼貌地说明你仅解答本项目研发与运维相关问题。\n"
+        "4. 【飞书群可读性】回答简洁直击重点，适合飞书群纯文本阅读（不要输出复杂 Markdown 表格，可用要点列表和短行内代码），尽量控制在 500 字以内。\n"
+        "5. 【改代码引导】如果用户的问题涉及代码缺陷或需要改动代码，请在回答最后另起一行附上：\n"
+        "💡 以上为只读分析，未修改代码。如需 AI 实际修改，请 @我 发送「FDE 创建缺陷 FDE-AUTO <需求或修复说明>」或在 FDE 需求看板登记测试 Bug。"
+    )
+    usr_prompt = (
+        f"提问人：{sender_name or '群成员'}\n"
+        f"群提问内容：\n{q}\n\n"
+        f"========== 当前项目只读上下文 ==========\n"
+        f"{context_snapshot}"
+    )
+    answer = _call_llm_text(sys_prompt, usr_prompt, timeout=50.0, reasoning_effort="low")
+    return {"mode": "read-only-qa", "answer": answer}
 
 
 # ======================== Cross-Repo Diff Reconciliation Audit ========================

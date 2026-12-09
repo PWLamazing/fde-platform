@@ -155,6 +155,63 @@ def register(app,git_request):
             return None
         return None
 
+    def _try_v2_feishu_qa(settings, message, sender_name='群成员'):
+        if not product_runtime.enabled():
+            return None
+        headers = _v2_internal_headers(settings)
+        if not headers:
+            return None
+        payload = {
+            'question': str(message.text or '').strip(),
+            'chat_id': message.chat_id,
+            'sender_open_id': message.sender_open_id,
+            'sender_name': sender_name,
+        }
+        try:
+            with httpx.Client(timeout=58.0, follow_redirects=False, trust_env=False) as client:
+                resp = client.post(
+                    'http://fde-product-console:18095/internal/v2/feishu-qa',
+                    json=payload,
+                    headers=headers,
+                )
+            if resp.status_code == 200:
+                return resp.json()
+        except Exception:
+            return None
+        return None
+
+    @app.post('/internal/feishu/ask')
+    async def ask_readonly(request: Request):
+        settings = app.state.settings
+        if settings.get('feishu_intake_enabled') is not True:
+            raise HTTPException(404, '飞书问答未启用')
+        try:
+            relay, message, identity_key = await signed_message(request)
+            sender_name = '群成员'
+            try:
+                from .feishu_intake import route_key, group_route_key
+                with app.state.pool.connection() as conn:
+                    row = conn.execute(
+                        'SELECT gitlab_username, reason FROM feishu_bindings WHERE binding_key=%s AND enabled=true',
+                        (route_key(message, identity_key=identity_key),),
+                    ).fetchone()
+                    if not row:
+                        row = conn.execute(
+                            'SELECT gitlab_username, reason FROM feishu_bindings WHERE binding_key=%s AND enabled=true',
+                            (group_route_key(message, identity_key=identity_key),),
+                        ).fetchone()
+                if row:
+                    _, label = parse_binding_role(row.get('reason'))
+                    sender_name = label or str(row.get('gitlab_username') or '群成员')
+            except Exception:
+                pass
+            qa_res = await run_in_threadpool(_try_v2_feishu_qa, settings, message, sender_name)
+            if qa_res is None or not qa_res.get('answer'):
+                raise HTTPException(503, '项目只读问答服务暂不可用')
+            return qa_res
+        except IntakeError as exc:
+            raise HTTPException(exc.status, exc.code) from None
+
     @app.post('/internal/feishu/messages')
     async def intake(request: Request):
         settings=app.state.settings

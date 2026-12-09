@@ -199,7 +199,7 @@ async def product_boundary(request: Request, call_next):
         request.state.console_auth_mode = "local"
         return await call_next(request)
 
-    if path.startswith("/internal/v2/feishu-requirement"):
+    if path.startswith("/internal/v2/feishu-"):
         expected = _expected_internal_feishu_auth()
         provided = request.headers.get("x-fde-internal-auth", "")
         if (request.headers.get("host") != "fde-product-console:18095"
@@ -446,6 +446,27 @@ def internal_feishu_requirement_status(req_id: str):
     if not info:
         raise HTTPException(404, "requirement-not-found")
     return info
+
+
+class InternalFeishuQARequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question: str = Field(min_length=1, max_length=8000)
+    chat_id: str = Field(default="", max_length=128)
+    sender_open_id: str = Field(default="", max_length=128)
+    sender_name: str = Field(default="群成员", max_length=120)
+
+
+@app.post("/internal/v2/feishu-qa")
+def internal_feishu_project_qa(body: InternalFeishuQARequest):
+    from . import requirement_engine
+    try:
+        return requirement_engine.answer_project_question_readonly(
+            body.question,
+            chat_id=body.chat_id,
+            sender_name=body.sender_name,
+        )
+    except Exception as exc:
+        raise HTTPException(502, f"项目只读问答暂时不可用: {exc}") from None
 
 
 @app.get("/health")

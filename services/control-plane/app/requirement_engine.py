@@ -376,7 +376,7 @@ def _call_llm_json_once(
             {"role": "user", "content": user_prompt},
         ],
     }
-    if effort in ("low", "medium", "high", "xhigh"):
+    if effort in ("none", "low", "medium", "high", "xhigh"):
         body["reasoning_effort"] = effort
     if stream:
         body["stream"] = True
@@ -502,7 +502,7 @@ def _call_llm_text(
         ],
     }
     eff = (reasoning_effort or str(settings.get("model_reasoning_effort") or "")).strip().lower()
-    if eff in ("low", "medium", "high", "xhigh"):
+    if eff in ("none", "low", "medium", "high", "xhigh"):
         body["reasoning_effort"] = eff
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json"}
     if api_key:
@@ -1668,7 +1668,18 @@ def _run_isolated_tests(files: dict[str, str], command: list[str], *, timeout_se
                 timeout=max(10, min(90, int(timeout_seconds))),
             )
             combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-            return proc.returncode == 0, combined[-2500:] if combined else f"exit_code={proc.returncode}"
+            if not combined:
+                return proc.returncode == 0, f"exit_code={proc.returncode}"
+            if proc.returncode == 0:
+                return True, combined[-2500:]
+            # When tests fail, cap overly long single lines (e.g. unittest assertIn dumping a 4KB file)
+            # so every FAIL header, traceback file/line, and AssertionError stays intact.
+            compacted_lines = [
+                (ln[:320] + " ...[truncated]... " + ln[-80:]) if len(ln) > 450 else ln
+                for ln in combined.splitlines()
+            ]
+            compacted = "\n".join(compacted_lines)
+            return False, compacted[-6000:]
         except subprocess.TimeoutExpired:
             return False, f"单元测试超时 ({timeout_seconds}s)"
         except Exception as exc:
@@ -2596,12 +2607,54 @@ def ai_resolve_dev_conflict_cleanly(
     merged_dev_files = dict(base_merged)
     last_test_err = ""
     passed = False
+    adapted_test_files: list[str] = []
+
+    def _persist_dev_merge_error(err_msg: str) -> None:
+        try:
+            with _db("control") as conn:
+                conn.execute(
+                    "UPDATE requirement_subtasks SET last_failure_kind = 'dev_merge', last_error = %s, updated_at = now() WHERE id = %s",
+                    (err_msg[:2000], subtask_id),
+                )
+        except Exception:
+            pass
+
+    def _is_test_file_path(path: str) -> bool:
+        low = path.replace("\\", "/").lower()
+        base = low.rsplit("/", 1)[-1]
+        return (
+            low.startswith("tests/")
+            or low.startswith("test/")
+            or "/tests/" in low
+            or "/test/" in low
+            or base.startswith("test_")
+            or "_test." in base
+            or ".test." in base
+            or ".spec." in base
+        )
+
+    def _extract_failing_test_files(test_output: str, repo_map: dict[str, str]) -> list[str]:
+        found: list[str] = []
+        for fp in sorted(repo_map.keys()):
+            if not _is_test_file_path(fp):
+                continue
+            base = fp.replace("\\", "/").rsplit("/", 1)[-1]
+            stem = base.rsplit(".", 1)[0]
+            if fp in test_output or base in test_output or (len(stem) >= 6 and stem in test_output):
+                found.append(fp)
+        return found
+
+    working_files = dict(base_merged)
 
     if not overlapping:
-        ok, test_out = _run_isolated_tests(merged_dev_files, test_command)
-        passed, last_test_err = ok, test_out
+        ok, test_out = _run_isolated_tests(working_files, test_command)
+        if ok:
+            merged_dev_files = working_files
+            passed = True
+        else:
+            last_test_err = test_out
     else:
-        sys_prompt = (
+        sys_prompt_merge = (
             "你是资深 Git 三方合并专家。现在需要将一个干净功能分支的改动【正向融合到共享联调分支 dev】。\n"
             "严格要求：\n"
             "1. 你会收到每个冲突文件的三个版本：`base_main`（共同基线）、`dev_current`（已包含其他并行联调需求的 dev 代码）、`incoming_feature`（本次需融合的新需求代码）。\n"
@@ -2610,66 +2663,206 @@ def ai_resolve_dev_conflict_cleanly(
             "4. 仅输出冲突文件列表的最终完整内容，严格返回 JSON：\n"
             '{"summary": "一句话说明如何融合两端改动", "merged_files": [{"path": "form.js", "content": "完整合并后文件内容"}]}'
         )
-        for attempt in range(2):
-            conflict_payload = [
-                {
-                    "path": p,
-                    "base_main": main_files.get(p, ""),
-                    "dev_current": dev_files.get(p, ""),
-                    "incoming_feature": branch_files.get(p, ""),
-                }
-                for p in overlapping
-            ]
-            usr_obj: dict[str, Any] = {
+        conflict_payload = [
+            {
+                "path": p,
+                "base_main": main_files.get(p, ""),
+                "dev_current": dev_files.get(p, ""),
+                "incoming_feature": branch_files.get(p, ""),
+            }
+            for p in overlapping
+        ]
+        usr_obj: dict[str, Any] = {
+            "requirement_code": row["req_code"],
+            "requirement_title": row["req_title"],
+            "non_overlapping_applied": non_overlapping,
+            "conflicting_files": conflict_payload,
+        }
+        try:
+            res = _call_llm_json(
+                sys_prompt_merge,
+                json.dumps(usr_obj, ensure_ascii=False),
+                timeout=90.0,
+                stream=True,
+                reasoning_effort="none",
+            )
+        except TimeoutError:
+            err_msg = "AI 在 dev 侧三方融合超时（模型响应过慢），已中止写入 dev，源分支保持干净未动，请稍后重试"
+            _persist_dev_merge_error(err_msg)
+            raise RuntimeError(err_msg) from None
+
+        cand_files = dict(working_files)
+        returned = res.get("merged_files") or []
+        applied_paths: list[str] = []
+        for item in returned:
+            if not isinstance(item, dict):
+                continue
+            fp = str(item.get("path") or "").strip()
+            content = item.get("content")
+            if fp in overlapping and isinstance(content, str):
+                if any(mk in content for mk in ("<<<<<<<", "=======", ">>>>>>>")):
+                    err_msg = f"AI 融合结果中残留冲突标记：{fp}"
+                    _persist_dev_merge_error(err_msg)
+                    raise RuntimeError(err_msg)
+                cand_files[fp] = content
+                applied_paths.append(fp)
+
+        if set(applied_paths) == set(overlapping):
+            working_files = cand_files
+            merge_summary = str(res.get("summary") or f"AI 完成 {', '.join(overlapping)} 三方无污染融合")
+            ok, test_out = _run_isolated_tests(working_files, test_command)
+            if ok:
+                merged_dev_files = working_files
+                passed = True
+            else:
+                last_test_err = test_out
+        else:
+            missing = sorted(set(overlapping) - set(applied_paths))
+            last_test_err = f"首轮融合缺少冲突文件的输出：{', '.join(missing)}"
+
+    # Stage 2: If tests failed due to parallel-requirement assumptions (e.g. HTML/signature changes on dev),
+    # use lightweight Search/Replace patches + line-window excerpts + reasoning_effort="none" for sub-15s repair!
+    def _compact_test_error(raw_err: str, max_len: int = 3500) -> str:
+        """Preserve EVERY failing test's header, traceback line numbers, and assertion summary without letting one long string truncate other failures."""
+        if "======================================================================" not in raw_err:
+            return raw_err[-max_len:]
+        blocks = raw_err.split("======================================================================")
+        out_blocks: list[str] = []
+        for blk in blocks[1:]:
+            compact_lines: list[str] = []
+            for ln in blk.strip().splitlines():
+                compact_lines.append(ln[:320] + (" ...[truncated]" if len(ln) > 320 else ""))
+            out_blocks.append("\n".join(compact_lines[:24]))
+        joined = "\n======\n".join(out_blocks)
+        return joined[:max_len]
+
+    if not passed:
+        for _fix_round in range(2):
+            compact_err = _compact_test_error(last_test_err)
+            failing_tests = _extract_failing_test_files(last_test_err, working_files)
+            editable_paths = sorted(set(overlapping) | set(failing_tests))
+            if not editable_paths:
+                break
+
+            def _slice_test_excerpt(fp: str, content: str) -> str:
+                ls = content.splitlines()
+                if len(ls) <= 140 or not _is_test_file_path(fp):
+                    return content
+                base = fp.replace("\\", "/").rsplit("/", 1)[-1]
+                lns = [int(x) for x in re.findall(re.escape(base) + r'["\']?,\s*line\s+(\d+)', last_test_err)]
+                ranges: list[tuple[int, int]] = [(1, min(70, len(ls)))]
+                for ln in sorted(set(lns)):
+                    s, e = max(1, ln - 22), min(len(ls), ln + 22)
+                    if s <= ranges[-1][1] + 5:
+                        ranges[-1] = (ranges[-1][0], max(ranges[-1][1], e))
+                    else:
+                        ranges.append((s, e))
+                return "\n".join(f"# --- lines {s}..{e} ---\n" + "\n".join(ls[s - 1 : e]) for s, e in ranges)
+
+            context_candidates = sorted(
+                p for p in (dev_changed | branch_changed)
+                if p not in set(editable_paths) and not p.lower().endswith(".md") and not _is_test_file_path(p)
+            )
+            dev_context_files = {
+                p: working_files[p]
+                for p in context_candidates
+                if p in working_files and len(working_files[p]) <= 8000
+            }
+            sys_prompt_fix = (
+                "你是资深全栈集成工程师。刚才已经把两个并行需求正向融合到了共享联调分支 `dev`，但隔离沙盒单元测试未通过。\n"
+                "现在请你结合报错信息，**仅在 `dev` 侧**用精准局部替换（Search/Replace 补丁）一次性修复**全部报错项**（源分支 `fde/req-*` 不会被修改）：\n"
+                "严格要求：\n"
+                "1. 你只能修改 `editable_files` 列表中的文件（冲突代码文件 + 报错的测试文件），严禁修改列表外的任何文件。\n"
+                "2. **必须同时保留 `dev` 上已有并行需求与本需求的全部功能、字段与校验**，严禁丢弃任何一方功能。\n"
+                "3. 若报错来自测试文件因并行需求（例如新增表单输入项、函数签名新增可选参数）导致的旧假设冲突：\n"
+                "   - 允许在 `dev` 侧调整该测试的定位方式或兼容断言（如按 `name=\"name\"` 精准定位 `<input>` 而非取最后一个 `<input>`、兼容多参数签名）；\n"
+                "   - **严禁删除测试用例、严禁放宽或跳过核心业务断言**。\n"
+                "4. **必须使用局部精确替换格式 `patches`**（不要重写整个大文件！），每条补丁的 `old` 必须是目标文件中**逐字完全一致、唯一出现**的原始片段，`new` 是替换后的片段。\n"
+                "5. 严格返回合法 JSON（注意：代码中的双引号必须转义为 `\\\"`，换行符写为 `\\n`，禁止输出未转义引号或额外解释文字）：\n"
+                '{"summary": "一句话说明修复内容", "patches": [{"path": "tests/xxx.py", "old": "原文片段", "new": "替换片段"}]}'
+            )
+            fix_usr_obj: dict[str, Any] = {
                 "requirement_code": row["req_code"],
                 "requirement_title": row["req_title"],
-                "subtask_spec": row.get("subtask_spec") or "",
-                "non_overlapping_applied": non_overlapping,
-                "conflicting_files": conflict_payload,
+                "overlapping_files": overlapping,
+                "failing_test_files": failing_tests,
+                "editable_files": [
+                    {"path": p, "current_dev_candidate": _slice_test_excerpt(p, working_files.get(p, ""))}
+                    for p in editable_paths
+                ],
+                "readonly_dev_context_files": dev_context_files,
+                "sandbox_test_error": compact_err,
             }
-            if last_test_err:
-                usr_obj["previous_attempt_test_error"] = last_test_err[:2500]
-                usr_obj["fix_instruction"] = "上一轮融合后的代码在隔离沙盒中运行单元测试失败，请结合报错修复融合代码，确保两端功能与所有测试均通过。"
             try:
-                res = _call_llm_json(
-                    sys_prompt,
-                    json.dumps(usr_obj, ensure_ascii=False),
-                    timeout=120.0,
+                res2 = _call_llm_json(
+                    sys_prompt_fix,
+                    json.dumps(fix_usr_obj, ensure_ascii=False),
+                    timeout=90.0,
                     stream=True,
-                    reasoning_effort="low",
+                    reasoning_effort="none",
                 )
             except TimeoutError:
-                raise RuntimeError("AI 在 dev 侧三方融合超时（模型响应过慢），已中止写入 dev，源分支保持干净未动，请稍后重试") from None
-            cand_files = dict(base_merged)
-            returned = res.get("merged_files") or []
-            applied_paths: list[str] = []
-            for item in returned:
+                err_msg = "AI 在 dev 侧测试兼容修复阶段超时（模型响应过慢），已中止写入 dev，源分支保持干净未动，请稍后重试"
+                _persist_dev_merge_error(err_msg)
+                raise RuntimeError(err_msg) from None
+            except (ValueError, json.JSONDecodeError) as exc:
+                last_test_err = f"{last_test_err}\n[AI 补丁 JSON 解析失败，重试]: {exc}"
+                continue
+
+            cand2 = dict(working_files)
+            allowed_set = set(editable_paths)
+            changed_in_fix: list[str] = []
+            # Support lightweight Search/Replace patches first
+            for patch in (res2.get("patches") or []):
+                if not isinstance(patch, dict):
+                    continue
+                fp = str(patch.get("path") or "").strip()
+                old_s = patch.get("old")
+                new_s = patch.get("new")
+                if fp in allowed_set and isinstance(old_s, str) and old_s and isinstance(new_s, str):
+                    if any(mk in new_s for mk in ("<<<<<<<", "=======", ">>>>>>>")):
+                        err_msg = f"AI 修复补丁中残留冲突标记：{fp}"
+                        _persist_dev_merge_error(err_msg)
+                        raise RuntimeError(err_msg)
+                    cur_txt = cand2.get(fp, "")
+                    if old_s in cur_txt:
+                        cand2[fp] = cur_txt.replace(old_s, new_s, 1)
+                        if fp not in changed_in_fix:
+                            changed_in_fix.append(fp)
+            # Also accept full-file fallback if returned
+            for item in (res2.get("merged_files") or []):
                 if not isinstance(item, dict):
                     continue
                 fp = str(item.get("path") or "").strip()
                 content = item.get("content")
-                if fp in overlapping and isinstance(content, str):
+                if fp in allowed_set and isinstance(content, str):
                     if any(mk in content for mk in ("<<<<<<<", "=======", ">>>>>>>")):
-                        raise RuntimeError(f"AI 融合结果中残留冲突标记：{fp}")
-                    cand_files[fp] = content
-                    applied_paths.append(fp)
-            if set(applied_paths) != set(overlapping):
-                missing = sorted(set(overlapping) - set(applied_paths))
-                last_test_err = f"缺少冲突文件的融合输出：{', '.join(missing)}"
-                continue
-            ok, test_out = _run_isolated_tests(cand_files, test_command)
-            if ok:
-                merged_dev_files = cand_files
-                merge_summary = str(res.get("summary") or f"AI 完成 {', '.join(overlapping)} 三方无污染融合并通过沙盒单测")
-                passed = True
-                last_test_err = test_out
+                        err_msg = f"AI 修复结果中残留冲突标记：{fp}"
+                        _persist_dev_merge_error(err_msg)
+                        raise RuntimeError(err_msg)
+                    cand2[fp] = content
+                    if fp not in changed_in_fix:
+                        changed_in_fix.append(fp)
+            if not changed_in_fix:
                 break
-            last_test_err = test_out
+            working_files = cand2
+            for fp in changed_in_fix:
+                if fp in failing_tests and fp not in adapted_test_files:
+                    adapted_test_files.append(fp)
+            ok2, test_out2 = _run_isolated_tests(working_files, test_command)
+            if ok2:
+                merged_dev_files = working_files
+                fix_sum = str(res2.get("summary") or "").strip()
+                if fix_sum:
+                    merge_summary = f"{merge_summary}；{fix_sum}" if merge_summary else fix_sum
+                passed = True
+                break
+            last_test_err = test_out2
 
     if not passed:
-        raise RuntimeError(
-            f"AI 在 dev 侧三方融合后沙盒单测未通过，已中止写入 dev（源分支 {branch_name} 保持干净未动）：{last_test_err[:420]}"
-        )
+        err_msg = f"AI 在 dev 侧三方融合后沙盒单测未通过，已中止写入 dev（源分支 {branch_name} 保持干净未动）：{last_test_err[:420]}"
+        _persist_dev_merge_error(err_msg)
+        raise RuntimeError(err_msg)
 
     # Compute exact GitLab commit actions relative to current `dev`
     actions: list[dict[str, Any]] = []
@@ -2711,7 +2904,9 @@ def ai_resolve_dev_conflict_cleanly(
             )
         if c_st not in (200, 201) or not isinstance(c_resp, dict):
             msg = c_resp.get("message") if isinstance(c_resp, dict) else str(c_resp)
-            raise RuntimeError(f"向 dev 分支提交融合结果失败 (HTTP {c_st})：{msg}")
+            err_msg = f"向 dev 分支提交融合结果失败 (HTTP {c_st})：{msg}"
+            _persist_dev_merge_error(err_msg)
+            raise RuntimeError(err_msg)
         new_dev_sha = str(c_resp.get("id") or "")
 
     # Close the conflicting dev MR with a transparent audit comment (source branch stays untouched!)
@@ -2721,7 +2916,8 @@ def ai_resolve_dev_conflict_cleanly(
             f"🤖 **[FDE AI 在 dev 侧完成无污染三方融合]**\n\n"
             f"- 审批人：`@{gl_user['username']}`\n"
             f"- 冲突文件：{', '.join(overlapping) if overlapping else '无'}\n"
-            f"- 融合摘要：{merge_summary}\n"
+            + (f"- dev 侧测试兼容适配：{', '.join(adapted_test_files)}（仅限 dev 联调分支）\n" if adapted_test_files else "")
+            + f"- 融合摘要：{merge_summary}\n"
             f"- dev 融合提交：`{new_dev_sha[:10] or 'no-op'}`（已通过隔离沙盒全量单测）\n"
             f"- ✅ 源分支 `{branch_name}` 保持 100% 干净未动，绝不向 `main` 夹带其他未上线需求。"
         )
@@ -2738,12 +2934,13 @@ def ai_resolve_dev_conflict_cleanly(
         "merge_mode": "ai_clean_dev_3way",
         "dev_merge_sha": new_dev_sha,
         "conflicting_files": overlapping,
+        "adapted_test_files": adapted_test_files,
         "approved_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
     all_ready = False
     with _db("control") as conn:
         conn.execute(
-            "UPDATE requirement_subtasks SET status = 'merged_to_dev', owner_approval = %s, last_error = '', updated_at = now() WHERE id = %s",
+            "UPDATE requirement_subtasks SET status = 'merged_to_dev', owner_approval = %s, last_failure_kind = '', last_error = '', updated_at = now() WHERE id = %s",
             (Jsonb(approval_obj), subtask_id),
         )
         subs = conn.execute("SELECT status FROM requirement_subtasks WHERE requirement_id = %s", (req_id,)).fetchall()

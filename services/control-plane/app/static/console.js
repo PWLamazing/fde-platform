@@ -2606,17 +2606,20 @@ function renderRequirementDetail(detail) {
         ${!state.isQa ? `<button id="btn-v2-sync-drift" type="button" class="btn btn-primary btn-sm">🔄 同步提交并重跑沙盒测试</button>` : ''}
       </div>` : '';
 
+    const devConf = activeSub.dev_conflict && activeSub.dev_conflict.has_conflicts ? activeSub.dev_conflict : null;
+    const isDevMergeErr = activeSub.last_failure_kind === 'dev_merge';
     const isAtLimit = activeSub.last_failure_kind === 'limit' || Number(activeSub.iteration_count || 0) >= Number(activeSub.max_iterations || 5);
     const failBadgeMap = {
       infra: '<span class="pill pill-warn pill-nodot" style="margin-right:6px;">⚡ 环境/模型超时（未扣迭代额度）</span>',
       limit: '<span class="pill pill-warn pill-nodot" style="margin-right:6px;">🛑 已达迭代轮次上限</span>',
       code: '<span class="pill pill-err pill-nodot" style="margin-right:6px;">🐞 代码/单测未通过</span>',
+      dev_merge: '<span class="pill pill-err pill-nodot" style="margin-right:6px;">🔀 dev 融合未通过</span>',
     };
     const failBadge = failBadgeMap[activeSub.last_failure_kind] || '';
-    const errHtml = activeSub.last_error ? `
+    const errHtml = (activeSub.last_error && !(isDevMergeErr && devConf && !state.isQa)) ? `
       <div class="v2-alert-banner ${activeSub.last_failure_kind === 'limit' ? '' : 'err'}">
         <div style="white-space:pre-wrap;">${failBadge}<strong>最近一次执行提示：</strong>${esc(activeSub.last_error)}</div>
-        ${!state.isQa ? `<div style="display:flex;gap:6px;flex-wrap:wrap;">
+        ${(!state.isQa && !isDevMergeErr) ? `<div style="display:flex;gap:6px;flex-wrap:wrap;">
           ${isAtLimit ? `<button id="btn-v2-extend-iters" type="button" class="btn btn-primary btn-sm">➕ 追加 3 轮额度并继续</button>` : `<button id="btn-v2-retry-ai" type="button" class="btn btn-outline btn-sm">🔁 重试 AI 执行</button>`}
         </div>` : ''}
       </div>` : '';
@@ -2636,7 +2639,10 @@ function renderRequirementDetail(detail) {
         <div><strong>⚠️ 本轮改动了前期自动测试断言</strong> — AI 在本轮修改了分支内已有的 <code>tests/</code> 自动测试文件，请代码负责人重点核对下方测试 Diff，确认是合理更新业务断言而非放宽测试标准。</div>
       </div>` : '';
 
-    const devConf = activeSub.dev_conflict && activeSub.dev_conflict.has_conflicts ? activeSub.dev_conflict : null;
+    const devMergeErrBox = (isDevMergeErr && activeSub.last_error) ? `
+      <div style="margin-top:6px;padding:8px 10px;border-radius:6px;background:#fff5f5;border:1px solid #fecaca;color:#991b1b;font-size:12px;white-space:pre-wrap;word-break:break-word;">
+        <strong>上次 dev 融合失败原因：</strong>${esc(activeSub.last_error)}
+      </div>` : '';
     const devConflictHtml = (devConf && !state.isQa) ? `
       <div class="v2-alert-banner err" style="align-items:flex-start;flex-direction:column;gap:8px;">
         <div>
@@ -2648,9 +2654,10 @@ function renderRequirementDetail(detail) {
           <div class="card-sub" style="margin-top:4px;color:#991b1b;">
             🛑 <strong>切勿在 GitLab 把 <code>dev</code> 反向合并回当前分支</strong>（否则会把未验收需求污染进 <code>main</code>）。请点击下方按钮让 AI 仅在 <code>dev</code> 侧完成三方融合并跑通沙盒单测，当前功能分支保持 100% 干净。
           </div>
+          ${devMergeErrBox}
         </div>
         ${(perms.can_owner_review || !state.gitlabOAuth?.connected) ? `
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
             <button id="btn-v2-resolve-dev-conflict" type="button" class="btn btn-primary btn-sm">🤖 AI 在 dev 侧无污染融合（保持源分支干净）</button>
           </div>` : ''}
       </div>` : '';
@@ -3081,13 +3088,25 @@ function renderRequirementDetail(detail) {
     if ($('btn-v2-resolve-dev-conflict')) {
       $('btn-v2-resolve-dev-conflict').onclick = () => {
         if (!window.confirm(`确认让 AI 仅在 dev 分支侧执行无污染三方融合并运行隔离沙盒单测吗？\n\n源分支 ${activeSub.branch_name} 将保持 100% 干净不动。`)) return;
-        withBtnLoading($('btn-v2-resolve-dev-conflict'), '⏳ AI 正在 dev 侧三方融合并跑单测...', async () => {
+        const btn = $('btn-v2-resolve-dev-conflict');
+        let sec = 0;
+        let timer = null;
+        withBtnLoading(btn, '⏳ AI 正在 dev 侧融合并跑单测（0s）...', async () => {
+          timer = window.setInterval(() => {
+            sec += 1;
+            if (btn) btn.textContent = `⏳ AI 正在 dev 侧融合并跑单测（${sec}s）...`;
+          }, 1000);
           try {
             const res = await apiPost(`${subPrefix}/resolve-dev-conflict`, { comment: getComment() });
             showToast(res.message);
             renderRequirementDetail(res.detail);
             loadRequirements(true);
-          } catch (err) { showToast(err.message, true); }
+          } catch (err) {
+            showToast(err.message, true);
+            selectRequirement(req.id, true);
+          } finally {
+            if (timer) window.clearInterval(timer);
+          }
         });
       };
     }

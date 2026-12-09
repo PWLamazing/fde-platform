@@ -127,6 +127,17 @@ async function apiPut(path, body) {
   return d;
 }
 
+async function apiDelete(path) {
+  const r = await fetch(path, { method: 'DELETE', credentials: 'same-origin' });
+  if (r.status === 401) {
+    window.location.replace('/login');
+    throw new Error('会话已过期，请重新登录');
+  }
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.detail || '删除失败');
+  return d;
+}
+
 // ---------------- App State ----------------
 const state = {
   managedProduct: false,
@@ -135,6 +146,10 @@ const state = {
   isQa: false,
   authMode: '',
   projects: [],
+  appGroups: [],
+  personDirectory: [],
+  personDirMap: {},
+  personDirGitLabMembers: [],
   tasksData: null,
   taskView: 'split',
   selectedTaskId: null,
@@ -253,15 +268,21 @@ function switchTab(tabId) {
     state.reqPollTimer = null;
   }
   if (tabId === 'tab-overview') loadOverview();
-  if (tabId === 'tab-requirements') loadRequirements();
+  if (tabId === 'tab-requirements') {
+    loadAppGroups().then(() => loadRequirements());
+  }
   if (tabId === 'tab-tasks') loadTasks();
   if (tabId === 'tab-pipeline' && state.isAdmin) populatePipelineTaskPicker();
-  if (tabId === 'tab-register' && state.isAdmin) loadProjectModules();
+  if (tabId === 'tab-register' && state.isAdmin) {
+    loadAppGroups();
+    loadPersonDirectory();
+    loadProjectModules();
+  }
   if (tabId === 'tab-knowledge') loadKnowledgeAndBindings();
   if (tabId === 'tab-audit' && state.isAdmin) loadAudit();
   if (tabId === 'tab-settings' && state.isAdmin) {
     loadSettings();
-    loadQaUsers();
+    loadAppGroups().then(() => loadQaUsers());
   }
 }
 
@@ -1289,6 +1310,11 @@ function renderModuleMatrix() {
         const role = sel.dataset.pickMember;
         card.querySelector(`[data-field="${role}_id"]`).value = uid;
         card.querySelector(`[data-field="${role}_username"]`).value = uname;
+        const dirHit = state.personDirMap[Number(uid)];
+        const feishuEl = card.querySelector(`[data-field="${role}_feishu"]`);
+        if (dirHit && dirHit.feishu_open_id && feishuEl) {
+          feishuEl.value = dirHit.feishu_open_id;
+        }
       });
     });
     const rmBtn = card.querySelector('[data-remove-mod]');
@@ -2247,7 +2273,11 @@ async function loadRequirementsCountBadge() {
 async function loadRequirements(skipAutoSelect = false) {
   try {
     const st = $('req-status-filter') ? $('req-status-filter').value : '';
-    const q = st ? `?status=${encodeURIComponent(st)}` : '';
+    const gid = $('req-group-filter') ? $('req-group-filter').value : '';
+    const qs = new URLSearchParams();
+    if (st) qs.set('status', st);
+    if (gid) qs.set('app_group_id', gid);
+    const q = qs.toString() ? `?${qs.toString()}` : '';
     const d = await apiGet('/api/product/requirements' + q);
     state.reqsItems = d.items || [];
     if ($('nav-reqs-count')) $('nav-reqs-count').textContent = String(state.reqsItems.length);
@@ -2270,9 +2300,15 @@ async function loadRequirements(skipAutoSelect = false) {
       const bugTag = Number(r.open_defect_count || 0) > 0
         ? `<span class="pill pill-err pill-nodot">🐞 ${esc(r.open_defect_count)} Bug</span>`
         : '';
+      const groupBadge = r.app_group_code
+        ? `<span class="pill pill-nodot mono" style="font-size:10.5px;padding:1px 6px;background:#eef2ff;color:#3730a3;" title="${esc(r.app_group_name || r.app_group_code)}">${esc(r.app_group_code)}</span>`
+        : '';
       btn.innerHTML = `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;">
-          <span class="mono" style="font-size:12px;font-weight:700;color:var(--lark-blue);">${esc(r.code)}</span>
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+            ${groupBadge}
+            <span class="mono" style="font-size:12px;font-weight:700;color:var(--lark-blue);">${esc(r.code)}</span>
+          </div>
           ${renderPill(REQ_STATUS_META[r.status], r.status)}
         </div>
         <h4>${esc(r.title)}</h4>
@@ -3220,29 +3256,61 @@ function renderRequirementDetail(detail) {
 }
 
 // Create New Requirement Modal
-function openNewReqModal() {
+function renderNewReqProjectCheckboxes(groupId) {
   const box = $('req-project-checkboxes');
-  if (box) {
-    if (!state.projects.length) {
-      box.innerHTML = '<span class="card-sub">尚未加载到项目列表（提交后 AI 将自动读取全部已启用项目）</span>';
-    } else {
-      box.innerHTML = state.projects.map(p => `
-        <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;padding:4px 8px;background:#fff;border:1px solid var(--border-line);border-radius:6px;">
-          <input type="checkbox" name="project_ids" value="${esc(p.id)}" style="width:auto;">
-          <span>${esc(p.label)} <span class="mono" style="font-size:11px;color:var(--ink-muted);">(${esc(p.path)})</span></span>
-        </label>
-      `).join('');
+  if (!box) return;
+  let candidates = state.projects || [];
+  if (groupId) {
+    const g = (state.appGroups || []).find(x => String(x.id) === String(groupId));
+    if (g && Array.isArray(g.project_ids) && g.project_ids.length) {
+      const allowed = new Set(g.project_ids.map(Number));
+      candidates = candidates.filter(p => allowed.has(Number(p.id)));
     }
+  }
+  if (!candidates.length) {
+    box.innerHTML = '<span class="card-sub">尚未加载到匹配仓库（提交后 AI 将自动读取项目下属仓库）</span>';
+    return;
+  }
+  box.innerHTML = candidates.map(p => `
+    <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;padding:4px 8px;background:#fff;border:1px solid var(--border-line);border-radius:6px;">
+      <input type="checkbox" name="project_ids" value="${esc(p.id)}" style="width:auto;">
+      <span>${esc(p.label)} <span class="mono" style="font-size:11px;color:var(--ink-muted);">(${esc(p.path)})</span></span>
+    </label>
+  `).join('');
+}
+
+async function openNewReqModal() {
+  if (!state.appGroups.length) {
+    await loadAppGroups();
+  }
+  const gSel = $('req-new-app-group');
+  if (gSel) {
+    const enabledGroups = (state.appGroups || []).filter(g => g.enabled);
+    const curFilter = $('req-group-filter')?.value || '';
+    gSel.innerHTML = '<option value="">自动 / 不限定业务项目</option>' +
+      enabledGroups.map(g => `<option value="${esc(g.id)}">[${esc(g.code)}] ${esc(g.name)}</option>`).join('');
+    if (curFilter) {
+      gSel.value = curFilter;
+    } else if (enabledGroups.length === 1) {
+      gSel.value = String(enabledGroups[0].id);
+    }
+    renderNewReqProjectCheckboxes(gSel.value);
+  } else {
+    renderNewReqProjectCheckboxes('');
   }
   $('modal-new-req').showModal();
 }
 
+if ($('req-new-app-group')) {
+  $('req-new-app-group').addEventListener('change', e => renderNewReqProjectCheckboxes(e.target.value));
+}
 if ($('btn-open-new-req')) $('btn-open-new-req').addEventListener('click', openNewReqModal);
 if ($('btn-topbar-new-req')) $('btn-topbar-new-req').addEventListener('click', openNewReqModal);
 if ($('btn-close-new-req')) $('btn-close-new-req').addEventListener('click', () => $('modal-new-req').close());
 if ($('btn-cancel-new-req')) $('btn-cancel-new-req').addEventListener('click', () => $('modal-new-req').close());
 if ($('btn-reload-reqs')) $('btn-reload-reqs').addEventListener('click', () => loadRequirements(false));
 if ($('req-status-filter')) $('req-status-filter').addEventListener('change', () => loadRequirements(false));
+if ($('req-group-filter')) $('req-group-filter').addEventListener('change', () => loadRequirements(false));
 
 if ($('form-new-req')) {
   $('form-new-req').addEventListener('submit', async e => {
@@ -3252,11 +3320,13 @@ if ($('form-new-req')) {
     btn.textContent = 'AI 正在跨仓规划并生成契约...';
     const fd = new FormData(e.target);
     const pids = fd.getAll('project_ids').map(Number).filter(n => n > 0);
+    const agRaw = String(fd.get('app_group_id') || '').trim();
     try {
       const res = await apiPost('/api/product/requirements', {
         title: String(fd.get('title') || ''),
         description: String(fd.get('description') || ''),
         project_ids: pids,
+        app_group_id: agRaw ? Number(agRaw) : null,
       });
       $('modal-new-req').close();
       e.target.reset();
@@ -3277,10 +3347,27 @@ if ($('form-new-req')) {
   });
 }
 
-// Admin: Independent QA Account Management
+// Admin: Independent QA Account Management (with FR-006 multi-project scoping)
+function renderQaCreateGroupsBox() {
+  const box = $('qa-create-groups-box');
+  if (!box) return;
+  const groups = state.appGroups || [];
+  if (!groups.length) {
+    box.innerHTML = '<span class="card-sub">尚未创建业务项目（留空代表全局 QA）</span>';
+    return;
+  }
+  box.innerHTML = groups.map(g => `
+    <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;cursor:pointer;padding:3px 8px;background:#fff;border:1px solid var(--border-line);border-radius:6px;">
+      <input type="checkbox" name="app_group_ids" value="${esc(g.id)}" style="width:auto;">
+      <span><strong class="mono">${esc(g.code)}</strong> ${esc(g.name)}</span>
+    </label>
+  `).join('');
+}
+
 async function loadQaUsers() {
   const wrap = $('qa-users-list');
   if (!wrap || !state.isAdmin) return;
+  renderQaCreateGroupsBox();
   try {
     const d = await apiGet('/api/product/users');
     const items = d.items || [];
@@ -3288,8 +3375,13 @@ async function loadQaUsers() {
       wrap.innerHTML = '<div class="card-sub">尚未创建独立测试人员（QA）账号，请在下方表单创建。</div>';
       return;
     }
+    const gMap = Object.fromEntries((state.appGroups || []).map(g => [Number(g.id), g]));
     wrap.innerHTML = '';
     for (const u of items) {
+      const gids = Array.isArray(u.app_group_ids) ? u.app_group_ids : [];
+      const groupTags = gids.length
+        ? gids.map(id => `<span class="pill pill-info pill-nodot mono" style="font-size:11px;">${esc(gMap[id]?.code || ('#' + id))}</span>`).join(' ')
+        : '<span class="pill pill-nodot" style="font-size:11px;">全局项目可见</span>';
       const row = document.createElement('div');
       row.className = 'qa-user-row';
       row.innerHTML = `
@@ -3297,13 +3389,35 @@ async function loadQaUsers() {
           <strong>${esc(u.display_name)}</strong>
           <span class="mono" style="margin-left:6px;color:var(--ink-secondary);">${esc(u.username)}</span>
           <span class="pill ${u.enabled ? 'pill-ok' : 'pill-err'} pill-nodot" style="margin-left:6px;">${u.enabled ? '已启用' : '已停用'}</span>
+          <span style="margin-left:6px;">${groupTags}</span>
           ${u.feishu_open_id ? `<span class="mono" style="margin-left:6px;font-size:11px;color:var(--ink-muted);">${esc(u.feishu_open_id)}</span>` : ''}
         </div>
-        <div style="display:flex;gap:6px;">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-outline btn-sm btn-qa-groups">分配项目</button>
           <button type="button" class="btn btn-outline btn-sm btn-qa-reset-pw">重置密码</button>
           <button type="button" class="btn btn-outline btn-sm btn-qa-toggle">${u.enabled ? '停用' : '启用'}</button>
         </div>
       `;
+      row.querySelector('.btn-qa-groups').onclick = async () => {
+        const hint = (state.appGroups || []).map(g => `${g.code}(${g.id})`).join(', ');
+        const curCodes = gids.map(id => gMap[id]?.code || String(id)).join(',');
+        const input = window.prompt(
+          `为 ${u.display_name} (${u.username}) 分配负责的业务项目代号或 ID（逗号分隔；留空表示全局可见）：\n可选项目：${hint || '暂无'}`,
+          curCodes
+        );
+        if (input === null) return;
+        const tokens = input.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
+        const nextIds = [];
+        for (const tk of tokens) {
+          const hit = (state.appGroups || []).find(g => g.code.toUpperCase() === tk.toUpperCase() || String(g.id) === tk);
+          if (hit && !nextIds.includes(hit.id)) nextIds.push(hit.id);
+        }
+        try {
+          await apiPut(`/api/product/users/${u.id}`, { app_group_ids: nextIds });
+          showToast(`已更新 ${u.username} 的归属业务项目`);
+          loadQaUsers();
+        } catch (err) { showToast(err.message, true); }
+      };
       row.querySelector('.btn-qa-toggle').onclick = async () => {
         try {
           await apiPut(`/api/product/users/${u.id}`, { enabled: !u.enabled });
@@ -3326,11 +3440,12 @@ async function loadQaUsers() {
   }
 }
 
-if ($('btn-reload-qa-users')) $('btn-reload-qa-users').addEventListener('click', loadQaUsers);
+if ($('btn-reload-qa-users')) $('btn-reload-qa-users').addEventListener('click', () => loadAppGroups().then(() => loadQaUsers()));
 if ($('form-create-qa-user')) {
   $('form-create-qa-user').addEventListener('submit', async e => {
     e.preventDefault();
     const fd = new FormData(e.target);
+    const gids = fd.getAll('app_group_ids').map(Number).filter(n => n > 0);
     try {
       const res = await apiPost('/api/product/users', {
         username: String(fd.get('username') || '').trim(),
@@ -3338,12 +3453,235 @@ if ($('form-create-qa-user')) {
         password: String(fd.get('password') || ''),
         role: 'qa',
         feishu_open_id: String(fd.get('feishu_open_id') || '').trim(),
+        app_group_ids: gids,
       });
       showToast(res.message || 'QA 账号创建成功');
       e.target.reset();
       loadQaUsers();
     } catch (err) {
       showToast('创建 QA 账号失败: ' + err.message, true);
+    }
+  });
+}
+
+// ---------------- FR-006: Business Workspaces (App Groups) & Global Person Directory ----------------
+async function loadAppGroups() {
+  try {
+    const d = await apiGet('/api/product/app-groups');
+    state.appGroups = d.items || [];
+    const sel = $('req-group-filter');
+    if (sel) {
+      const prev = sel.value;
+      sel.innerHTML = '<option value="">全部业务项目</option>' +
+        state.appGroups.map(g => `<option value="${esc(g.id)}">[${esc(g.code)}] ${esc(g.name)}</option>`).join('');
+      if (prev && state.appGroups.some(g => String(g.id) === prev)) {
+        sel.value = prev;
+      }
+    }
+    renderAppGroupsGrid();
+    renderQaCreateGroupsBox();
+  } catch (_) {}
+}
+
+function renderAppGroupsGrid() {
+  const wrap = $('app-groups-grid');
+  if (!wrap) return;
+  if (!state.appGroups.length) {
+    wrap.innerHTML = '<div class="empty-state" style="grid-column:1/-1;padding:20px 12px;"><h4>尚未创建业务项目工作区</h4><p>点击右上角「＋ 新建业务项目」，将前后端仓库与独立飞书群绑定隔离。</p></div>';
+    return;
+  }
+  const projMap = Object.fromEntries((state.projects || []).map(p => [Number(p.id), p]));
+  wrap.innerHTML = '';
+  for (const g of state.appGroups) {
+    const repoTags = (g.project_ids || []).map(pid => {
+      const p = projMap[Number(pid)];
+      return `<span class="path-tag">${esc(p ? p.label : ('仓库#' + pid))}</span>`;
+    }).join('') || '<span class="path-tag">暂未关联仓库</span>';
+    const chatTags = (g.feishu_chat_ids || []).map(c => `<code class="mono" style="font-size:11px;background:#eef2ff;padding:1px 5px;border-radius:4px;">${esc(c)}</code>`).join(' ') || '<span style="color:var(--ink-muted);font-size:12px;">未绑定飞书群</span>';
+    const card = document.createElement('div');
+    card.className = 'managed-proj-card';
+    card.innerHTML = `
+      <div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="pill pill-info pill-nodot mono">${esc(g.code)}</span>
+            <strong style="font-size:14.5px;">${esc(g.name)}</strong>
+            ${g.enabled ? '<span class="pill pill-ok">已启用</span>' : '<span class="pill pill-warn">已停用</span>'}
+          </div>
+          <span class="card-sub" style="margin:0;">前缀 <code class="mono">${esc(g.code)}-YYYYMMDD-001</code></span>
+        </div>
+        ${g.description ? `<div class="card-sub" style="margin-bottom:6px;">${esc(g.description)}</div>` : ''}
+        <div class="proj-meta" style="margin-bottom:6px;">
+          <div>飞书群路由：${chatTags}</div>
+        </div>
+        <div class="managed-proj-tags">
+          <span style="font-size:11.5px;color:var(--ink-muted);margin-right:2px;">归属仓库:</span>
+          ${repoTags}
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;border-top:1px solid var(--border-card);padding-top:10px;">
+        <button type="button" class="btn btn-outline btn-sm btn-edit-app-group">编辑项目与群绑定</button>
+        <button type="button" class="btn btn-ghost btn-sm btn-del-app-group" style="color:var(--ink-muted);">删除</button>
+      </div>
+    `;
+    card.querySelector('.btn-edit-app-group').onclick = () => openAppGroupModal(g);
+    card.querySelector('.btn-del-app-group').onclick = async () => {
+      if (!window.confirm(`确认删除业务项目「${g.name} (${g.code})」吗？\n\n不会删除底层的 GitLab 仓库与历史需求单。`)) return;
+      try {
+        const res = await apiDelete(`/api/product/app-groups/${g.id}`);
+        showToast(res.message || '已删除业务项目');
+        await loadAppGroups();
+      } catch (err) { showToast('删除失败: ' + err.message, true); }
+    };
+    wrap.appendChild(card);
+  }
+}
+
+function openAppGroupModal(group = null) {
+  const modal = $('modal-app-group');
+  const form = $('form-app-group');
+  const box = $('app-group-projects-box');
+  if (!modal || !form) return;
+  $('modal-app-group-title').textContent = group ? `编辑业务项目 · ${group.name}` : '新建业务项目工作区';
+  form.elements.group_id.value = group ? String(group.id) : '';
+  form.elements.code.value = group ? group.code : '';
+  form.elements.name.value = group ? group.name : '';
+  form.elements.description.value = group ? (group.description || '') : '';
+  form.elements.feishu_chat_ids.value = group ? (group.feishu_chat_ids || []).join(', ') : '';
+  form.elements.enabled.checked = group ? Boolean(group.enabled) : true;
+  const selectedPids = new Set((group?.project_ids || []).map(Number));
+  if (box) {
+    box.innerHTML = (state.projects || []).length
+      ? state.projects.map(p => `
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;padding:4px 8px;background:#fff;border:1px solid var(--border-line);border-radius:6px;">
+            <input type="checkbox" name="project_ids" value="${esc(p.id)}" ${selectedPids.has(Number(p.id)) ? 'checked' : ''} style="width:auto;">
+            <span>${esc(p.label)} <span class="mono" style="font-size:11px;color:var(--ink-muted);">(${esc(p.path)})</span></span>
+          </label>
+        `).join('')
+      : '<span class="card-sub">尚未接入代码仓库</span>';
+  }
+  modal.showModal();
+}
+
+if ($('btn-new-app-group')) $('btn-new-app-group').addEventListener('click', () => openAppGroupModal(null));
+if ($('btn-close-app-group')) $('btn-close-app-group').addEventListener('click', () => $('modal-app-group').close());
+if ($('btn-cancel-app-group')) $('btn-cancel-app-group').addEventListener('click', () => $('modal-app-group').close());
+if ($('form-app-group')) {
+  $('form-app-group').addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const gid = String(fd.get('group_id') || '').trim();
+    const chats = String(fd.get('feishu_chat_ids') || '').split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
+    const pids = fd.getAll('project_ids').map(Number).filter(n => n > 0);
+    const payload = {
+      code: String(fd.get('code') || '').trim().toUpperCase(),
+      name: String(fd.get('name') || '').trim(),
+      description: String(fd.get('description') || '').trim(),
+      feishu_chat_ids: chats,
+      project_ids: pids,
+      enabled: Boolean(e.target.elements.enabled.checked),
+    };
+    try {
+      const res = gid
+        ? await apiPut(`/api/product/app-groups/${encodeURIComponent(gid)}`, payload)
+        : await apiPost('/api/product/app-groups', payload);
+      showToast(res.message || '业务项目已保存');
+      $('modal-app-group').close();
+      await loadAppGroups();
+    } catch (err) {
+      showToast('保存业务项目失败: ' + err.message, true);
+    }
+  });
+}
+
+async function loadPersonDirectory() {
+  if (!state.isAdmin) return;
+  try {
+    const d = await apiGet('/api/product/person-directory');
+    state.personDirectory = d.items || [];
+    state.personDirGitLabMembers = d.gitlab_members || [];
+    state.personDirMap = Object.fromEntries(state.personDirectory.map(x => [Number(x.gitlab_user_id), x]));
+    renderPersonDirectory();
+  } catch (_) {}
+}
+
+function renderPersonDirectory() {
+  const wrap = $('person-directory-list');
+  const pick = $('person-dir-gitlab-pick');
+  if (pick) {
+    pick.innerHTML = '<option value="">-- 从已接入仓库成员选择或手动填写 --</option>' +
+      (state.personDirGitLabMembers || []).map(m =>
+        `<option value="${esc(m.id)}|${esc(m.username)}|${esc(m.name)}">@${esc(m.username)} · ${esc(m.name)} (UID ${esc(m.id)})</option>`
+      ).join('');
+  }
+  if (!wrap) return;
+  if (!state.personDirectory.length) {
+    wrap.innerHTML = '<div class="card-sub">尚未录入人员映射，可在下方表单一次绑定，全平台模块分工自动复用。</div>';
+    return;
+  }
+  wrap.innerHTML = `<div style="display:flex;flex-wrap:wrap;gap:8px;">${state.personDirectory.map(p => `
+    <div style="display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border:1px solid var(--border-card);border-radius:8px;background:#fafbff;font-size:12.5px;">
+      <span><strong>${esc(p.display_name || p.gitlab_username)}</strong> <code class="mono" style="color:var(--lark-blue);">@${esc(p.gitlab_username)}</code> <span class="mono" style="color:var(--ink-muted);">(UID ${esc(p.gitlab_user_id)})</span></span>
+      ${p.feishu_open_id ? `<code class="mono" style="font-size:11px;background:#e6f4ff;padding:1px 6px;border-radius:4px;">${esc(p.feishu_open_id)}</code>` : '<span style="color:#b45309;font-size:11.5px;">未绑飞书</span>'}
+      <button type="button" class="btn btn-ghost btn-sm btn-edit-person" data-uid="${esc(p.gitlab_user_id)}" style="padding:1px 6px;font-size:11.5px;">编辑</button>
+      <button type="button" class="btn btn-ghost btn-sm btn-del-person" data-uid="${esc(p.gitlab_user_id)}" style="padding:1px 6px;font-size:11.5px;color:var(--ink-muted);">✕</button>
+    </div>
+  `).join('')}</div>`;
+  wrap.querySelectorAll('.btn-edit-person').forEach(btn => {
+    btn.onclick = () => {
+      const hit = state.personDirMap[Number(btn.dataset.uid)];
+      const form = $('form-person-directory');
+      if (!hit || !form) return;
+      form.elements.gitlab_user_id.value = hit.gitlab_user_id;
+      form.elements.gitlab_username.value = hit.gitlab_username || '';
+      form.elements.display_name.value = hit.display_name || '';
+      form.elements.feishu_open_id.value = hit.feishu_open_id || '';
+      form.elements.feishu_open_id.focus();
+    };
+  });
+  wrap.querySelectorAll('.btn-del-person').forEach(btn => {
+    btn.onclick = async () => {
+      const uid = Number(btn.dataset.uid);
+      if (!window.confirm(`确认从全局人员名录移除 UID ${uid} 吗？`)) return;
+      try {
+        await apiDelete(`/api/product/person-directory/${uid}`);
+        showToast('已从人员名录移除');
+        loadPersonDirectory();
+      } catch (err) { showToast('移除失败: ' + err.message, true); }
+    };
+  });
+}
+
+if ($('btn-reload-person-dir')) $('btn-reload-person-dir').addEventListener('click', loadPersonDirectory);
+if ($('person-dir-gitlab-pick')) {
+  $('person-dir-gitlab-pick').addEventListener('change', e => {
+    if (!e.target.value) return;
+    const [uid, uname, name] = e.target.value.split('|');
+    const form = $('form-person-directory');
+    if (!form) return;
+    form.elements.gitlab_user_id.value = uid;
+    form.elements.gitlab_username.value = uname;
+    form.elements.display_name.value = name || uname;
+    const hit = state.personDirMap[Number(uid)];
+    form.elements.feishu_open_id.value = hit?.feishu_open_id || '';
+  });
+}
+if ($('form-person-directory')) {
+  $('form-person-directory').addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      const res = await apiPost('/api/product/person-directory', {
+        gitlab_user_id: Number(fd.get('gitlab_user_id')),
+        gitlab_username: String(fd.get('gitlab_username') || '').trim(),
+        display_name: String(fd.get('display_name') || '').trim(),
+        feishu_open_id: String(fd.get('feishu_open_id') || '').trim(),
+      });
+      showToast(res.message || '人员映射已保存');
+      e.target.reset();
+      await loadPersonDirectory();
+    } catch (err) {
+      showToast('保存失败: ' + err.message, true);
     }
   });
 }

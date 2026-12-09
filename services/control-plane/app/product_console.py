@@ -2293,12 +2293,28 @@ def product_save_project_modules(project_id: int, body: ProjectModulesUpdateRequ
         if proc.returncode != 0:
             raise HTTPException(500, f"保存模块责任矩阵失败: {proc.stderr.strip()}")
 
+    try:
+        from . import requirement_engine
+        for mod in normalized:
+            for rk in ("owner", "reviewer"):
+                p_obj = mod.get(rk) or {}
+                if isinstance(p_obj, dict) and isinstance(p_obj.get("id"), int) and p_obj.get("feishu_open_id"):
+                    requirement_engine.upsert_person_directory(
+                        gitlab_user_id=int(p_obj["id"]),
+                        gitlab_username=str(p_obj.get("username") or ""),
+                        display_name=str(p_obj.get("name") or p_obj.get("username") or ""),
+                        feishu_open_id=str(p_obj["feishu_open_id"]),
+                        notes="保存模块分工时自动同步",
+                    )
+    except Exception:
+        pass
+
     return {
         "ok": True,
         "project_id": project_id,
         "version": new_ver,
         "modules": normalized,
-        "message": f"模块责任矩阵已保存（配置版本 v{new_ver}，共 {len(normalized)} 个模块）",
+        "message": f"模块责任矩阵已保存（配置版本 v{new_ver}，共 {len(normalized)} 个模块，已同步全局人员名录）",
     }
 
 
@@ -2378,6 +2394,7 @@ class CreateRequirementRequest(BaseModel):
     title: str = Field(min_length=2, max_length=200)
     description: str = Field(default="", max_length=8000)
     project_ids: list[int] = Field(default_factory=list, max_length=20)
+    app_group_id: int | None = Field(default=None, ge=1)
     source_chat_id: str = Field(default="", max_length=128)
 
 
@@ -2449,26 +2466,182 @@ def _scoped_detail(req_id: str, request: Request) -> dict:
     from . import requirement_engine
     role = getattr(request.state, "console_role", "admin")
     sess = _current_gitlab_session(request)
+    qa_gids = getattr(request.state, "qa_app_group_ids", None) or []
     return requirement_engine.get_requirement_detail(
         str(req_id),
         role=role,
         gl_user=sess.get("user") if sess else None,
         gl_token=sess.get("access_token") if sess else None,
+        qa_app_group_ids=qa_gids,
     )
 
 
-@router.get("/requirements")
-def v2_list_requirements(request: Request, status: str | None = Query(default=None), limit: int = Query(default=50, ge=1, le=200)):
+class AppGroupPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    code: str = Field(min_length=2, max_length=16)
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=500)
+    feishu_chat_ids: list[str] = Field(default_factory=list, max_length=20)
+    project_ids: list[int] = Field(default_factory=list, max_length=50)
+    enabled: bool = True
+
+
+class PersonDirectoryPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    gitlab_user_id: int = Field(ge=1)
+    gitlab_username: str = Field(default="", max_length=120)
+    display_name: str = Field(default="", max_length=120)
+    feishu_open_id: str = Field(default="", max_length=128)
+    email: str = Field(default="", max_length=160)
+    notes: str = Field(default="", max_length=300)
+
+
+@router.get("/app-groups")
+def v2_list_app_groups(request: Request):
     from . import requirement_engine
     role = getattr(request.state, "console_role", "admin")
     sess = _current_gitlab_session(request)
+    qa_gids = getattr(request.state, "qa_app_group_ids", None) or []
+    items = requirement_engine.list_app_groups(
+        role=role,
+        gl_user=sess.get("user") if sess else None,
+        gl_token=sess.get("access_token") if sess else None,
+        qa_app_group_ids=qa_gids,
+    )
+    return {"items": items}
+
+
+@router.post("/app-groups")
+def v2_create_app_group(body: AppGroupPayload, request: Request):
+    from . import requirement_engine
+    actor = getattr(request.state, "console_user", None) or "admin"
+    try:
+        item = requirement_engine.save_app_group(
+            code=body.code,
+            name=body.name,
+            description=body.description,
+            feishu_chat_ids=body.feishu_chat_ids,
+            project_ids=body.project_ids,
+            enabled=body.enabled,
+            actor_name=str(actor),
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except Exception as exc:
+        if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
+            raise HTTPException(409, f"业务项目代号 {body.code.upper()} 已存在") from None
+        raise HTTPException(500, f"创建业务项目失败: {exc}") from None
+    return {"ok": True, "item": item, "message": f"已创建业务项目「{item['name']} ({item['code']})」"}
+
+
+@router.put("/app-groups/{group_id}")
+def v2_update_app_group(group_id: int, body: AppGroupPayload, request: Request):
+    from . import requirement_engine
+    actor = getattr(request.state, "console_user", None) or "admin"
+    try:
+        item = requirement_engine.save_app_group(
+            group_id=group_id,
+            code=body.code,
+            name=body.name,
+            description=body.description,
+            feishu_chat_ids=body.feishu_chat_ids,
+            project_ids=body.project_ids,
+            enabled=body.enabled,
+            actor_name=str(actor),
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except Exception as exc:
+        if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
+            raise HTTPException(409, f"业务项目代号 {body.code.upper()} 已存在") from None
+        raise HTTPException(500, f"更新业务项目失败: {exc}") from None
+    return {"ok": True, "item": item, "message": f"已更新业务项目「{item['name']} ({item['code']})」"}
+
+
+@router.delete("/app-groups/{group_id}")
+def v2_delete_app_group(group_id: int):
+    from . import requirement_engine
+    if not requirement_engine.delete_app_group(group_id):
+        raise HTTPException(404, "业务项目不存在")
+    return {"ok": True, "message": "业务项目已删除（原有代码仓库与历史需求保留）"}
+
+
+@router.get("/person-directory")
+def v2_list_person_directory():
+    from . import requirement_engine
+    items = requirement_engine.list_person_directory()
+    seen: dict[int, dict] = {}
+    for p in _db_query("SELECT gitlab_project_id FROM projects ORDER BY id"):
+        try:
+            members = _gitlab_get(f"/api/v4/projects/{int(p['gitlab_project_id'])}/members/all?per_page=50")
+            if isinstance(members, list):
+                for m in members:
+                    uid = m.get("id")
+                    uname = str(m.get("username") or "")
+                    if (
+                        not isinstance(uid, int)
+                        or m.get("state") != "active"
+                        or m.get("bot") is True
+                        or uname.startswith("project_")
+                        or uname in ("fde-ci", "fde-bot")
+                    ):
+                        continue
+                    if uid not in seen:
+                        seen[uid] = {
+                            "id": uid,
+                            "username": uname,
+                            "name": str(m.get("name") or uname),
+                        }
+        except Exception:
+            continue
+    return {"items": items, "gitlab_members": sorted(seen.values(), key=lambda x: x["id"])}
+
+
+@router.post("/person-directory")
+def v2_upsert_person_directory(body: PersonDirectoryPayload):
+    from . import requirement_engine
+    try:
+        item = requirement_engine.upsert_person_directory(
+            gitlab_user_id=body.gitlab_user_id,
+            gitlab_username=body.gitlab_username,
+            display_name=body.display_name,
+            feishu_open_id=body.feishu_open_id,
+            email=body.email,
+            notes=body.notes,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return {"ok": True, "item": item, "message": f"已保存人员「{item['display_name']} (@{item['gitlab_username'] or item['gitlab_user_id']})」的全局飞书身份"}
+
+
+@router.delete("/person-directory/{gitlab_user_id}")
+def v2_delete_person_directory(gitlab_user_id: int):
+    from . import requirement_engine
+    if not requirement_engine.delete_person_directory(gitlab_user_id):
+        raise HTTPException(404, "名录记录不存在")
+    return {"ok": True, "message": "已从全局人员名录移除"}
+
+
+@router.get("/requirements")
+def v2_list_requirements(
+    request: Request,
+    status: str | None = Query(default=None),
+    app_group_id: int | None = Query(default=None, ge=1),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    from . import requirement_engine
+    role = getattr(request.state, "console_role", "admin")
+    sess = _current_gitlab_session(request)
+    qa_gids = getattr(request.state, "qa_app_group_ids", None) or []
     try:
         items = requirement_engine.list_requirements(
             status=status,
+            app_group_id=app_group_id,
             limit=limit,
             role=role,
             gl_user=sess.get("user") if sess else None,
             gl_token=sess.get("access_token") if sess else None,
+            qa_app_group_ids=qa_gids,
         )
     except Exception as exc:
         raise HTTPException(500, f"读取需求列表失败: {exc}") from None
@@ -2484,6 +2657,7 @@ def v2_create_requirement(body: CreateRequirementRequest, request: Request):
             title=body.title,
             description=body.description,
             project_ids=body.project_ids or None,
+            app_group_id=body.app_group_id,
             reporter_name=str(actor),
             source_chat_id=body.source_chat_id,
         )
@@ -2504,11 +2678,13 @@ def v2_my_todos(request: Request):
     from . import requirement_engine
     role = getattr(request.state, "console_role", "admin")
     sess = _current_gitlab_session(request)
+    qa_gids = getattr(request.state, "qa_app_group_ids", None) or []
     try:
         return requirement_engine.get_my_todos(
             role=role,
             gl_user=sess.get("user") if sess else None,
             gl_token=sess.get("access_token") if sess else None,
+            qa_app_group_ids=qa_gids,
         )
     except Exception as exc:
         raise HTTPException(500, f"读取我的待办失败: {exc}") from None

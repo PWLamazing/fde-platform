@@ -97,11 +97,21 @@ def register(app,git_request):
         if not headers:
             return None
         title, description = command(message)
+        reporter_name = '飞书群成员'
         with app.state.pool.connection() as conn:
-            _, binding = journal._resolve_binding(conn, relay, message)
+            try:
+                _, binding = journal._resolve_binding(conn, relay, message)
+                role, reporter_label = parse_binding_role(binding.get('reason'))
+                reporter_name = reporter_label or str(binding.get('gitlab_username') or '飞书群成员')
+            except IntakeError:
+                ag_row = conn.execute(
+                    "SELECT code, name FROM app_groups WHERE enabled = true AND feishu_chat_ids ? %s LIMIT 1",
+                    (message.chat_id,),
+                ).fetchone()
+                if not ag_row:
+                    raise
+                reporter_name = f"{ag_row['name']}({ag_row['code']})群成员"
             projects = conn.execute('SELECT id, path FROM projects ORDER BY id').fetchall()
-        role, reporter_label = parse_binding_role(binding.get('reason'))
-        reporter_name = reporter_label or str(binding.get('gitlab_username') or 'feishu-user')
 
         # Only pin a single project if the message explicitly wrote `仓库：xxx`
         explicit_pids = []

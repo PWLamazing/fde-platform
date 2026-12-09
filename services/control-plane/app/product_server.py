@@ -114,6 +114,7 @@ def _is_member_allowed(method: str, path: str, role: str = "member") -> bool:
         "/api/product/auth/status",
         "/api/product/overview",
         "/api/product/projects",
+        "/api/product/app-groups",
         "/api/product/knowledge",
         "/api/product/requirements",
         "/api/product/my-todos",
@@ -225,6 +226,12 @@ async def product_boundary(request: Request, call_next):
     request.state.console_role = role
     request.state.console_auth_mode = auth_mode
     request.state.gitlab_user = gl_user
+    qa_group_ids: list[int] = []
+    if role in ("qa", "pm", "operator") and user:
+        u_row = console_auth.get_console_user(user)
+        if u_row:
+            qa_group_ids = list(u_row.get("app_group_ids") or [])
+    request.state.qa_app_group_ids = qa_group_ids
 
     if not is_public and not user:
         accept = request.headers.get("accept", "")
@@ -351,6 +358,7 @@ class CreateConsoleUserRequest(BaseModel):
     password: str = Field(min_length=6, max_length=128)
     role: str = Field(default="qa", pattern=r"^(qa|pm|operator)$")
     feishu_open_id: str = Field(default="", max_length=128)
+    app_group_ids: list[int] = Field(default_factory=list, max_length=50)
 
 
 class UpdateConsoleUserRequest(BaseModel):
@@ -358,6 +366,7 @@ class UpdateConsoleUserRequest(BaseModel):
     display_name: str | None = Field(default=None, min_length=1, max_length=120)
     password: str | None = Field(default=None, min_length=6, max_length=128)
     feishu_open_id: str | None = Field(default=None, max_length=128)
+    app_group_ids: list[int] | None = Field(default=None, max_length=50)
     enabled: bool | None = None
 
 
@@ -372,6 +381,7 @@ def create_platform_user(body: CreateConsoleUserRequest):
         user = console_auth.create_console_user(
             body.username, body.display_name, body.password,
             role=body.role, feishu_open_id=body.feishu_open_id,
+            app_group_ids=body.app_group_ids,
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
@@ -390,6 +400,7 @@ def update_platform_user(user_id: int, body: UpdateConsoleUserRequest):
             display_name=body.display_name,
             password=body.password,
             feishu_open_id=body.feishu_open_id,
+            app_group_ids=body.app_group_ids,
             enabled=body.enabled,
         )
     except ValueError as exc:

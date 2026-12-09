@@ -228,6 +228,9 @@
         <section id="tab-requirements" class="tab-panel" hidden>
           <div class="toolbar">
             <div class="toolbar-left">
+              <select id="req-group-filter" style="width:185px;">
+                <option value="">全部业务项目</option>
+              </select>
               <select id="req-status-filter" style="width:190px;">
                 <option value="">全部需求状态</option>
                 <option value="contract_review">待确认接口契约</option>
@@ -393,6 +396,64 @@
 
         <!-- TAB 4: PROJECT MANAGEMENT & MODULE OWNERSHIP MATRIX -->
         <section id="tab-register" class="tab-panel" hidden>
+          <!-- STEP 0: BUSINESS WORKSPACES (APP GROUPS) -->
+          <div class="card" style="margin-bottom:18px;">
+            <div class="card-header">
+              <div>
+                <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+                  <span class="step-pill">步骤 0</span>
+                  <h3 style="margin:0;">业务项目工作区（多项目并行 · 飞书群与仓库路由隔离）</h3>
+                </div>
+                <p class="card-sub">将同一业务系统的多个前后端仓库打包为一个业务项目并绑定飞书群 ID。不同业务群 @机器人 提单与只读问答将严格隔离在各自项目仓库内，需求号自动带项目代号前缀（如 <code class="mono">CRM-20261209-001</code>）。</p>
+              </div>
+              <button id="btn-new-app-group" type="button" class="btn btn-primary btn-sm">＋ 新建业务项目</button>
+            </div>
+            <div id="app-groups-grid" class="managed-proj-grid"></div>
+          </div>
+
+          <!-- GLOBAL PERSON DIRECTORY (GITLAB <-> FEISHU OPEN_ID) -->
+          <div class="card" style="margin-bottom:18px;">
+            <div class="card-header">
+              <div>
+                <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+                  <span class="step-pill">人员名录</span>
+                  <h3 style="margin:0;">全局人员身份名录（GitLab 账号 ↔ 飞书 Open ID）</h3>
+                </div>
+                <p class="card-sub">每位研发/审核人全平台只需绑定 1 次飞书 <code class="mono">open_id</code>；跨任意项目、仓库、模块选人时自动带出飞书身份，修改一处全平台同步生效。</p>
+              </div>
+              <button id="btn-reload-person-dir" type="button" class="btn btn-outline btn-sm">刷新名录</button>
+            </div>
+            <div id="person-directory-list" style="margin-bottom:12px;"></div>
+            <form id="form-person-directory" class="form-section" style="margin:0;">
+              <div class="form-row-2">
+                <label class="field-label">快速选择 GitLab 成员（可选）
+                  <select id="person-dir-gitlab-pick">
+                    <option value="">-- 从已接入仓库成员选择或手动填写 --</option>
+                  </select>
+                </label>
+                <label class="field-label">飞书 Open ID（<code class="mono">ou_...</code>）
+                  <input type="text" name="feishu_open_id" class="mono" placeholder="ou_...">
+                </label>
+              </div>
+              <div class="form-row-2" style="margin-top:6px;">
+                <div style="display:grid;grid-template-columns:120px 1fr;gap:8px;">
+                  <label class="field-label">GitLab UID
+                    <input type="number" name="gitlab_user_id" min="1" required placeholder="例如 42">
+                  </label>
+                  <label class="field-label">GitLab 用户名
+                    <input type="text" name="gitlab_username" required placeholder="例如 dev_a">
+                  </label>
+                </div>
+                <div style="display:grid;grid-template-columns:1fr auto;gap:8px;align-items:end;">
+                  <label class="field-label">显示姓名
+                    <input type="text" name="display_name" placeholder="例如 前端-张三">
+                  </label>
+                  <button type="submit" class="btn btn-primary btn-sm" style="height:36px;">保存人员映射</button>
+                </div>
+              </div>
+            </form>
+          </div>
+
           <!-- STEP 1: REGISTERED PROJECTS & BOUNDARY MANAGEMENT -->
           <div class="card" style="margin-bottom:18px;">
             <div class="card-header">
@@ -937,7 +998,11 @@
                       <input type="text" name="feishu_open_id" placeholder="ou_...（可选）">
                     </label>
                   </div>
-                  <div style="display:flex;justify-content:flex-end;">
+                  <div class="field-label" style="margin-top:8px;">
+                    <span>负责的业务项目 <span class="hint">（可多选；全不选则代表全局 QA，可查看全部项目）</span></span>
+                    <div id="qa-create-groups-box" style="display:flex;flex-wrap:wrap;gap:8px;padding:8px 10px;background:var(--bg-subtle);border:1px solid var(--border-card);border-radius:8px;"></div>
+                  </div>
+                  <div style="display:flex;justify-content:flex-end;margin-top:8px;">
                     <button type="submit" class="btn btn-primary btn-sm">＋ 创建 QA 独立账号</button>
                   </div>
                 </form>
@@ -970,6 +1035,11 @@
         </div>
         <button type="button" id="btn-close-new-req" class="btn btn-ghost btn-sm">✕</button>
       </div>
+      <label class="field-label">归属业务项目 <span class="hint">（按项目隔离仓库范围并自动生成项目代号前缀单号）</span>
+        <select id="req-new-app-group" name="app_group_id">
+          <option value="">自动 / 不限定业务项目</option>
+        </select>
+      </label>
       <label class="field-label">业务需求标题
         <input type="text" name="title" required maxlength="200" placeholder="例如：反馈系统新增按关键词搜索历史反馈记录功能">
       </label>
@@ -1150,6 +1220,46 @@
       <div style="display:flex;justify-content:flex-end;gap:8px;">
         <button type="button" id="btn-cancel-edit-proj" class="btn btn-outline">取消</button>
         <button type="submit" class="btn btn-primary">保存变更（生成新版本）</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: CREATE / EDIT APP GROUP (BUSINESS WORKSPACE) -->
+  <dialog id="modal-app-group" class="modal" style="width:600px;">
+    <form id="form-app-group" class="stack-form">
+      <div class="card-header" style="margin-bottom:4px;">
+        <div>
+          <h3 id="modal-app-group-title">新建业务项目工作区</h3>
+          <p class="card-sub">将归属同一业务系统的代码仓库和飞书群绑定在一起，实现多项目并行零串单</p>
+        </div>
+        <button type="button" id="btn-close-app-group" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <input type="hidden" name="group_id">
+      <div class="form-row-2">
+        <label class="field-label">项目代号（大写字母/数字，用作需求号前缀）
+          <input type="text" name="code" class="mono" required pattern="^[A-Za-z][A-Za-z0-9_-]{1,15}$" placeholder="例如 CRM、ERP、FDE">
+        </label>
+        <label class="field-label">业务项目名称
+          <input type="text" name="name" required maxlength="120" placeholder="例如 客户管理系统 (CRM)">
+        </label>
+      </div>
+      <label class="field-label">项目简介（可选）
+        <input type="text" name="description" maxlength="500" placeholder="例如 负责客户资料、商机与跟进模块">
+      </label>
+      <label class="field-label">绑定的飞书群 ID（多个请用逗号分隔，1 个群只能归属 1 个业务项目）
+        <input type="text" name="feishu_chat_ids" class="mono" placeholder="例如 oc_283ff96f8a6fa0537ca80c801bc2d383">
+      </label>
+      <div class="field-label">
+        <span>归属的代码仓库 <span class="hint">（可多选；公共基础库也支持被多个业务项目同时勾选）</span></span>
+        <div id="app-group-projects-box" style="display:flex;flex-wrap:wrap;gap:8px;padding:8px 10px;background:var(--bg-subtle);border:1px solid var(--border-card);border-radius:8px;"></div>
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+        <input type="checkbox" name="enabled" checked style="width:auto;">
+        <span>启用该业务项目（允许飞书群收单与问答路由）</span>
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" id="btn-cancel-app-group" class="btn btn-outline">取消</button>
+        <button type="submit" class="btn btn-primary">保存业务项目</button>
       </div>
     </form>
   </dialog>

@@ -617,29 +617,323 @@ def _feishu_notify(chat_id: str, text: str, mentions: list[tuple[str, str]] | No
         pass
 
 
+def _load_person_directory_map() -> dict[int, dict[str, Any]]:
+    """Load global GitLab UID -> Feishu open_id directory (best-effort)."""
+    try:
+        with _db("console") as conn:
+            rows = conn.execute(
+                "SELECT gitlab_user_id, gitlab_username, display_name, feishu_open_id, email, notes, updated_at "
+                "FROM person_directory ORDER BY gitlab_user_id ASC"
+            ).fetchall()
+        return {int(r["gitlab_user_id"]): dict(r) for r in rows}
+    except Exception:
+        return {}
+
+
+def list_person_directory() -> list[dict[str, Any]]:
+    return list(_load_person_directory_map().values())
+
+
+def upsert_person_directory(
+    *,
+    gitlab_user_id: int,
+    gitlab_username: str = "",
+    display_name: str = "",
+    feishu_open_id: str = "",
+    email: str = "",
+    notes: str = "",
+) -> dict[str, Any]:
+    gid = int(gitlab_user_id)
+    if gid < 1:
+        raise ValueError("GitLab UID 必须为正整数")
+    foid = str(feishu_open_id or "").strip()
+    if foid and not re.fullmatch(r"ou_[a-zA-Z0-9_-]{3,120}", foid):
+        raise ValueError("飞书 Open ID 格式无效（需以 ou_ 开头）")
+    uname = str(gitlab_username or "").strip()[:120]
+    dname = str(display_name or uname or f"UID:{gid}").strip()[:120]
+    with _db("control") as conn:
+        row = conn.execute(
+            """
+            INSERT INTO person_directory (gitlab_user_id, gitlab_username, display_name, feishu_open_id, email, notes, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, now())
+            ON CONFLICT (gitlab_user_id) DO UPDATE SET
+                gitlab_username = CASE WHEN EXCLUDED.gitlab_username <> '' THEN EXCLUDED.gitlab_username ELSE person_directory.gitlab_username END,
+                display_name = CASE WHEN EXCLUDED.display_name <> '' THEN EXCLUDED.display_name ELSE person_directory.display_name END,
+                feishu_open_id = EXCLUDED.feishu_open_id,
+                email = EXCLUDED.email,
+                notes = EXCLUDED.notes,
+                updated_at = now()
+            RETURNING gitlab_user_id, gitlab_username, display_name, feishu_open_id, email, notes, updated_at
+            """,
+            (gid, uname, dname, foid, str(email or "").strip()[:160], str(notes or "").strip()[:300]),
+        ).fetchone()
+    return dict(row)
+
+
+def delete_person_directory(gitlab_user_id: int) -> bool:
+    with _db("control") as conn:
+        res = conn.execute("DELETE FROM person_directory WHERE gitlab_user_id = %s", (int(gitlab_user_id),))
+        return bool(res.rowcount)
+
+
+def seed_person_directory_from_projects() -> int:
+    """Import existing GitLab UID <-> Feishu open_id mappings from registered project modules."""
+    existing = _load_person_directory_map()
+    count = 0
+    for p in _load_registered_projects():
+        cfg = p.get("current_config") or {}
+        for mod in (cfg.get("modules") or []):
+            if not isinstance(mod, dict):
+                continue
+            for rk in ("owner", "reviewer"):
+                person = mod.get(rk) or {}
+                if not isinstance(person, dict):
+                    continue
+                uid = person.get("id")
+                if not isinstance(uid, int) or uid < 1:
+                    continue
+                foid = str(person.get("feishu_open_id") or "").strip()
+                uname = str(person.get("username") or "").strip()
+                dname = str(person.get("name") or uname).strip()
+                cur = existing.get(uid)
+                if cur and cur.get("feishu_open_id"):
+                    continue
+                if not foid and cur:
+                    continue
+                try:
+                    saved = upsert_person_directory(
+                        gitlab_user_id=uid,
+                        gitlab_username=uname,
+                        display_name=dname,
+                        feishu_open_id=foid,
+                        notes="自动从项目模块分工导入",
+                    )
+                    existing[uid] = saved
+                    count += 1
+                except Exception:
+                    continue
+    return count
+
+
+def _normalize_app_group_row(raw: dict[str, Any]) -> dict[str, Any]:
+    d = dict(raw)
+    d["id"] = int(d["id"])
+    d["feishu_chat_ids"] = [str(c).strip() for c in (d.get("feishu_chat_ids") or []) if str(c).strip()]
+    pids: list[int] = []
+    for x in (d.get("project_ids") or []):
+        try:
+            v = int(x)
+            if v >= 1 and v not in pids:
+                pids.append(v)
+        except (TypeError, ValueError):
+            continue
+    d["project_ids"] = pids
+    d["enabled"] = bool(d.get("enabled", True))
+    return d
+
+
+def _load_all_app_groups() -> list[dict[str, Any]]:
+    try:
+        with _db("console") as conn:
+            rows = conn.execute(
+                "SELECT id, code, name, description, feishu_chat_ids, project_ids, enabled, created_at, updated_at "
+                "FROM app_groups ORDER BY id ASC"
+            ).fetchall()
+        return [_normalize_app_group_row(r) for r in rows]
+    except Exception:
+        return []
+
+
+def _resolve_app_group_by_chat(chat_id: str) -> dict[str, Any] | None:
+    cid = str(chat_id or "").strip()
+    if not cid:
+        return None
+    for g in _load_all_app_groups():
+        if g["enabled"] and cid in g["feishu_chat_ids"]:
+            return g
+    return None
+
+
+def _resolve_app_group_by_id(group_id: int | None) -> dict[str, Any] | None:
+    if not group_id:
+        return None
+    for g in _load_all_app_groups():
+        if g["id"] == int(group_id):
+            return g
+    return None
+
+
+def list_app_groups(
+    *,
+    role: str = "admin",
+    gl_user: dict[str, Any] | None = None,
+    gl_token: str | None = None,
+    qa_app_group_ids: list[int] | None = None,
+) -> list[dict[str, Any]]:
+    groups = _load_all_app_groups()
+    if role == "admin":
+        return groups
+    if role in ("qa", "pm", "operator"):
+        if not qa_app_group_ids:
+            return [g for g in groups if g["enabled"]]
+        allowed = {int(x) for x in qa_app_group_ids}
+        return [g for g in groups if g["enabled"] and g["id"] in allowed]
+    if role == "member":
+        allowed_pids = _user_accessible_project_ids(gl_user, gl_token)
+        if allowed_pids is None:
+            return [g for g in groups if g["enabled"]]
+        return [g for g in groups if g["enabled"] and any(pid in allowed_pids for pid in g["project_ids"])]
+    return []
+
+
+def save_app_group(
+    *,
+    group_id: int | None = None,
+    code: str,
+    name: str,
+    description: str = "",
+    feishu_chat_ids: list[str] | None = None,
+    project_ids: list[int] | None = None,
+    enabled: bool = True,
+    actor_name: str = "admin",
+) -> dict[str, Any]:
+    norm_code = str(code or "").strip().upper()
+    if not re.fullmatch(r"[A-Z][A-Z0-9_-]{1,15}", norm_code):
+        raise ValueError("业务项目代号须为 2-16 位大写字母/数字/下划线/短横线，且以字母开头（如 CRM、FDE）")
+    norm_name = str(name or "").strip()[:120]
+    if not norm_name:
+        raise ValueError("业务项目名称不能为空")
+    chats: list[str] = []
+    for raw_c in (feishu_chat_ids or []):
+        c = str(raw_c or "").strip()
+        if not c:
+            continue
+        if not re.fullmatch(r"oc_[A-Za-z0-9_-]{3,120}", c):
+            raise ValueError(f"飞书群 ID `{c}` 格式无效（需以 oc_ 开头）")
+        if c not in chats:
+            chats.append(c)
+    pids: list[int] = []
+    for x in (project_ids or []):
+        v = int(x)
+        if v >= 1 and v not in pids:
+            pids.append(v)
+
+    # Enforce 1 Feishu chat -> at most 1 enabled app group to prevent cross-project routing leaks
+    if enabled and chats:
+        for other in _load_all_app_groups():
+            if group_id and other["id"] == int(group_id):
+                continue
+            if not other["enabled"]:
+                continue
+            overlap = sorted(set(chats) & set(other["feishu_chat_ids"]))
+            if overlap:
+                raise ValueError(f"飞书群 {', '.join(overlap)} 已绑定到业务项目「{other['name']} ({other['code']})」，同一群不能同时绑定两个项目")
+
+    with _db("control") as conn:
+        if group_id:
+            row = conn.execute(
+                """
+                UPDATE app_groups
+                SET code = %s, name = %s, description = %s, feishu_chat_ids = %s,
+                    project_ids = %s, enabled = %s, updated_at = now()
+                WHERE id = %s
+                RETURNING id, code, name, description, feishu_chat_ids, project_ids, enabled, created_at, updated_at
+                """,
+                (norm_code, norm_name, str(description or "").strip()[:500], Jsonb(chats), Jsonb(pids), bool(enabled), int(group_id)),
+            ).fetchone()
+            if not row:
+                raise ValueError("业务项目不存在")
+        else:
+            row = conn.execute(
+                """
+                INSERT INTO app_groups (code, name, description, feishu_chat_ids, project_ids, enabled)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                RETURNING id, code, name, description, feishu_chat_ids, project_ids, enabled, created_at, updated_at
+                """,
+                (norm_code, norm_name, str(description or "").strip()[:500], Jsonb(chats), Jsonb(pids), bool(enabled)),
+            ).fetchone()
+        conn.execute(
+            "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(0,%s,%s,'console.app_group.save','ok',%s)",
+            (actor_name, pids[0] if pids else 1, Jsonb({"app_group_id": int(row["id"]), "code": norm_code, "project_ids": pids, "feishu_chat_ids": chats})),
+        )
+    with _QA_CTX_LOCK:
+        _QA_CTX_CACHE.clear()
+    return _normalize_app_group_row(row)
+
+
+def delete_app_group(group_id: int) -> bool:
+    with _db("control") as conn:
+        res = conn.execute("DELETE FROM app_groups WHERE id = %s", (int(group_id),))
+    with _QA_CTX_LOCK:
+        _QA_CTX_CACHE.clear()
+    return bool(res.rowcount)
+
+
+def ensure_default_app_group() -> dict[str, Any] | None:
+    """Idempotently bootstrap default `FDE` workspace + backfill historical requirements & person directory."""
+    groups = _load_all_app_groups()
+    projects = _load_registered_projects()
+    default_group = groups[0] if groups else None
+    if not groups and projects:
+        settings = _load_settings()
+        raw_chats = str(settings.get("feishu_allowed_chats") or "")
+        chats = [c.strip() for c in raw_chats.split(",") if c.strip().startswith("oc_")]
+        pids = [int(p["id"]) for p in projects]
+        default_group = save_app_group(
+            code="FDE",
+            name="FDE 试点验证项目",
+            description="系统初始化自动归组的默认多仓业务项目，可在项目管理中随时编辑名称、仓库或绑定飞书群。",
+            feishu_chat_ids=chats,
+            project_ids=pids,
+            enabled=True,
+            actor_name="system-bootstrap",
+        )
+    if default_group:
+        try:
+            with _db("control") as conn:
+                conn.execute("UPDATE requirements SET app_group_id = %s WHERE app_group_id IS NULL", (int(default_group["id"]),))
+        except Exception:
+            pass
+    try:
+        seed_person_directory_from_projects()
+    except Exception:
+        pass
+    return default_group
+
+
 def _project_people_mentions(project_config: dict[str, Any], role_key: str = "owner") -> list[tuple[str, str]]:
-    """Collect (feishu_open_id, username) from project modules."""
+    """Collect (feishu_open_id, username) from project modules, prioritizing global person_directory."""
+    pdir = _load_person_directory_map()
     out: list[tuple[str, str]] = []
     for mod in (project_config.get("modules") or []):
         if not isinstance(mod, dict):
             continue
         person = mod.get(role_key) or {}
-        if isinstance(person, dict) and person.get("feishu_open_id"):
-            out.append((str(person["feishu_open_id"]), str(person.get("username") or person.get("name") or "")))
+        if not isinstance(person, dict):
+            continue
+        uid = person.get("id")
+        dir_entry = pdir.get(int(uid)) if isinstance(uid, int) else None
+        foid = str((dir_entry or {}).get("feishu_open_id") or person.get("feishu_open_id") or "").strip()
+        uname = str((dir_entry or {}).get("gitlab_username") or person.get("username") or person.get("name") or "")
+        if foid:
+            out.append((foid, uname))
     return out
 
 
-def _qa_mentions() -> list[tuple[str, str]]:
+def _qa_mentions(app_group_id: int | None = None) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     if not product_runtime.enabled():
         return out
     try:
         with _db("console") as conn:
             rows = conn.execute(
-                "SELECT display_name, username, feishu_open_id FROM console_users "
+                "SELECT display_name, username, feishu_open_id, app_group_ids FROM console_users "
                 "WHERE role = 'qa' AND enabled = true AND feishu_open_id <> ''"
             ).fetchall()
         for r in rows:
+            gids = [int(x) for x in (r.get("app_group_ids") or []) if str(x).isdigit()]
+            if app_group_id and gids and int(app_group_id) not in gids:
+                continue
             out.append((str(r["feishu_open_id"]), str(r["display_name"] or r["username"])))
     except Exception:
         pass
@@ -673,9 +967,10 @@ def _infer_deploy_order(project: dict[str, Any]) -> int:
     return 15
 
 
-def _generate_requirement_code() -> str:
+def _generate_requirement_code(code_prefix: str = "REQ") -> str:
     today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime("%Y%m%d")
-    prefix = f"REQ-{today}-"
+    clean_p = re.sub(r"[^A-Z0-9_-]", "", str(code_prefix or "REQ").strip().upper())[:16] or "REQ"
+    prefix = f"{clean_p}-{today}-"
     with _db("console") as conn:
         rows = conn.execute(
             "SELECT code FROM requirements WHERE code LIKE %s ORDER BY code DESC LIMIT 1",
@@ -1078,6 +1373,7 @@ def create_requirement(
     title: str,
     description: str,
     project_ids: list[int] | None = None,
+    app_group_id: int | None = None,
     reporter_name: str = "admin",
     reporter_open_id: str = "",
     source_chat_id: str = "",
@@ -1089,8 +1385,17 @@ def create_requirement(
     if not enabled_projects:
         raise ValueError("尚未登记任何 GitLab 代码仓库，请先在「项目管理」中接入仓库")
 
+    app_group = _resolve_app_group_by_id(app_group_id) or (_resolve_app_group_by_chat(source_chat_id) if source_chat_id else None)
+    if app_group and app_group.get("project_ids"):
+        scoped = [p for p in enabled_projects if int(p["id"]) in set(app_group["project_ids"])]
+        if scoped:
+            enabled_projects = scoped
+        if not source_chat_id and app_group.get("feishu_chat_ids"):
+            source_chat_id = str(app_group["feishu_chat_ids"][0])
+
     req_id = str(uuid4())
-    code = _generate_requirement_code()
+    code_prefix = str(app_group["code"]) if app_group else "REQ"
+    code = _generate_requirement_code(code_prefix)
     branch_name = f"fde/{code.lower()}"
     settings = _load_settings()
     require_approval = bool(settings.get("require_contract_approval", False))
@@ -1110,8 +1415,8 @@ def create_requirement(
                 (id, code, title, description, status, api_contract,
                  acceptance_criteria, assumptions, contract_version,
                  contract_approved_by, contract_approved_at,
-                 source_chat_id, reporter_name, reporter_open_id)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s)
+                 source_chat_id, reporter_name, reporter_open_id, app_group_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s, %s)
             """,
             (
                 req_id,
@@ -1127,6 +1432,7 @@ def create_requirement(
                 source_chat_id,
                 reporter_name,
                 reporter_open_id,
+                int(app_group["id"]) if app_group else None,
             ),
         )
         for sub in plan["subtasks"]:
@@ -2113,7 +2419,7 @@ def owner_approve_merge_dev(subtask_id: str, *, gl_token: str, gl_user: dict[str
     with _db("console") as conn:
         row = conn.execute(
             """
-            SELECT s.*, r.code AS req_code, r.title AS req_title, r.source_chat_id,
+            SELECT s.*, r.code AS req_code, r.title AS req_title, r.source_chat_id, r.app_group_id,
                    p.gitlab_project_id, p.label AS project_label, rev.config AS project_config
             FROM requirement_subtasks s
             JOIN requirements r ON r.id = s.requirement_id
@@ -2214,7 +2520,7 @@ def owner_approve_merge_dev(subtask_id: str, *, gl_token: str, gl_user: dict[str
             f"🎯 [FDE {row['req_code']}] 全部关联仓库均已初审通过并合入 `dev` 联调分支！\n"
             f"- 需求：{row['req_title']}\n"
             f"请测试人员 / 代码负责人前往 FDE 需求协同看板点击「🚀 部署测试环境」并开展整平台人工测试。",
-            mentions=_qa_mentions(),
+            mentions=_qa_mentions(row.get("app_group_id")),
         )
     return {"id": req_id}
 
@@ -2230,7 +2536,7 @@ def ai_resolve_dev_conflict_cleanly(
     with _db("console") as conn:
         row = conn.execute(
             """
-            SELECT s.*, r.code AS req_code, r.title AS req_title, r.source_chat_id,
+            SELECT s.*, r.code AS req_code, r.title AS req_title, r.source_chat_id, r.app_group_id,
                    p.gitlab_project_id, p.label AS project_label, p.path AS project_path,
                    rev.config AS project_config
             FROM requirement_subtasks s
@@ -2448,7 +2754,7 @@ def ai_resolve_dev_conflict_cleanly(
             f"🎯 [FDE {row['req_code']}] 全部关联仓库均已初审通过并完成 `dev` 无污染融合（源分支保持干净）！\n"
             f"- 需求：{row['req_title']}\n"
             f"请测试人员 / 代码负责人前往 FDE 需求协同看板点击「🚀 部署测试环境」并开展整平台人工测试。",
-            mentions=_qa_mentions(),
+            mentions=_qa_mentions(row.get("app_group_id")),
         )
     return {"id": req_id, "dev_merge_sha": new_dev_sha, "summary": merge_summary}
 
@@ -2663,7 +2969,7 @@ def deploy_test_environment(req_id: str, *, actor_name: str, actor_role: str, je
         f"🚀 [FDE {req['code']}] 测试环境已触发部署，进入「整平台人工测试」阶段！\n"
         f"- 操作人：{actor_name} ({actor_role}){extra_block}\n"
         f"- 若测出问题请在需求看板提交测试 Bug（AI 自动判责修复）；验收无误请点击「✅ 测试通过，申请合入 main」。",
-        mentions=_qa_mentions(),
+        mentions=_qa_mentions(req.get("app_group_id")),
     )
     return {"id": req_id, "jobs": results}
 
@@ -3223,15 +3529,23 @@ def list_requirements(
     status: str | None = None,
     limit: int = 50,
     *,
+    app_group_id: int | None = None,
     role: str = "admin",
     gl_user: dict[str, Any] | None = None,
     gl_token: str | None = None,
+    qa_app_group_ids: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     clauses = []
     params: list[Any] = []
     if status:
         clauses.append("r.status = %s")
         params.append(status)
+    if app_group_id:
+        clauses.append("r.app_group_id = %s")
+        params.append(int(app_group_id))
+    if role in ("qa", "pm", "operator") and qa_app_group_ids:
+        clauses.append("r.app_group_id = ANY(%s)")
+        params.append([int(x) for x in qa_app_group_ids])
     if role == "member":
         allowed_pids = _user_accessible_project_ids(gl_user, gl_token)
         if allowed_pids is not None:
@@ -3248,11 +3562,14 @@ def list_requirements(
         reqs = conn.execute(
             f"""
             SELECT r.*,
+                   ag.code AS app_group_code,
+                   ag.name AS app_group_name,
                    (SELECT count(*) FROM requirement_subtasks s WHERE s.requirement_id = r.id) AS subtask_count,
                    (SELECT count(*) FROM requirement_subtasks s WHERE s.requirement_id = r.id AND s.status IN ('merged_to_dev','main_mr_open','merged_to_main')) AS dev_merged_count,
                    (SELECT count(*) FROM requirement_subtasks s WHERE s.requirement_id = r.id AND s.status = 'merged_to_main') AS main_merged_count,
                    (SELECT count(*) FROM requirement_defects d WHERE d.requirement_id = r.id AND d.status IN ('open','fixing')) AS open_defect_count
             FROM requirements r
+            LEFT JOIN app_groups ag ON ag.id = r.app_group_id
             {where_sql}
             ORDER BY r.updated_at DESC
             LIMIT %s
@@ -3268,11 +3585,24 @@ def get_requirement_detail(
     role: str = "admin",
     gl_user: dict[str, Any] | None = None,
     gl_token: str | None = None,
+    qa_app_group_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     with _db("console") as conn:
-        req = conn.execute("SELECT * FROM requirements WHERE id = %s", (req_id,)).fetchone()
+        req = conn.execute(
+            """
+            SELECT r.*, ag.code AS app_group_code, ag.name AS app_group_name
+            FROM requirements r
+            LEFT JOIN app_groups ag ON ag.id = r.app_group_id
+            WHERE r.id = %s
+            """,
+            (req_id,),
+        ).fetchone()
         if not req:
             raise ValueError("需求单不存在")
+        if role in ("qa", "pm", "operator") and qa_app_group_ids:
+            agid = req.get("app_group_id")
+            if not agid or int(agid) not in {int(x) for x in qa_app_group_ids}:
+                raise PermissionError("您的测试账号未归属该业务项目，无权查看该需求单")
         subs = conn.execute(
             """
             SELECT s.*, p.gitlab_project_id, p.path AS project_path, p.label AS project_label,
@@ -3472,12 +3802,23 @@ def get_requirement_light_status(req_id: str) -> dict[str, Any]:
     }
 
 
-def get_my_todos(*, role: str = "admin", gl_user: dict[str, Any] | None = None, gl_token: str | None = None) -> dict[str, Any]:
+def get_my_todos(
+    *,
+    role: str = "admin",
+    gl_user: dict[str, Any] | None = None,
+    gl_token: str | None = None,
+    qa_app_group_ids: list[int] | None = None,
+) -> dict[str, Any]:
     """Return role-aware actionable todo counts and quick-jump items for the Overview dashboard."""
     with _db("console") as conn:
         reqs = conn.execute(
-            "SELECT id, code, title, status, updated_at FROM requirements WHERE status NOT IN ('released', 'cancelled') ORDER BY updated_at DESC LIMIT 60"
+            "SELECT r.id, r.code, r.title, r.status, r.app_group_id, ag.code AS app_group_code, r.updated_at "
+            "FROM requirements r LEFT JOIN app_groups ag ON ag.id = r.app_group_id "
+            "WHERE r.status NOT IN ('released', 'cancelled') ORDER BY r.updated_at DESC LIMIT 60"
         ).fetchall()
+        if role in ("qa", "pm", "operator") and qa_app_group_ids:
+            allowed_g = {int(x) for x in qa_app_group_ids}
+            reqs = [r for r in reqs if r.get("app_group_id") and int(r["app_group_id"]) in allowed_g]
         if not reqs:
             return {"counts": {"contract_review": 0, "owner_review": 0, "testing": 0, "main_review": 0, "ai_working": 0}, "items": []}
         req_ids = [str(r["id"]) for r in reqs]
@@ -3637,6 +3978,19 @@ def _aggregate_routing_across_projects(
     owners_map: dict[int, dict[str, Any]] = {}
     reviewers_map: dict[int, dict[str, Any]] = {}
 
+    pdir = _load_person_directory_map()
+
+    def _enrich_person(p_obj: dict[str, Any]) -> dict[str, Any]:
+        c = dict(p_obj)
+        uid = c.get("id")
+        if isinstance(uid, int) and uid in pdir:
+            d_ent = pdir[uid]
+            if d_ent.get("feishu_open_id"):
+                c["feishu_open_id"] = str(d_ent["feishu_open_id"])
+            if not c.get("username") and d_ent.get("gitlab_username"):
+                c["username"] = str(d_ent["gitlab_username"])
+        return c
+
     # Sort backend first (deploy_order ASC) so display order is consistent
     ordered = sorted(projects, key=lambda p: (_infer_deploy_order(p), int(p["id"])))
     for p in ordered:
@@ -3659,20 +4013,20 @@ def _aggregate_routing_across_projects(
             combined_modules.append(m_copy)
         for o in (routed.get("owners") or []):
             if isinstance(o, dict) and o.get("id"):
-                owners_map[int(o["id"])] = o
+                owners_map[int(o["id"])] = _enrich_person(o)
         for r in (routed.get("reviewers") or []):
             if isinstance(r, dict) and r.get("id"):
-                reviewers_map[int(r["id"])] = r
+                reviewers_map[int(r["id"])] = _enrich_person(r)
         # Fallback to default module owner/reviewer if resolve returned none
         if not (routed.get("owners") or []) and mods:
             dmod = next((x for x in mods if isinstance(x, dict) and x.get("is_default")), mods[0])
             if isinstance(dmod, dict):
                 o = dmod.get("owner") or {}
                 if o.get("id"):
-                    owners_map[int(o["id"])] = o
+                    owners_map[int(o["id"])] = _enrich_person(o)
                 rv = dmod.get("reviewer") or {}
                 if rv.get("id"):
-                    reviewers_map[int(rv["id"])] = rv
+                    reviewers_map[int(rv["id"])] = _enrich_person(rv)
 
     return {
         "repository": " + ".join(repo_labels),
@@ -3811,6 +4165,16 @@ def create_requirement_from_feishu(
     if not enabled_projects:
         raise ValueError("尚未登记任何已启用的代码仓库")
 
+    # FR-006: Scope repositories strictly to the business App Group bound to this Feishu chat_id
+    app_group = _resolve_app_group_by_chat(chat_id)
+    if app_group and app_group.get("project_ids"):
+        allowed_set = set(app_group["project_ids"])
+        scoped_projects = [p for p in enabled_projects if int(p["id"]) in allowed_set]
+        if scoped_projects:
+            enabled_projects = scoped_projects
+    elif app_group and not app_group.get("project_ids"):
+        raise ValueError(f"当前飞书群已绑定业务项目「{app_group['name']} ({app_group['code']})」，但尚未给该项目关联任何代码仓库")
+
     # Idempotency check by Feishu message_id
     if message_id:
         with _db("console") as conn:
@@ -3844,14 +4208,15 @@ def create_requirement_from_feishu(
     routing = _aggregate_routing_across_projects(chosen_projects, title, description, classify_reason)
 
     req_id = str(uuid4())
-    code = _generate_requirement_code()
+    code_prefix = str(app_group["code"]) if app_group else "REQ"
+    code = _generate_requirement_code(code_prefix)
     with _db("control") as conn:
         conn.execute(
             """
             INSERT INTO requirements
                 (id, code, title, description, status, api_contract,
-                 source_chat_id, source_message_id, reporter_name, reporter_open_id)
-            VALUES (%s, %s, %s, %s, 'planning', %s, %s, %s, %s, %s)
+                 source_chat_id, source_message_id, reporter_name, reporter_open_id, app_group_id)
+            VALUES (%s, %s, %s, %s, 'planning', %s, %s, %s, %s, %s, %s)
             """,
             (
                 req_id,
@@ -3863,6 +4228,7 @@ def create_requirement_from_feishu(
                 message_id,
                 reporter_name,
                 sender_open_id,
+                int(app_group["id"]) if app_group else None,
             ),
         )
         conn.execute(
@@ -3967,20 +4333,29 @@ def get_requirement_status_summary(req_id: str) -> dict[str, Any] | None:
 # ======================== Feishu Read-Only Project Q&A ========================
 
 _QA_CTX_LOCK = threading.Lock()
-_QA_CTX_CACHE: dict[str, Any] = {"ts": 0.0, "text": ""}
+_QA_CTX_CACHE: dict[str, tuple[float, str]] = {}
 
 
-def _build_readonly_qa_context() -> str:
-    """Build a bounded read-only snapshot of enabled projects (code + modules + test env) & recent requirements."""
+def _build_readonly_qa_context(chat_id: str = "") -> str:
+    """Build a bounded read-only snapshot scoped strictly to the chat's bound App Group (code + modules + recent reqs)."""
+    app_group = _resolve_app_group_by_chat(chat_id) if chat_id else None
+    cache_key = f"group:{app_group['id']}" if app_group else "all"
     now = time.monotonic()
     with _QA_CTX_LOCK:
-        if _QA_CTX_CACHE["text"] and (now - _QA_CTX_CACHE["ts"]) < 45.0:
-            return str(_QA_CTX_CACHE["text"])
+        cached = _QA_CTX_CACHE.get(cache_key)
+        if cached and cached[1] and (now - cached[0]) < 45.0:
+            return cached[1]
 
     projects = _load_registered_projects()
     enabled = [p for p in projects if (p.get("current_config") or {}).get("enabled", True)] or projects
+    if app_group and app_group.get("project_ids"):
+        scoped = [p for p in enabled if int(p["id"]) in set(app_group["project_ids"])]
+        if scoped:
+            enabled = scoped
 
     sections: list[str] = []
+    if app_group:
+        sections.append(f"## 当前飞书群归属业务项目：{app_group['name']}（代号 {app_group['code']}）\n{app_group.get('description') or ''}")
     # 1. Projects metadata + latest code snapshot (prefer dev branch since test env runs dev, fallback to main)
     total_code_budget = 42000
     used_code = 0
@@ -4034,14 +4409,21 @@ def _build_readonly_qa_context() -> str:
                 proj_lines.append("\n".join(file_blocks))
     sections.append("## 一、已接入代码仓库与最新代码（只读快照）\n" + ("\n\n".join(proj_lines) if proj_lines else "暂无已接入仓库"))
 
-    # 2. Recent requirements, subtasks, deploy info & defects
+    # 2. Recent requirements, subtasks, deploy info & defects (scoped to this app_group if bound)
     req_lines: list[str] = []
     try:
         with _db("console") as conn:
-            reqs = conn.execute(
-                "SELECT id, code, title, status, api_contract, test_deploy_info, updated_at "
-                "FROM requirements ORDER BY updated_at DESC LIMIT 8"
-            ).fetchall()
+            if app_group:
+                reqs = conn.execute(
+                    "SELECT id, code, title, status, api_contract, test_deploy_info, updated_at "
+                    "FROM requirements WHERE app_group_id = %s ORDER BY updated_at DESC LIMIT 8",
+                    (int(app_group["id"]),),
+                ).fetchall()
+            else:
+                reqs = conn.execute(
+                    "SELECT id, code, title, status, api_contract, test_deploy_info, updated_at "
+                    "FROM requirements ORDER BY updated_at DESC LIMIT 8"
+                ).fetchall()
             for r in reqs:
                 subs = conn.execute(
                     "SELECT p.label, s.status, s.branch_name, s.dev_mr_iid, s.main_mr_iid, s.last_error "
@@ -4073,8 +4455,7 @@ def _build_readonly_qa_context() -> str:
 
     ctx_text = "\n\n".join(sections)
     with _QA_CTX_LOCK:
-        _QA_CTX_CACHE["ts"] = now
-        _QA_CTX_CACHE["text"] = ctx_text
+        _QA_CTX_CACHE[cache_key] = (now, ctx_text)
     return ctx_text
 
 
@@ -4091,7 +4472,7 @@ def answer_project_question_readonly(
             "mode": "read-only-qa",
             "answer": "你好！直接 @我 提问项目代码、接口、报错排查、模块负责人或需求进度即可（只读解答，不改代码）。\n如需让 AI 改代码，请发送「FDE 创建缺陷 FDE-AUTO <需求描述>」。",
         }
-    context_snapshot = _build_readonly_qa_context()
+    context_snapshot = _build_readonly_qa_context(chat_id=chat_id)
     sys_prompt = (
         "你是 FDE 企业研发协同平台的【只读项目研发助手】，正在飞书项目群里直接回答成员提问。\n"
         "必须严格遵守以下 5 条铁律：\n"

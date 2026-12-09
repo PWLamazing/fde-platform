@@ -436,7 +436,11 @@ def initialize_db():
                 raise RuntimeError("Product bootstrap requires a fresh or already initialized product database")
             sources = Path(__file__).parent
             ran_v2 = False
-            for mig_name in ("012_v2_multi_repo_workflow.sql", "013_v2_candidates_and_criteria.sql"):
+            for mig_name in (
+                "012_v2_multi_repo_workflow.sql",
+                "013_v2_candidates_and_criteria.sql",
+                "014_v2_app_groups_and_directory.sql",
+            ):
                 v2_mig = sources / "migrations" / mig_name
                 if v2_mig.is_file():
                     conn.execute(v2_mig.read_text(encoding="utf-8"))

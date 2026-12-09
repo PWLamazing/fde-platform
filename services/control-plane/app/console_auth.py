@@ -54,6 +54,20 @@ def _db_conn(role: str = "control"):
     )
 
 
+def _normalize_group_ids(raw: Any) -> list[int]:
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    out: list[int] = []
+    for x in raw:
+        try:
+            v = int(x)
+            if v >= 1 and v not in out:
+                out.append(v)
+        except (TypeError, ValueError):
+            continue
+    return sorted(out)
+
+
 def get_console_user(username: str) -> dict[str, Any] | None:
     uname = str(username or "").strip()
     if not uname or uname == "admin":
@@ -62,11 +76,16 @@ def get_console_user(username: str) -> dict[str, Any] | None:
         return None
     try:
         with _db_conn("console") as conn:
-            return conn.execute(
-                "SELECT id, username, display_name, role, password_hash, feishu_open_id, enabled, created_at, updated_at "
+            row = conn.execute(
+                "SELECT id, username, display_name, role, password_hash, feishu_open_id, app_group_ids, enabled, created_at, updated_at "
                 "FROM console_users WHERE username = %s",
                 (uname,),
             ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["app_group_ids"] = _normalize_group_ids(d.get("app_group_ids"))
+            return d
     except Exception:
         return None
 
@@ -83,6 +102,7 @@ def authenticate_console_user(username: str, password: str) -> dict[str, Any] | 
         "display_name": str(row["display_name"] or row["username"]),
         "role": str(row["role"] or "qa"),
         "feishu_open_id": str(row.get("feishu_open_id") or ""),
+        "app_group_ids": _normalize_group_ids(row.get("app_group_ids")),
     }
 
 
@@ -92,10 +112,15 @@ def list_console_users() -> list[dict[str, Any]]:
     try:
         with _db_conn("console") as conn:
             rows = conn.execute(
-                "SELECT id, username, display_name, role, feishu_open_id, enabled, created_at, updated_at "
+                "SELECT id, username, display_name, role, feishu_open_id, app_group_ids, enabled, created_at, updated_at "
                 "FROM console_users ORDER BY id ASC"
             ).fetchall()
-            return [dict(r) for r in rows]
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["app_group_ids"] = _normalize_group_ids(d.get("app_group_ids"))
+                out.append(d)
+            return out
     except Exception:
         return []
 
@@ -107,7 +132,10 @@ def create_console_user(
     *,
     role: str = "qa",
     feishu_open_id: str = "",
+    app_group_ids: list[int] | None = None,
 ) -> dict[str, Any]:
+    from psycopg.types.json import Jsonb
+
     uname = str(username or "").strip()
     if uname.lower() == "admin" or not USERNAME_RE.fullmatch(uname):
         raise ValueError("账号名须为 3-48 位字母/数字/下划线/点/短横线，且以字母开头、不可为 admin")
@@ -117,15 +145,18 @@ def create_console_user(
     foid = str(feishu_open_id or "").strip()
     if foid and not re.fullmatch(r"ou_[a-zA-Z0-9_-]{3,120}", foid):
         raise ValueError("飞书 Open ID 格式无效（需以 ou_ 开头）")
+    gids = _normalize_group_ids(app_group_ids or [])
     pw_hash = hash_password(password)
     with _db_conn("control") as conn:
         row = conn.execute(
-            "INSERT INTO console_users (username, display_name, role, password_hash, feishu_open_id, enabled) "
-            "VALUES (%s, %s, %s, %s, %s, true) "
-            "RETURNING id, username, display_name, role, feishu_open_id, enabled, created_at, updated_at",
-            (uname, dname, role, pw_hash, foid),
+            "INSERT INTO console_users (username, display_name, role, password_hash, feishu_open_id, app_group_ids, enabled) "
+            "VALUES (%s, %s, %s, %s, %s, %s, true) "
+            "RETURNING id, username, display_name, role, feishu_open_id, app_group_ids, enabled, created_at, updated_at",
+            (uname, dname, role, pw_hash, foid, Jsonb(gids)),
         ).fetchone()
-    return dict(row)
+    d = dict(row)
+    d["app_group_ids"] = _normalize_group_ids(d.get("app_group_ids"))
+    return d
 
 
 def update_console_user(
@@ -134,8 +165,11 @@ def update_console_user(
     display_name: str | None = None,
     password: str | None = None,
     feishu_open_id: str | None = None,
+    app_group_ids: list[int] | None = None,
     enabled: bool | None = None,
 ) -> dict[str, Any] | None:
+    from psycopg.types.json import Jsonb
+
     sets: list[str] = []
     params: list[Any] = []
     if display_name is not None:
@@ -150,6 +184,9 @@ def update_console_user(
             raise ValueError("飞书 Open ID 格式无效（需以 ou_ 开头）")
         sets.append("feishu_open_id = %s")
         params.append(foid)
+    if app_group_ids is not None:
+        sets.append("app_group_ids = %s")
+        params.append(Jsonb(_normalize_group_ids(app_group_ids)))
     if enabled is not None:
         sets.append("enabled = %s")
         params.append(bool(enabled))
@@ -160,10 +197,14 @@ def update_console_user(
     with _db_conn("control") as conn:
         row = conn.execute(
             f"UPDATE console_users SET {', '.join(sets)} WHERE id = %s "
-            "RETURNING id, username, display_name, role, feishu_open_id, enabled, created_at, updated_at",
+            "RETURNING id, username, display_name, role, feishu_open_id, app_group_ids, enabled, created_at, updated_at",
             tuple(params),
         ).fetchone()
-    return dict(row) if row else None
+    if not row:
+        return None
+    d = dict(row)
+    d["app_group_ids"] = _normalize_group_ids(d.get("app_group_ids"))
+    return d
 
 
 def change_console_user_password(username: str, current_password: str, new_password: str) -> None:

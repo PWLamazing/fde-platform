@@ -975,7 +975,7 @@ def _plan_with_llm(title: str, description: str, projects: list[dict[str, Any]],
     last_exc: Exception | None = None
     for _attempt in range(2):
         try:
-            plan = _call_llm_json(system_prompt, user_prompt, timeout=150.0, stream=True)
+            plan = _call_llm_json(system_prompt, user_prompt, timeout=210.0, stream=True)
             valid_pids = {int(p["id"]) for p in projects}
             raw_subs = plan.get("subtasks") or []
             subs = []
@@ -1039,6 +1039,8 @@ def _plan_with_llm(title: str, description: str, projects: list[dict[str, Any]],
             }
         except Exception as exc:
             last_exc = exc
+            if isinstance(exc, TimeoutError):
+                break
             time.sleep(1.5)
 
     chosen = [p for p in projects if (not selected_project_ids or int(p["id"]) in selected_project_ids)]

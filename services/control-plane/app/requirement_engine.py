@@ -324,6 +324,7 @@ def _call_llm_json(
     timeout: float = 180.0,
     stream: bool = True,
     max_stream_bytes: int = 524288,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     """Call OpenAI-compatible LLM with SSE streaming, 120s per-chunk guard, and 1 auto-retry on transient infra blips."""
     attempts = 2 if float(timeout) >= 30.0 else 1
@@ -336,6 +337,7 @@ def _call_llm_json(
                 timeout=timeout,
                 stream=stream,
                 max_stream_bytes=max_stream_bytes,
+                reasoning_effort=reasoning_effort,
             )
         except Exception as exc:
             last_exc = exc
@@ -356,6 +358,7 @@ def _call_llm_json_once(
     timeout: float = 180.0,
     stream: bool = True,
     max_stream_bytes: int = 524288,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     settings = _load_settings()
     base_url = str(settings.get("model_base_url") or "").strip().rstrip("/")
@@ -364,7 +367,7 @@ def _call_llm_json_once(
     if not base_url or not model_name:
         raise RuntimeError("系统尚未配置 AI 大模型接口或模型名称")
     url = base_url + "/chat/completions"
-    effort = str(settings.get("model_reasoning_effort") or "").strip().lower()
+    effort = str(reasoning_effort if reasoning_effort is not None else (settings.get("model_reasoning_effort") or "")).strip().lower()
     body: dict[str, Any] = {
         "model": model_name,
         "temperature": 0.1,
@@ -2627,7 +2630,16 @@ def ai_resolve_dev_conflict_cleanly(
             if last_test_err:
                 usr_obj["previous_attempt_test_error"] = last_test_err[:2500]
                 usr_obj["fix_instruction"] = "上一轮融合后的代码在隔离沙盒中运行单元测试失败，请结合报错修复融合代码，确保两端功能与所有测试均通过。"
-            res = _call_llm_json(sys_prompt, json.dumps(usr_obj, ensure_ascii=False), timeout=180.0, stream=True)
+            try:
+                res = _call_llm_json(
+                    sys_prompt,
+                    json.dumps(usr_obj, ensure_ascii=False),
+                    timeout=120.0,
+                    stream=True,
+                    reasoning_effort="low",
+                )
+            except TimeoutError:
+                raise RuntimeError("AI 在 dev 侧三方融合超时（模型响应过慢），已中止写入 dev，源分支保持干净未动，请稍后重试") from None
             cand_files = dict(base_merged)
             returned = res.get("merged_files") or []
             applied_paths: list[str] = []

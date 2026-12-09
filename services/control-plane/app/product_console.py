@@ -2450,11 +2450,13 @@ class ExtendIterationsRequest(BaseModel):
 def _require_live_gitlab_identity(request: Request) -> tuple[str, dict]:
     sess = _current_gitlab_session(request)
     if not sess:
-        raise HTTPException(401, "请先通过 GitLab OAuth 关联/登录本人的真实 GitLab 账号后再执行代码审批或合入")
+        status_code = 403 if getattr(request.state, "console_user", None) else 401
+        raise HTTPException(status_code, "请先通过 GitLab OAuth 关联/登录本人的真实 GitLab 账号后再执行代码审批或合入")
     token = sess["access_token"]
     u_status, live_user = _gitlab_user_api("GET", "/api/v4/user", token)
     if u_status != 200 or not isinstance(live_user, dict):
-        raise HTTPException(401, "GitLab 授权已失效，请重新登录/关联 GitLab 账号")
+        status_code = 403 if getattr(request.state, "console_user", None) else 401
+        raise HTTPException(status_code, "GitLab 授权已失效，请重新点击「关联 GitLab 账号」后再操作")
     if (live_user.get("state", "active") != "active"
             or live_user.get("bot", False)
             or live_user.get("username") in ("fde-bot", "fde-ci")):
@@ -2760,8 +2762,10 @@ def v2_owner_approve_dev(req_id: UUID, subtask_id: UUID, body: SubtaskCommentReq
         )
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from None
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, TimeoutError) as exc:
         raise HTTPException(409, str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(502, f"操作执行异常：{exc}") from None
     return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "初审通过并已合入 dev 联调分支（源分支已保留）"}
 
 
@@ -2775,8 +2779,10 @@ def v2_resolve_dev_conflict(req_id: UUID, subtask_id: UUID, body: SubtaskComment
         )
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from None
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, TimeoutError) as exc:
         raise HTTPException(409, str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(502, f"操作执行异常：{exc}") from None
     sha_short = str(res.get("dev_merge_sha") or "")[:8]
     return {
         "ok": True,
@@ -3023,8 +3029,10 @@ def v2_maintainer_merge_main(req_id: UUID, subtask_id: UUID, body: SubtaskCommen
         )
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from None
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, TimeoutError) as exc:
         raise HTTPException(409, str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(502, f"操作执行异常：{exc}") from None
     return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已以 Maintainer 真实身份终审并合入 main"}
 
 

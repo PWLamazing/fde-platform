@@ -1353,6 +1353,8 @@ function renderRegisteredProjectsGrid() {
     const paths = cfg.allowed_paths || [];
     const cmd = Array.isArray(cfg.command) ? cfg.command.join(' ') : (Array.isArray(cfg.test_command) ? cfg.test_command.join(' ') : '未配置');
     const modCount = Array.isArray(cfg.modules) ? cfg.modules.length : 0;
+    const testJob = String(cfg.test_jenkins_job || '').trim();
+    const previewUrl = String(cfg.test_preview_url || '').trim();
     const isEnabled = Boolean(cfg.enabled);
     const isActive = String(p.id) === String(activePid);
     const card = document.createElement('div');
@@ -1371,6 +1373,10 @@ function renderRegisteredProjectsGrid() {
         <div class="proj-meta">
           <div class="mono" style="font-size:12px;">${esc(p.path)} · 分支 <strong>${esc(p.default_branch || cfg.default_branch || 'main')}</strong></div>
           <div style="margin-top:4px;">测试命令：<code class="mono">${esc(cmd)}</code> · 模块数：<strong>${modCount}</strong></div>
+          <div style="margin-top:4px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span>测试 Job：${testJob ? `<code class="mono" style="color:var(--lark-blue);">${esc(testJob)}</code>` : '<span style="color:var(--ink-muted);">未绑定</span>'}</span>
+            ${previewUrl ? `<a href="${esc(previewUrl)}" target="_blank" onclick="event.stopPropagation()" style="font-size:12px;color:var(--lark-blue);">🌐 ${esc(previewUrl)} ↗</a>` : ''}
+          </div>
         </div>
         <div class="managed-proj-tags">
           <span style="font-size:11.5px;color:var(--ink-muted);margin-right:2px;">白名单:</span>
@@ -1445,6 +1451,9 @@ function openEditProjectModal(project) {
   form.elements.owner_id.value = defMod.owner?.id || '';
   form.elements.reviewer_id.value = defMod.reviewer?.id || '';
   form.elements.test_image_digest.value = cfg.image_digest || '';
+  if (form.elements.test_jenkins_job) form.elements.test_jenkins_job.value = cfg.test_jenkins_job || '';
+  if (form.elements.prod_jenkins_job) form.elements.prod_jenkins_job.value = cfg.prod_jenkins_job || '';
+  if (form.elements.test_preview_url) form.elements.test_preview_url.value = cfg.test_preview_url || '';
   form.elements.reason.value = '通过管理后台调整项目目录白名单与测试配置';
   state.chipEditors.editProjPaths.setValues((cfg.allowed_paths || []).join(','));
   modal.showModal();
@@ -1478,6 +1487,9 @@ $('form-edit-project')?.addEventListener('submit', async e => {
     owner_id: ownerRaw ? Number(ownerRaw) : null,
     reviewer_id: revRaw ? Number(revRaw) : null,
     test_image_digest: digestRaw || null,
+    test_jenkins_job: String(fd.get('test_jenkins_job') || '').trim(),
+    prod_jenkins_job: String(fd.get('prod_jenkins_job') || '').trim(),
+    test_preview_url: String(fd.get('test_preview_url') || '').trim(),
     reason: String(fd.get('reason') || '').trim(),
   };
   try {
@@ -2698,8 +2710,46 @@ function renderRequirementDetail(detail) {
   const canLogBugs = ['testing', 'ready_for_test_deploy', 'in_dev'].includes(req.status);
   const openDefectsCount = defects.filter(d => d.status === 'open').length;
   const deployInfo = req.test_deploy_info || {};
+  const deployJobs = Array.isArray(deployInfo.jobs) ? deployInfo.jobs : [];
+  const previewUrls = [];
+  for (const j of deployJobs) {
+    const u = String(j.preview_url || '').trim();
+    if (u && !previewUrls.includes(u)) previewUrls.push(u);
+  }
+  for (const s of subtasks) {
+    const u = String(s.test_preview_url || '').trim();
+    if (u && !previewUrls.includes(u)) previewUrls.push(u);
+  }
+  const previewBtnsHtml = previewUrls.map((u, idx) =>
+    `<a href="${esc(u)}" target="_blank" rel="noopener" class="btn btn-outline btn-sm" title="${esc(u)}">🌐 打开测试环境${previewUrls.length > 1 ? ` ${idx + 1}` : ''} ↗</a>`
+  ).join('');
+  const deployJobsHtml = deployJobs.length
+    ? `<div style="display:flex;flex-direction:column;gap:5px;margin-top:6px;">${deployJobs.map(j => {
+        let badge = '<span class="pill pill-nodot">⚪ 未配置 Job</span>';
+        let detailTxt = esc(j.message || '未配置测试环境 Jenkins Job');
+        if (j.triggered) {
+          badge = '<span class="pill pill-ok pill-nodot">✅ 已触发 Jenkins</span>';
+          const jLink = j.job_url || j.queue_url || '';
+          detailTxt = jLink
+            ? `<a href="${esc(jLink)}" target="_blank" rel="noopener" class="mono" style="color:var(--lark-blue);">${esc(j.job || '查看任务')} ↗</a> (HTTP ${esc(j.http_status || 201)})`
+            : `<code class="mono">${esc(j.job || '')}</code> (HTTP ${esc(j.http_status || 201)})`;
+        } else if (j.mode === 'jenkins_error') {
+          badge = '<span class="pill pill-err pill-nodot">❌ 触发失败</span>';
+          const jLink = j.job_url ? `<a href="${esc(j.job_url)}" target="_blank" rel="noopener" class="mono" style="color:var(--lark-blue);">${esc(j.job || '')}</a> · ` : (j.job ? `<code class="mono">${esc(j.job)}</code> · ` : '');
+          detailTxt = `${jLink}<span style="color:#c92a2a;">${esc(j.message || 'Jenkins 触发异常')}</span>`;
+        }
+        return `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;padding:6px 10px;border:1px solid var(--border-card);border-radius:6px;background:#fff;">
+          <strong>${esc(j.project_label || `项目#${j.project_id}`)}</strong>
+          ${badge}
+          <span class="card-sub" style="margin:0;">${detailTxt}</span>
+        </div>`;
+      }).join('')}</div>`
+    : '';
   const deploySummary = deployInfo.deployed_at
-    ? `<div class="card-sub" style="margin-bottom:8px;">最近测试环境部署：<strong>${esc(deployInfo.deployed_by)}</strong> (${esc(deployInfo.deployed_role)}) · <span class="mono">${esc(fmtBjTime(deployInfo.deployed_at))}</span></div>`
+    ? `<div style="margin-bottom:10px;padding:8px 10px;border:1px solid var(--border-card);border-radius:8px;background:#f7f8fa;">
+         <div class="card-sub" style="margin:0;">最近测试环境部署：<strong>${esc(deployInfo.deployed_by)}</strong> (${esc(deployInfo.deployed_role)}) · <span class="mono">${esc(fmtBjTime(deployInfo.deployed_at))}</span>${deployInfo.candidate_no ? ` · 候选版本 <strong class="mono">C${esc(deployInfo.candidate_no)}</strong>` : ''}</div>
+         ${deployJobsHtml}
+       </div>`
     : '';
   const qaSignoffSummary = (req.qa_signoff || {}).signed_at
     ? `<div class="v2-alert-banner ok"><div>✅ <strong>整平台测试已签收通过</strong>：${esc(req.qa_signoff.actor_name)} (<span class="mono">${esc(fmtBjTime(req.qa_signoff.signed_at))}</span>) · ${esc(req.qa_signoff.comment || '无遗留 Bug')}</div></div>`
@@ -2741,6 +2791,7 @@ function renderRequirementDetail(detail) {
           <span class="pill pill-info pill-nodot" style="margin-left:6px;">${detail.zentao_enabled ? '禅道同步已启用' : '内置缺陷流（已预留禅道接口）'}</span>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          ${previewBtnsHtml}
           <button id="btn-v2-deploy-test" type="button" class="btn btn-secondary btn-sm" ${canDeployTest ? '' : 'disabled'}>🚀 部署测试环境 (dev)</button>
           <button id="btn-v2-qa-pass" type="button" class="btn btn-primary btn-sm" ${canQaPass ? '' : 'disabled'}>✅ 整平台测试通过，申请合入 main</button>
         </div>

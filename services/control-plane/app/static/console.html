@@ -1130,6 +1130,20 @@
       <label class="field-label">独立测试容器镜像摘要（SHA-256，可选更新）
         <input type="text" name="test_image_digest" class="mono" placeholder="sha256:... 留空则保持不变">
       </label>
+      <div style="border-top:1px dashed var(--border-card);padding-top:10px;margin-top:2px;">
+        <div style="font-size:12.5px;font-weight:600;margin-bottom:6px;color:var(--ink);">🚀 Jenkins 测试/生产部署绑定（可选）</div>
+        <div class="form-row-2">
+          <label class="field-label">测试环境 Jenkins Job 名称
+            <input type="text" name="test_jenkins_job" class="mono" placeholder="例如 fde-back-test-deploy">
+          </label>
+          <label class="field-label">生产环境 Jenkins Job 名称
+            <input type="text" name="prod_jenkins_job" class="mono" placeholder="例如 fde-back-prod-deploy">
+          </label>
+        </div>
+        <label class="field-label" style="margin-top:8px;">测试环境预览访问地址
+          <input type="url" name="test_preview_url" class="mono" placeholder="例如 http://192.168.22.179:18180（部署测试环境后可直接打开验收）">
+        </label>
+      </div>
       <label class="field-label">变更说明
         <input type="text" name="reason" value="通过管理后台调整项目目录白名单与测试配置" required>
       </label>

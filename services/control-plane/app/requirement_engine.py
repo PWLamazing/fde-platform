@@ -2077,24 +2077,31 @@ def _trigger_jenkins_job(job_name: str, params: dict[str, str]) -> dict[str, Any
     except Exception:
         pass
     enc_job = urllib.parse.quote(job_name, safe="/")
+    job_url = f"{base}/job/{enc_job}/"
     query = urllib.parse.urlencode(params)
     url = f"{base}/job/{enc_job}/buildWithParameters?{query}" if params else f"{base}/job/{enc_job}/build"
     try:
         req = urllib.request.Request(url, data=b"", headers=headers, method="POST")
         with opener.open(req, timeout=10) as resp:
-            return {"triggered": True, "mode": "jenkins", "job": job_name, "http_status": resp.status, "queue_url": resp.headers.get("Location", "")}
+            return {"triggered": True, "mode": "jenkins", "job": job_name, "job_url": job_url, "http_status": resp.status, "queue_url": resp.headers.get("Location", "")}
     except urllib.error.HTTPError as exc:
         if exc.code == 400 and params:
             # Fallback to non-parameterized build
             try:
                 req2 = urllib.request.Request(f"{base}/job/{enc_job}/build", data=b"", headers=headers, method="POST")
                 with opener.open(req2, timeout=10) as resp2:
-                    return {"triggered": True, "mode": "jenkins", "job": job_name, "http_status": resp2.status, "queue_url": resp2.headers.get("Location", "")}
+                    return {"triggered": True, "mode": "jenkins", "job": job_name, "job_url": job_url, "http_status": resp2.status, "queue_url": resp2.headers.get("Location", "")}
             except Exception as exc2:
-                return {"triggered": False, "mode": "jenkins_error", "job": job_name, "message": str(exc2)}
-        return {"triggered": False, "mode": "jenkins_error", "job": job_name, "http_status": exc.code, "message": f"Jenkins 返回 HTTP {exc.code}"}
+                return {"triggered": False, "mode": "jenkins_error", "job": job_name, "job_url": job_url, "message": str(exc2)}
+        if exc.code == 404:
+            hint = f"Jenkins 返回 HTTP 404（Job `{job_name}` 不存在，或当前系统设置中的 Jenkins 账号 `{j_user or '匿名'}` 无权查看/构建该 Job）"
+        elif exc.code in (401, 403):
+            hint = f"Jenkins 返回 HTTP {exc.code}（当前 Jenkins 账号 `{j_user or '匿名'}` 认证失败或缺少 Build 权限）"
+        else:
+            hint = f"Jenkins 返回 HTTP {exc.code}"
+        return {"triggered": False, "mode": "jenkins_error", "job": job_name, "job_url": job_url, "http_status": exc.code, "message": hint}
     except Exception as exc:
-        return {"triggered": False, "mode": "jenkins_error", "job": job_name, "message": str(exc)}
+        return {"triggered": False, "mode": "jenkins_error", "job": job_name, "job_url": job_url, "message": str(exc)}
 
 
 def deploy_test_environment(req_id: str, *, actor_name: str, actor_role: str, jenkins_jobs_override: dict[str, str] | None = None, note: str = "") -> dict[str, Any]:
@@ -2118,14 +2125,23 @@ def deploy_test_environment(req_id: str, *, actor_name: str, actor_role: str, je
         ).fetchall()
 
     results = []
+    preview_urls: list[str] = []
     for sub in subs:
         cfg = sub.get("project_config") or {}
         job_name = (jenkins_jobs_override or {}).get(str(sub["project_id"])) or str(cfg.get("test_jenkins_job") or "").strip()
+        p_url = str(cfg.get("test_preview_url") or "").strip()
+        if p_url and p_url not in preview_urls:
+            preview_urls.append(p_url)
         res = _trigger_jenkins_job(
             job_name,
             {"BRANCH": "dev", "REQ_CODE": str(req["code"]), "SUBTASK_SHA": str(sub.get("current_head_sha") or "")},
         )
-        results.append({"project_id": int(sub["project_id"]), "project_label": sub["project_label"], **res})
+        results.append({
+            "project_id": int(sub["project_id"]),
+            "project_label": sub["project_label"],
+            "preview_url": p_url,
+            **res,
+        })
 
     active_cand = _sync_requirement_candidate(req_id)
     deploy_info = {
@@ -2157,14 +2173,24 @@ def deploy_test_environment(req_id: str, *, actor_name: str, actor_role: str, je
             (actor_name, int(subs[0]["project_id"]) if subs else 1, Jsonb({"requirement_id": req_id, "jobs": results})),
         )
 
+    ok_jobs = [r["job"] for r in results if r.get("triggered")]
+    err_jobs = [f"{r['project_label']}({r.get('message') or '失败'})" for r in results if r.get("mode") == "jenkins_error"]
+    deploy_note_lines = []
+    if ok_jobs:
+        deploy_note_lines.append(f"- 已触发 Jenkins Job：{', '.join(ok_jobs)}")
+    if err_jobs:
+        deploy_note_lines.append(f"- Jenkins 触发异常：{'；'.join(err_jobs)}")
+    if preview_urls:
+        deploy_note_lines.append(f"- 测试环境地址：{' / '.join(preview_urls)}")
+    extra_block = ("\n" + "\n".join(deploy_note_lines)) if deploy_note_lines else ""
     _feishu_notify(
         req.get("source_chat_id") or "",
         f"🚀 [FDE {req['code']}] 测试环境已触发部署，进入「整平台人工测试」阶段！\n"
-        f"- 操作人：{actor_name} ({actor_role})\n"
+        f"- 操作人：{actor_name} ({actor_role}){extra_block}\n"
         f"- 若测出问题请在需求看板提交测试 Bug（AI 自动判责修复）；验收无误请点击「✅ 测试通过，申请合入 main」。",
         mentions=_qa_mentions(),
     )
-    return {"id": req_id}
+    return {"id": req_id, "jobs": results}
 
 
 def _triage_bug_subtasks(req: dict[str, Any], subs: list[dict[str, Any]], bug_title: str, bug_desc: str, explicit_subtask_ids: list[str] | None) -> tuple[list[str], str]:
@@ -2874,6 +2900,7 @@ def get_requirement_detail(
         }
         s["test_jenkins_job"] = str(cfg.get("test_jenkins_job") or "")
         s["prod_jenkins_job"] = str(cfg.get("prod_jenkins_job") or "")
+        s["test_preview_url"] = str(cfg.get("test_preview_url") or "")
         return s
 
     if subs:

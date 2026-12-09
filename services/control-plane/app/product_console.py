@@ -590,6 +590,7 @@ class ProjectBoundaryUpdateRequest(BaseModel):
     test_jenkins_job: str | None = Field(default=None, max_length=120)
     prod_jenkins_job: str | None = Field(default=None, max_length=120)
     test_preview_url: str | None = Field(default=None, max_length=300)
+    prod_preview_url: str | None = Field(default=None, max_length=300)
     reason: str = Field(default="通过管理后台更新项目边界与测试配置", min_length=1, max_length=240)
 
 
@@ -747,6 +748,11 @@ def product_update_project(project_id: int, body: ProjectBoundaryUpdateRequest):
         if p_url and not (p_url.startswith("http://") or p_url.startswith("https://")):
             raise HTTPException(422, "测试环境预览地址须以 http:// 或 https:// 开头")
         candidate_cfg["test_preview_url"] = p_url
+    if body.prod_preview_url is not None:
+        pp_url = body.prod_preview_url.strip()
+        if pp_url and not (pp_url.startswith("http://") or pp_url.startswith("https://")):
+            raise HTTPException(422, "正式环境访问地址须以 http:// 或 https:// 开头")
+        candidate_cfg["prod_preview_url"] = pp_url
 
     try:
         normalized_spec = validate_project_spec(candidate_cfg)
@@ -821,6 +827,7 @@ def product_update_project(project_id: int, body: ProjectBoundaryUpdateRequest):
         "test_jenkins_job": new_config.get("test_jenkins_job") or "",
         "prod_jenkins_job": new_config.get("prod_jenkins_job") or "",
         "test_preview_url": new_config.get("test_preview_url") or "",
+        "prod_preview_url": new_config.get("prod_preview_url") or "",
         "reason": reason,
     }
 
@@ -2915,6 +2922,43 @@ def v2_deploy_test(req_id: UUID, body: DeployTestEnvRequest, request: Request):
         msg = f"已成功触发 {ok_cnt} 个 Jenkins 测试环境部署任务，进入整平台人工测试阶段"
     else:
         msg = "已登记进入整平台人工测试阶段（当前仓库尚未绑定测试 Jenkins Job，可在项目管理中配置）"
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": msg}
+
+
+@router.post("/requirements/{req_id}/deploy-prod")
+def v2_deploy_prod_env(req_id: UUID, body: DeployTestEnvRequest, request: Request):
+    from . import requirement_engine
+    role = str(getattr(request.state, "console_role", "member") or "member")
+    actor = str(getattr(request.state, "console_user", None) or "admin")
+    gl_token = None
+    gl_user = None
+    if role != "admin":
+        gl_token, gl_user = _require_live_gitlab_identity(request)
+        actor = str(gl_user.get("username") or actor)
+    try:
+        dep_res = requirement_engine.deploy_prod_environment(
+            str(req_id),
+            actor_name=actor,
+            actor_role=role,
+            gl_token=gl_token,
+            gl_user=gl_user,
+            note=body.note,
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from None
+    jobs = (dep_res or {}).get("jobs") or []
+    ok_cnt = sum(1 for j in jobs if j.get("triggered"))
+    err_cnt = sum(1 for j in jobs if j.get("mode") == "jenkins_error")
+    if err_cnt and ok_cnt:
+        msg = f"已触发 {ok_cnt} 个正式环境 Jenkins 任务，另有 {err_cnt} 个触发失败，请查看发布回执"
+    elif err_cnt:
+        msg = f"正式环境 {err_cnt} 个 Jenkins 任务触发失败（请查看发布回执与 Jenkins 账号权限）"
+    elif ok_cnt:
+        msg = f"已成功触发 {ok_cnt} 个正式环境（main）Jenkins 发布任务！"
+    else:
+        msg = "当前已合入的仓库尚未配置正式环境 Jenkins Job，请在「项目管理 → 编辑配置」中填写"
     return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": msg}
 
 

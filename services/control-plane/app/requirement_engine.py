@@ -3183,6 +3183,108 @@ def deploy_test_environment(req_id: str, *, actor_name: str, actor_role: str, je
     return {"id": req_id, "jobs": results}
 
 
+def deploy_prod_environment(
+    req_id: str,
+    *,
+    actor_name: str,
+    actor_role: str,
+    gl_token: str | None = None,
+    gl_user: dict[str, Any] | None = None,
+    note: str = "",
+) -> dict[str, Any]:
+    """Trigger configured production Jenkins jobs (`prod_jenkins_job`) on `main` for merged subtasks."""
+    with _db("console") as conn:
+        req = conn.execute("SELECT * FROM requirements WHERE id = %s", (req_id,)).fetchone()
+        if not req:
+            raise ValueError("需求单不存在")
+        subs = conn.execute(
+            """
+            SELECT s.*, p.gitlab_project_id, p.label AS project_label, p.path AS project_path, rev.config AS project_config
+            FROM requirement_subtasks s
+            JOIN projects p ON p.id = s.project_id
+            LEFT JOIN project_config_heads h ON h.project_id = p.id
+            LEFT JOIN project_config_revisions rev ON rev.project_id = p.id AND rev.version = h.version
+            WHERE s.requirement_id = %s
+            ORDER BY s.deploy_order ASC, s.project_id ASC
+            """,
+            (req_id,),
+        ).fetchall()
+
+    merged_subs = [s for s in subs if s["status"] == "merged_to_main"]
+    if not merged_subs:
+        raise RuntimeError("尚无已合入 main 的子仓，须完成终审合入 main 后才可发布正式环境")
+
+    if actor_role != "admin":
+        if not gl_user or not gl_token:
+            raise PermissionError("发布正式环境需要管理员或 GitLab Maintainer (40+) 身份认证")
+        if not gl_user.get("is_admin"):
+            has_maint = False
+            for sub in merged_subs:
+                lvl = _cached_member_level(int(sub["gitlab_project_id"]), gl_user, gl_token)
+                if lvl >= 40:
+                    has_maint = True
+                    break
+            if not has_maint:
+                raise PermissionError(f"您的 GitLab 账号 ({gl_user.get('username')}) 缺少 Maintainer (40+) 权限，不可触发正式环境发布")
+
+    results = []
+    preview_urls: list[str] = []
+    for sub in merged_subs:
+        cfg = sub.get("project_config") or {}
+        default_branch = str(cfg.get("default_branch") or "main")
+        job_name = str(cfg.get("prod_jenkins_job") or "").strip()
+        p_url = str(cfg.get("prod_preview_url") or "").strip()
+        if p_url and p_url not in preview_urls:
+            preview_urls.append(p_url)
+        res = _trigger_jenkins_job(
+            job_name,
+            {"BRANCH": default_branch, "REQ_CODE": str(req["code"]), "SUBTASK_SHA": str(sub.get("current_head_sha") or "")},
+        )
+        results.append({
+            "project_id": int(sub["project_id"]),
+            "project_label": sub["project_label"],
+            "preview_url": p_url,
+            **res,
+        })
+
+    prod_deploy_info = {
+        "deployed_by": actor_name,
+        "deployed_role": actor_role,
+        "deployed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "note": note.strip(),
+        "jobs": results,
+    }
+    cur_test_info = dict(req.get("test_deploy_info") or {})
+    cur_test_info["prod_deploy"] = prod_deploy_info
+    with _db("control") as conn:
+        conn.execute(
+            "UPDATE requirements SET test_deploy_info = %s, updated_at = now() WHERE id = %s",
+            (Jsonb(cur_test_info), req_id),
+        )
+        conn.execute(
+            "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(0,%s,%s,'v2.requirement.deploy_prod','ok',%s)",
+            (actor_name, int(merged_subs[0]["project_id"]), Jsonb({"requirement_id": req_id, "jobs": results})),
+        )
+
+    ok_jobs = [r["job"] for r in results if r.get("triggered")]
+    err_jobs = [f"{r['project_label']}({r.get('message') or '失败'})" for r in results if r.get("mode") == "jenkins_error"]
+    lines = []
+    if ok_jobs:
+        lines.append(f"- 已触发正式环境 Jenkins Job：{', '.join(ok_jobs)}")
+    if err_jobs:
+        lines.append(f"- Jenkins 触发异常：{'；'.join(err_jobs)}")
+    if preview_urls:
+        lines.append(f"- 正式环境访问地址：{' / '.join(preview_urls)}")
+    extra = ("\n" + "\n".join(lines)) if lines else ""
+    _feishu_notify(
+        req.get("source_chat_id") or "",
+        f"🚀 [FDE {req['code']}] 正式环境（`main`）发布已触发！\n"
+        f"- 需求：{req['title']}\n"
+        f"- 发布操作人：{actor_name} ({actor_role}){extra}",
+    )
+    return {"id": req_id, "jobs": results, "preview_urls": preview_urls}
+
+
 def _triage_bug_subtasks(req: dict[str, Any], subs: list[dict[str, Any]], bug_title: str, bug_desc: str, explicit_subtask_ids: list[str] | None) -> tuple[list[str], str]:
     valid = {str(s["id"]): s for s in subs}
     if explicit_subtask_ids:
@@ -3630,11 +3732,16 @@ def maintainer_merge_main(
         raise RuntimeError(f"main 发布 MR !{mr_iid} 当前状态为 {mr.get('state')}，无法合入")
 
     jenkins_result = None
+    prod_preview_url = ""
     if trigger_prod_jenkins:
         cfg = row.get("project_config") or {}
         prod_job = str(cfg.get("prod_jenkins_job") or "").strip()
+        prod_preview_url = str(cfg.get("prod_preview_url") or "").strip()
         if prod_job:
-            jenkins_result = _trigger_jenkins_job(prod_job, {"BRANCH": "main", "REQ_CODE": str(row["req_code"])})
+            jenkins_result = _trigger_jenkins_job(
+                prod_job,
+                {"BRANCH": str(cfg.get("default_branch") or "main"), "REQ_CODE": str(row["req_code"]), "SUBTASK_SHA": str(row.get("current_head_sha") or "")},
+            )
 
     req_id = str(row["requirement_id"])
     all_released = False
@@ -3643,6 +3750,25 @@ def maintainer_merge_main(
             "UPDATE requirement_subtasks SET status = 'merged_to_main', updated_at = now() WHERE id = %s",
             (subtask_id,),
         )
+        if jenkins_result is not None:
+            r_cur = conn.execute("SELECT test_deploy_info FROM requirements WHERE id = %s", (req_id,)).fetchone()
+            t_info = dict((r_cur or {}).get("test_deploy_info") or {})
+            p_prev = dict(t_info.get("prod_deploy") or {})
+            prev_jobs = [j for j in (p_prev.get("jobs") or []) if int(j.get("project_id") or 0) != int(row["project_id"])]
+            prev_jobs.append({
+                "project_id": int(row["project_id"]),
+                "project_label": row["project_label"],
+                "preview_url": prod_preview_url,
+                **jenkins_result,
+            })
+            t_info["prod_deploy"] = {
+                "deployed_by": str(gl_user["username"]),
+                "deployed_role": "maintainer",
+                "deployed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "note": "终审合入 main 时联动触发生产发布",
+                "jobs": prev_jobs,
+            }
+            conn.execute("UPDATE requirements SET test_deploy_info = %s, updated_at = now() WHERE id = %s", (Jsonb(t_info), req_id))
         subs = conn.execute("SELECT status FROM requirement_subtasks WHERE requirement_id = %s", (req_id,)).fetchall()
         if subs and all(s["status"] == "merged_to_main" for s in subs):
             conn.execute("UPDATE requirements SET status = 'released', updated_at = now() WHERE id = %s", (req_id,))
@@ -3915,6 +4041,7 @@ def get_requirement_detail(
         s["test_jenkins_job"] = str(cfg.get("test_jenkins_job") or "")
         s["prod_jenkins_job"] = str(cfg.get("prod_jenkins_job") or "")
         s["test_preview_url"] = str(cfg.get("test_preview_url") or "")
+        s["prod_preview_url"] = str(cfg.get("prod_preview_url") or "")
         dev_conflict = None
         if role != "qa" and s.get("status") in ("owner_review", "manual_takeover") and s.get("dev_mr_iid"):
             try:
@@ -3941,8 +4068,10 @@ def get_requirement_detail(
     active_cand = next((c for c in cand_list if str(c["id"]) == active_cid), cand_list[0] if cand_list else None)
     signed_cand = next((c for c in cand_list if str(c["id"]) == signed_cid), None)
 
+    req_out = dict(req)
+    req_out["prod_deploy_info"] = (req_out.get("test_deploy_info") or {}).get("prod_deploy") or {}
     return {
-        "requirement": dict(req),
+        "requirement": req_out,
         "subtasks": enriched_subs,
         "hidden_subtask_summary": {
             "total": total_subs,

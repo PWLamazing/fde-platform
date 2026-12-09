@@ -1380,7 +1380,9 @@ function renderRegisteredProjectsGrid() {
     const cmd = Array.isArray(cfg.command) ? cfg.command.join(' ') : (Array.isArray(cfg.test_command) ? cfg.test_command.join(' ') : '未配置');
     const modCount = Array.isArray(cfg.modules) ? cfg.modules.length : 0;
     const testJob = String(cfg.test_jenkins_job || '').trim();
+    const prodJob = String(cfg.prod_jenkins_job || '').trim();
     const previewUrl = String(cfg.test_preview_url || '').trim();
+    const prodPreviewUrl = String(cfg.prod_preview_url || '').trim();
     const isEnabled = Boolean(cfg.enabled);
     const isActive = String(p.id) === String(activePid);
     const card = document.createElement('div');
@@ -1401,7 +1403,11 @@ function renderRegisteredProjectsGrid() {
           <div style="margin-top:4px;">测试命令：<code class="mono">${esc(cmd)}</code> · 模块数：<strong>${modCount}</strong></div>
           <div style="margin-top:4px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span>测试 Job：${testJob ? `<code class="mono" style="color:var(--lark-blue);">${esc(testJob)}</code>` : '<span style="color:var(--ink-muted);">未绑定</span>'}</span>
-            ${previewUrl ? `<a href="${esc(previewUrl)}" target="_blank" onclick="event.stopPropagation()" style="font-size:12px;color:var(--lark-blue);">🌐 ${esc(previewUrl)} ↗</a>` : ''}
+            ${previewUrl ? `<a href="${esc(previewUrl)}" target="_blank" onclick="event.stopPropagation()" style="font-size:12px;color:var(--lark-blue);">🌐 测试 ${esc(previewUrl)} ↗</a>` : ''}
+          </div>
+          <div style="margin-top:3px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span>正式 Job：${prodJob ? `<code class="mono" style="color:#087f5b;">${esc(prodJob)}</code>` : '<span style="color:var(--ink-muted);">未绑定</span>'}</span>
+            ${prodPreviewUrl ? `<a href="${esc(prodPreviewUrl)}" target="_blank" onclick="event.stopPropagation()" style="font-size:12px;color:#087f5b;">🚀 正式 ${esc(prodPreviewUrl)} ↗</a>` : ''}
           </div>
         </div>
         <div class="managed-proj-tags">
@@ -1504,6 +1510,7 @@ function openEditProjectModal(project) {
   if (form.elements.test_jenkins_job) form.elements.test_jenkins_job.value = cfg.test_jenkins_job || '';
   if (form.elements.prod_jenkins_job) form.elements.prod_jenkins_job.value = cfg.prod_jenkins_job || '';
   if (form.elements.test_preview_url) form.elements.test_preview_url.value = cfg.test_preview_url || '';
+  if (form.elements.prod_preview_url) form.elements.prod_preview_url.value = cfg.prod_preview_url || '';
   form.elements.reason.value = '通过管理后台调整项目目录白名单与测试配置';
   state.chipEditors.editProjPaths.setValues((cfg.allowed_paths || []).join(','));
   modal.showModal();
@@ -1540,6 +1547,7 @@ $('form-edit-project')?.addEventListener('submit', async e => {
     test_jenkins_job: String(fd.get('test_jenkins_job') || '').trim(),
     prod_jenkins_job: String(fd.get('prod_jenkins_job') || '').trim(),
     test_preview_url: String(fd.get('test_preview_url') || '').trim(),
+    prod_preview_url: String(fd.get('prod_preview_url') || '').trim(),
     reason: String(fd.get('reason') || '').trim(),
   };
   try {
@@ -2916,6 +2924,66 @@ function renderRequirementDetail(detail) {
     </div>
   `;
 
+  // Production environment deployment panel (shown once at least one subtask is merged to main)
+  const mergedMainSubs = subs.filter(s => s.status === 'merged_to_main');
+  const prodDeployInfo = req.prod_deploy_info || (req.test_deploy_info || {}).prod_deploy || {};
+  const prodJobs = Array.isArray(prodDeployInfo.jobs) ? prodDeployInfo.jobs : [];
+  const prodPreviewUrls = [];
+  for (const j of prodJobs) {
+    const u = String(j.preview_url || '').trim();
+    if (u && !prodPreviewUrls.includes(u)) prodPreviewUrls.push(u);
+  }
+  for (const s of mergedMainSubs) {
+    const u = String(s.prod_preview_url || '').trim();
+    if (u && !prodPreviewUrls.includes(u)) prodPreviewUrls.push(u);
+  }
+  const prodPreviewBtnsHtml = prodPreviewUrls.map((u, idx) =>
+    `<a href="${esc(u)}" target="_blank" rel="noopener" class="btn btn-outline btn-sm" title="${esc(u)}">🚀 打开正式环境${prodPreviewUrls.length > 1 ? ` ${idx + 1}` : ''} ↗</a>`
+  ).join('');
+  const prodJobsHtml = prodJobs.length
+    ? `<div style="display:flex;flex-direction:column;gap:5px;margin-top:6px;">${prodJobs.map(j => {
+        let badge = '<span class="pill pill-nodot">⚪ 未配置正式 Job</span>';
+        let detailTxt = esc(j.message || '未配置正式环境 Jenkins Job');
+        if (j.triggered) {
+          badge = '<span class="pill pill-ok pill-nodot">✅ 已触发正式构建</span>';
+          const jLink = j.job_url || j.queue_url || '';
+          detailTxt = jLink
+            ? `<a href="${esc(jLink)}" target="_blank" rel="noopener" class="mono" style="color:#087f5b;">${esc(j.job || '查看构建')} ↗</a> (HTTP ${esc(j.http_status || 201)})`
+            : `<code class="mono">${esc(j.job || '')}</code> (HTTP ${esc(j.http_status || 201)})`;
+        } else if (j.mode === 'jenkins_error') {
+          badge = '<span class="pill pill-err pill-nodot">❌ 触发失败</span>';
+          detailTxt = `<span style="color:#c92a2a;">${esc(j.message || 'Jenkins 触发异常')}</span>`;
+        }
+        return `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;padding:6px 10px;border:1px solid #d3f9d8;border-radius:6px;background:#fff;">
+          <strong>${esc(j.project_label || `项目#${j.project_id}`)}</strong>
+          ${badge}
+          <span class="card-sub" style="margin:0;">${detailTxt}</span>
+        </div>`;
+      }).join('')}</div>`
+    : '';
+  const hasProdJob = mergedMainSubs.some(s => Boolean(String(s.prod_jenkins_job || '').trim()));
+  const canDeployProd = mergedMainSubs.length > 0 && hasProdJob && !state.isQa && (state.isAdmin || mergedMainSubs.some(s => s.user_permissions?.can_maintainer_merge));
+  const prodPanelHtml = mergedMainSubs.length > 0 ? `
+    <div class="v2-panel" style="background:#f3faf5;border-color:#b2f2bb;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+        <div>
+          <strong>🚀 正式环境发布与交付回执（<code>main</code> 主干）</strong>
+          <span class="pill pill-ok pill-nodot" style="margin-left:6px;">已合入 main ${mergedMainSubs.length}/${subs.length}</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          ${prodPreviewBtnsHtml}
+          ${!state.isQa ? `<button id="btn-v2-deploy-prod" type="button" class="btn btn-primary btn-sm" ${canDeployProd ? '' : 'disabled'} title="${hasProdJob ? '触发正式环境 Jenkins Job 部署 main 主干代码' : '请先在项目管理中配置生产环境 Jenkins Job'}">🚀 ${prodDeployInfo.deployed_at ? '重新发布正式环境 (main)' : '一键发布到正式环境 (main)'}</button>` : ''}
+        </div>
+      </div>
+      ${prodDeployInfo.deployed_at
+        ? `<div style="padding:8px 10px;border:1px solid #b2f2bb;border-radius:8px;background:#fff;">
+             <div class="card-sub" style="margin:0;">最近正式环境发布：<strong>${esc(prodDeployInfo.deployed_by)}</strong> (${esc(prodDeployInfo.deployed_role || 'maintainer')}) · <span class="mono">${esc(fmtBjTime(prodDeployInfo.deployed_at))}</span></div>
+             ${prodJobsHtml}
+           </div>`
+        : `<div class="card-sub" style="margin:0;">代码已合入 <code>main</code>，尚未触发正式环境发布。${hasProdJob ? '可点击右上角按钮立即触发 Jenkins 部署至正式环境。' : '请先在「项目管理 → 编辑配置」中绑定生产环境 Jenkins Job。'}</div>`}
+    </div>
+  ` : '';
+
   panel.innerHTML = `
     <div class="card-header" style="margin-bottom:12px;">
       <div>
@@ -2937,6 +3005,7 @@ function renderRequirementDetail(detail) {
     <div class="v2-subtabs">${subtabsHtml}</div>
     ${subtaskHtml}
     ${testPanelHtml}
+    ${prodPanelHtml}
   `;
 
   panel.dataset.renderedReqId = req.id;
@@ -3190,6 +3259,19 @@ function renderRequirementDetail(detail) {
         loadRequirements(true);
       } catch (err) { showToast(err.message, true); }
     });
+  }
+  if ($('btn-v2-deploy-prod')) {
+    $('btn-v2-deploy-prod').onclick = () => {
+      if (!window.confirm(`确认将 ${req.code} 已合入 main 主干的代码发布到正式环境吗？`)) return;
+      withBtnLoading($('btn-v2-deploy-prod'), '⏳ 正在触发正式环境发布...', async () => {
+        try {
+          const res = await apiPost(`/api/product/requirements/${req.id}/deploy-prod`, { note: '通过 FDE 需求协同看板发布正式环境' });
+          showToast(res.message);
+          renderRequirementDetail(res.detail);
+          loadRequirements(true);
+        } catch (err) { showToast(err.message, true); }
+      });
+    };
   }
   if ($('btn-v2-qa-pass')) {
     $('btn-v2-qa-pass').onclick = () => {

@@ -1210,9 +1210,14 @@
             <input type="text" name="prod_jenkins_job" class="mono" placeholder="例如 fde-back-prod-deploy">
           </label>
         </div>
-        <label class="field-label" style="margin-top:8px;">测试环境预览访问地址
-          <input type="url" name="test_preview_url" class="mono" placeholder="例如 http://192.168.22.179:18180（部署测试环境后可直接打开验收）">
-        </label>
+        <div class="form-row-2" style="margin-top:8px;">
+          <label class="field-label">测试环境预览访问地址
+            <input type="url" name="test_preview_url" class="mono" placeholder="例如 http://192.168.22.179:18180">
+          </label>
+          <label class="field-label">正式环境访问地址
+            <input type="url" name="prod_preview_url" class="mono" placeholder="例如 http://192.168.22.179:18280">
+          </label>
+        </div>
       </div>
       <label class="field-label">变更说明
         <input type="text" name="reason" value="通过管理后台调整项目目录白名单与测试配置" required>

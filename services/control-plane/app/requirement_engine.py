@@ -352,13 +352,26 @@ def _strip_json_response(raw_text: str) -> dict[str, Any]:
         text = "\n".join(lines).strip()
     try:
         parsed = json.loads(text)
-    except ValueError:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end > start:
-            parsed = json.loads(text[start : end + 1])
-        else:
-            raise
+    except ValueError as first_exc:
+        parsed = None
+        decoder = json.JSONDecoder()
+        pos = text.find("{")
+        while pos != -1:
+            try:
+                obj, _ = decoder.raw_decode(text, pos)
+                if isinstance(obj, dict):
+                    parsed = obj
+                    break
+            except ValueError:
+                pass
+            pos = text.find("{", pos + 1)
+        if parsed is None:
+            start = text.find("{")
+            end = text.rfind("}")
+            if start != -1 and end > start:
+                parsed = json.loads(text[start : end + 1])
+            else:
+                raise first_exc
     if not isinstance(parsed, dict):
         raise ValueError("LLM output must be a JSON object")
     return parsed

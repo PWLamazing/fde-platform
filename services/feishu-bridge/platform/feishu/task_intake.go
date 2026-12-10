@@ -158,24 +158,38 @@ type taskRoutedModule struct {
 }
 
 type taskIntakeMeta struct {
-	Repository   string             `json:"repository,omitempty"`
-	AutoRepair   bool               `json:"auto_repair,omitempty"`
-	RoutingStage string             `json:"routing_stage,omitempty"`
-	ModuleKey    string             `json:"module_key,omitempty"`
-	Modules      []taskRoutedModule `json:"routed_modules,omitempty"`
-	Owners       []taskPerson       `json:"routed_owners,omitempty"`
-	Reviewers    []taskPerson       `json:"routed_reviewers,omitempty"`
+	RequirementCode string             `json:"requirement_code,omitempty"`
+	Repository      string             `json:"repository,omitempty"`
+	AutoRepair      bool               `json:"auto_repair,omitempty"`
+	RoutingStage    string             `json:"routing_stage,omitempty"`
+	ModuleKey       string             `json:"module_key,omitempty"`
+	Modules         []taskRoutedModule `json:"routed_modules,omitempty"`
+	Owners          []taskPerson       `json:"routed_owners,omitempty"`
+	Reviewers       []taskPerson       `json:"routed_reviewers,omitempty"`
 }
 
 type taskSpool struct {
-	Envelope  taskEnvelope    `json:"envelope"`
-	Operation string          `json:"operation,omitempty"`
-	Result    string          `json:"result,omitempty"`
-	TaskID    string          `json:"task_id,omitempty"`
-	Status    string          `json:"status,omitempty"`
-	Summary   string          `json:"summary,omitempty"`
-	Meta      *taskIntakeMeta `json:"meta,omitempty"`
-	Done      bool            `json:"done"`
+	Envelope        taskEnvelope    `json:"envelope"`
+	Operation       string          `json:"operation,omitempty"`
+	Result          string          `json:"result,omitempty"`
+	TaskID          string          `json:"task_id,omitempty"`
+	RequirementCode string          `json:"requirement_code,omitempty"`
+	Status          string          `json:"status,omitempty"`
+	Summary         string          `json:"summary,omitempty"`
+	Meta            *taskIntakeMeta `json:"meta,omitempty"`
+	Done            bool            `json:"done"`
+}
+
+func displayTaskID(rec taskSpool) string {
+	if code := strings.TrimSpace(rec.RequirementCode); code != "" {
+		return code
+	}
+	if rec.Meta != nil {
+		if code := strings.TrimSpace(rec.Meta.RequirementCode); code != "" {
+			return code
+		}
+	}
+	return strings.TrimSpace(rec.TaskID)
 }
 
 type taskRelay struct {
@@ -389,6 +403,7 @@ func (r *taskRelay) submitOperationWithMeta(ctx context.Context, e taskEnvelope,
 	}
 	var receipt struct {
 		TaskID           string             `json:"task_id"`
+		RequirementCode  string             `json:"requirement_code"`
 		Mode             string             `json:"mode"`
 		ExecutionStarted bool               `json:"execution_started"`
 		Status           string             `json:"status"`
@@ -402,9 +417,10 @@ func (r *taskRelay) submitOperationWithMeta(ctx context.Context, e taskEnvelope,
 		RoutedOwners     []taskPerson       `json:"routed_owners"`
 		RoutedReviewers  []taskPerson       `json:"routed_reviewers"`
 	}
-	if json.Unmarshal(data, &receipt) != nil || len(receipt.TaskID) != 36 {
+	if json.Unmarshal(data, &receipt) != nil || len(receipt.TaskID) < 4 || len(receipt.TaskID) > 64 {
 		return "", "", nil, fmt.Errorf("invalid intake receipt")
 	}
+	reqCode := strings.TrimSpace(receipt.RequirementCode)
 	if operation == "status" || operation == "cancel" || operation == "result" {
 		if receipt.Status == "" {
 			return "", "", nil, fmt.Errorf("invalid status receipt")
@@ -418,21 +434,26 @@ func (r *taskRelay) submitOperationWithMeta(ctx context.Context, e taskEnvelope,
 		if operation == "result" && len(receipt.Result) > 2048 {
 			return "", "", nil, fmt.Errorf("invalid result receipt")
 		}
-		return result, receipt.TaskID + "\n" + receipt.Status + "\n" + strings.TrimSpace(string(receipt.Result)), nil, nil
+		var opMeta *taskIntakeMeta
+		if reqCode != "" {
+			opMeta = &taskIntakeMeta{RequirementCode: reqCode}
+		}
+		return result, receipt.TaskID + "\n" + receipt.Status + "\n" + strings.TrimSpace(string(receipt.Result)), opMeta, nil
 	}
 	if receipt.Mode != "intake-only" || receipt.ExecutionStarted {
 		return "", "", nil, fmt.Errorf("invalid intake receipt")
 	}
 	var meta *taskIntakeMeta
-	if receipt.Repository != "" || len(receipt.RoutedOwners) > 0 || len(receipt.RoutedModules) > 0 || receipt.AutoRepair {
+	if reqCode != "" || receipt.Repository != "" || len(receipt.RoutedOwners) > 0 || len(receipt.RoutedModules) > 0 || receipt.AutoRepair {
 		meta = &taskIntakeMeta{
-			Repository:   receipt.Repository,
-			AutoRepair:   receipt.AutoRepair,
-			RoutingStage: receipt.RoutingStage,
-			ModuleKey:    receipt.ModuleKey,
-			Modules:      receipt.RoutedModules,
-			Owners:       receipt.RoutedOwners,
-			Reviewers:    receipt.RoutedReviewers,
+			RequirementCode: reqCode,
+			Repository:      receipt.Repository,
+			AutoRepair:      receipt.AutoRepair,
+			RoutingStage:    receipt.RoutingStage,
+			ModuleKey:       receipt.ModuleKey,
+			Modules:         receipt.RoutedModules,
+			Owners:          receipt.RoutedOwners,
+			Reviewers:       receipt.RoutedReviewers,
 		}
 	}
 	return "created", receipt.TaskID, meta, nil
@@ -476,6 +497,9 @@ func (r *taskRelay) drain(ctx context.Context) {
 				op = "intake"
 			}
 			rec.Result, rec.TaskID, rec.Meta, err = r.submitOperationWithMeta(ctx, rec.Envelope, op)
+			if rec.Meta != nil && strings.TrimSpace(rec.Meta.RequirementCode) != "" {
+				rec.RequirementCode = strings.TrimSpace(rec.Meta.RequirementCode)
+			}
 			if rec.Result == "status" || rec.Result == "cancelled" || rec.Result == "result" {
 				parts := strings.SplitN(rec.TaskID, "\n", 3)
 				if len(parts) < 2 {
@@ -566,12 +590,13 @@ func formatCreatedReceipt(rec taskSpool, fallback string) string {
 		return fallback
 	}
 	m := rec.Meta
+	dispID := displayTaskID(rec)
 	var lines []string
 	if m.AutoRepair {
-		lines = append(lines, fmt.Sprintf("🚀 已受理并进入 AI 自动修复队列：%s", rec.TaskID))
+		lines = append(lines, fmt.Sprintf("🚀 已受理并进入 AI 自动修复队列：%s", dispID))
 		lines = append(lines, "• 当前状态：已排队等待 AI 自动修改代码、跑测试并创建 Draft MR")
 	} else {
-		lines = append(lines, fmt.Sprintf("✅ 已登记任务：%s", rec.TaskID))
+		lines = append(lines, fmt.Sprintf("✅ 已登记任务：%s", dispID))
 		lines = append(lines, "• 当前状态：仅收件登记，尚未触发 AI 自动修改（如需 AI 直接改代码并提 MR，请以「FDE 创建缺陷 FDE-AUTO <问题标题>」开头）")
 	}
 	if m.Repository != "" {
@@ -615,7 +640,8 @@ func formatCreatedReceipt(rec taskSpool, fallback string) string {
 	if len(m.Reviewers) > 0 {
 		lines = append(lines, "• 代码审核人："+revStr)
 	}
-	lines = append(lines, fmt.Sprintf("• 进度查询：@我 发送「FDE 查询任务 %s」", rec.TaskID))
+	lines = append(lines, fmt.Sprintf("• 进度查询：@我 发送「FDE 查询任务 %s」", dispID))
+	lines = append(lines, fmt.Sprintf("• 取消任务：@我 发送「FDE 取消任务 %s」", dispID))
 	return strings.Join(lines, "\n")
 }
 
@@ -638,9 +664,10 @@ func (p *Platform) notifyRoutedOwnersDM(ctx context.Context, rec taskSpool) {
 	if len([]rune(issueText)) > 180 {
 		issueText = string([]rune(issueText)[:180]) + "..."
 	}
+	dispID := displayTaskID(rec)
 	dmText := fmt.Sprintf(
-		"🔔 [FDE 新任务同步提醒]\n有新问题已路由给你负责：\n• 任务 ID：%s\n• 所属项目：%s\n• 命中模块：%s\n• 当前模式：%s\n• 问题描述：%s",
-		rec.TaskID,
+		"🔔 [FDE 新任务同步提醒]\n有新问题已路由给你负责：\n• 需求单号：%s\n• 所属项目：%s\n• 命中模块：%s\n• 当前模式：%s\n• 问题描述：%s",
+		dispID,
 		rec.Meta.Repository,
 		strings.Join(modNames, "、"),
 		modeLabel,
@@ -685,17 +712,19 @@ func (p *Platform) replyTaskReceipt(ctx context.Context, rec taskSpool, uuid str
 	if rec.Result == "invalid-format" {
 		text = i18n.T(core.MsgTaskIntakeInvalidFormat)
 	}
+	dispID := displayTaskID(rec)
 	if rec.Result == "created" {
-		text = formatCreatedReceipt(rec, i18n.Tf(core.MsgTaskIntakeCreated, rec.TaskID))
+		text = formatCreatedReceipt(rec, i18n.Tf(core.MsgTaskIntakeCreated, dispID))
 	}
 	if rec.Result == "status" {
-		text = fmt.Sprintf("任务 %s 当前状态：%s。", rec.TaskID, rec.Status)
+		statusText := strings.TrimPrefix(rec.Status, dispID+" · ")
+		text = fmt.Sprintf("任务 %s 当前状态：%s。", dispID, statusText)
 	}
 	if rec.Result == "cancelled" {
-		text = fmt.Sprintf("任务 %s 已取消，当前状态：%s。", rec.TaskID, rec.Status)
+		text = fmt.Sprintf("任务 %s 已取消，当前状态：%s。", dispID, rec.Status)
 	}
 	if rec.Result == "result" {
-		text = fmt.Sprintf("任务 %s 当前状态：%s。结果摘要：%s", rec.TaskID, rec.Status, rec.Summary)
+		text = fmt.Sprintf("任务 %s 当前状态：%s。结果摘要：%s", dispID, rec.Status, rec.Summary)
 	}
 	content, _ := json.Marshal(map[string]string{"text": text})
 	body := larkim.NewReplyMessageReqBodyBuilder().MsgType("text").Content(string(content)).ReplyInThread(true).Uuid(uuid).Build()

@@ -481,7 +481,8 @@ def internal_feishu_requirement_cancel(req_id: str, body: InternalFeishuCancelRe
         raise HTTPException(409, str(exc)) from None
     return {
         "result": "cancelled",
-        "task_id": str(res.get("code") or res.get("id") or req_id),
+        "task_id": str(res.get("id") or req_id),
+        "requirement_code": str(res.get("code") or ""),
         "status": "已取消",
         "mode": "v2-cancelled",
     }

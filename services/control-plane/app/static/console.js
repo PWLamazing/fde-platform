@@ -2985,6 +2985,72 @@ function renderRequirementDetail(detail) {
     </div>
   ` : '';
 
+  // Pipeline step timing breakdown panel
+  const fmtDurationMs = ms => {
+    const n = Math.max(0, Number(ms) || 0);
+    if (n < 1000) return `${Math.round(n)}ms`;
+    const sec = n / 1000;
+    if (sec < 60) return `${sec.toFixed(sec < 10 ? 2 : 1)}s`;
+    const m = Math.floor(sec / 60);
+    const rem = sec - m * 60;
+    return `${m}分 ${rem.toFixed(1)}秒`;
+  };
+  const stepTimings = Array.isArray(detail.step_timings) ? detail.step_timings : [];
+  const tSum = detail.timing_summary || {};
+  const maxStepMs = Math.max(1, ...stepTimings.map(s => Number(s.duration_ms) || 0));
+  const stepColorOf = key => {
+    if (['feishu_classify', 'plan_contract', 'subtask_llm_gen', 'cross_repo_audit', 'dev_clean_merge'].includes(key)) return '#3370ff';
+    if (key === 'subtask_sandbox_test') return '#0ca678';
+    if (['subtask_git_fetch', 'subtask_git_commit'].includes(key)) return '#7950f2';
+    if (['deploy_test', 'deploy_prod'].includes(key)) return '#f59f00';
+    return '#64748b';
+  };
+  const stepTimingsHtml = stepTimings.length
+    ? `
+      <details class="v2-panel" style="background:#f8fafc;border-color:#e2e8f0;margin-top:12px;">
+        <summary style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-weight:600;list-style:none;">
+          <span>⏱ 全链路步骤耗时拆解（共 ${stepTimings.length} 步 · 累计 ${esc(fmtDurationMs(tSum.total_recorded_ms || 0))}）</span>
+          <span style="display:flex;gap:6px;flex-wrap:wrap;font-weight:400;">
+            <span class="pill pill-info pill-nodot">AI 思考/编码 ${esc(fmtDurationMs(tSum.ai_ms || 0))}</span>
+            <span class="pill pill-ok pill-nodot">沙盒单测 ${esc(fmtDurationMs(tSum.sandbox_ms || 0))}</span>
+            <span class="pill pill-nodot">GitLab ${esc(fmtDurationMs(tSum.git_ms || 0))}</span>
+            ${(tSum.deploy_ms || 0) > 0 ? `<span class="pill pill-warn pill-nodot">Jenkins 部署 ${esc(fmtDurationMs(tSum.deploy_ms))}</span>` : ''}
+          </span>
+        </summary>
+        <div style="margin-top:10px;display:flex;flex-direction:column;gap:6px;">
+          ${stepTimings.map((st, idx) => {
+            const pct = Math.max(3, Math.round(((Number(st.duration_ms) || 0) / maxStepMs) * 100));
+            const color = st.status === 'failed' ? '#fa5252' : stepColorOf(st.step_key);
+            return `
+              <div style="padding:7px 10px;border:1px solid #e5e7eb;border-radius:6px;background:#fff;font-size:12.5px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <span class="mono" style="color:var(--ink-muted);">#${idx + 1}</span>
+                    <strong>${esc(st.label)}</strong>
+                    ${st.repo_label ? `<span class="pill pill-nodot">${esc(st.repo_label)}</span>` : ''}
+                    ${st.round_no ? `<span class="pill pill-nodot">R${esc(st.round_no)}</span>` : ''}
+                    ${st.status === 'failed' ? '<span class="pill pill-err pill-nodot">失败</span>' : ''}
+                  </div>
+                  <div style="display:flex;align-items:center;gap:10px;">
+                    ${st.started_at ? `<span class="mono" style="font-size:11.5px;color:var(--ink-muted);">${esc(fmtBjTime(st.started_at, true))}</span>` : ''}
+                    <strong class="mono" style="color:${color};min-width:64px;text-align:right;">${esc(fmtDurationMs(st.duration_ms))}</strong>
+                  </div>
+                </div>
+                <div style="height:5px;background:#f1f5f9;border-radius:99px;overflow:hidden;margin:6px 0 4px;">
+                  <div style="width:${pct}%;height:100%;background:${color};border-radius:99px;"></div>
+                </div>
+                ${st.detail ? `<div class="card-sub" style="margin:0;font-size:11.5px;">${esc(st.detail)}</div>` : ''}
+              </div>`;
+          }).join('')}
+        </div>
+      </details>
+    `
+    : `
+      <div class="v2-panel" style="background:#f8fafc;border-color:#e2e8f0;margin-top:12px;padding:8px 12px;">
+        <div class="card-sub" style="margin:0;">⏱ 全链路步骤耗时追踪：暂无细粒度记录（本需求创建于耗时埋点上线前；新发起需求、AI 重试、对账或部署时将自动记录各步骤精确耗时）。</div>
+      </div>
+    `;
+
   panel.innerHTML = `
     <div class="card-header" style="margin-bottom:12px;">
       <div>
@@ -3010,6 +3076,7 @@ function renderRequirementDetail(detail) {
     ${subtaskHtml}
     ${testPanelHtml}
     ${prodPanelHtml}
+    ${stepTimingsHtml}
   `;
 
   panel.dataset.renderedReqId = req.id;

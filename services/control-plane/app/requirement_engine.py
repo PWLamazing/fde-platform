@@ -102,6 +102,98 @@ def _is_cancelled(req_id: str | None = None, subtask_id: str | None = None, *, c
     return False
 
 
+def _iso_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _record_step_timing(
+    req_id: str,
+    *,
+    step_key: str,
+    label: str,
+    duration_ms: int,
+    status: str = "ok",
+    project_id: int | None = None,
+    repo_label: str = "",
+    round_no: int | None = None,
+    detail: str = "",
+    started_at: str = "",
+    ended_at: str = "",
+) -> None:
+    """Best-effort append-only step timing telemetry stored in audit_logs (zero schema migration)."""
+    if not req_id:
+        return
+    try:
+        dur = max(0, int(duration_ms))
+        end_ts = ended_at or _iso_now()
+        payload: dict[str, Any] = {
+            "requirement_id": str(req_id),
+            "step_key": str(step_key)[:48],
+            "label": str(label)[:120],
+            "duration_ms": dur,
+            "status": "ok" if status == "ok" else str(status)[:24],
+            "repo_label": str(repo_label or "")[:80],
+            "round_no": int(round_no) if round_no is not None else None,
+            "detail": str(detail or "")[:240],
+            "started_at": started_at or end_ts,
+            "ended_at": end_ts,
+        }
+        pid = int(project_id) if project_id else 1
+        with _db("control") as conn:
+            conn.execute(
+                "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(0,'fde-timer',%s,'v2.step_timing',%s,%s)",
+                (pid, "ok" if status == "ok" else "error", Jsonb(payload)),
+            )
+    except Exception:
+        pass
+
+
+def _load_step_timings(conn, req_id: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Read recorded pipeline step timings for a requirement and compute category breakdown."""
+    rows = conn.execute(
+        """
+        SELECT data, created_at
+        FROM audit_logs
+        WHERE action = 'v2.step_timing' AND data->>'requirement_id' = %s
+        ORDER BY id ASC
+        LIMIT 200
+        """,
+        (str(req_id),),
+    ).fetchall()
+    items: list[dict[str, Any]] = []
+    totals = {"total_recorded_ms": 0, "ai_ms": 0, "sandbox_ms": 0, "git_ms": 0, "deploy_ms": 0, "step_count": 0}
+    ai_keys = {"feishu_classify", "plan_contract", "subtask_llm_gen", "cross_repo_audit", "dev_clean_merge"}
+    sandbox_keys = {"subtask_sandbox_test"}
+    git_keys = {"subtask_git_fetch", "subtask_git_commit"}
+    deploy_keys = {"deploy_test", "deploy_prod"}
+    for r in rows:
+        d = r.get("data") if isinstance(r.get("data"), dict) else {}
+        dur = max(0, int(d.get("duration_ms") or 0))
+        skey = str(d.get("step_key") or "")
+        items.append({
+            "step_key": skey,
+            "label": str(d.get("label") or skey),
+            "duration_ms": dur,
+            "status": str(d.get("status") or "ok"),
+            "repo_label": str(d.get("repo_label") or ""),
+            "round_no": d.get("round_no"),
+            "detail": str(d.get("detail") or ""),
+            "started_at": str(d.get("started_at") or r.get("created_at") or ""),
+            "ended_at": str(d.get("ended_at") or r.get("created_at") or ""),
+        })
+        totals["total_recorded_ms"] += dur
+        totals["step_count"] += 1
+        if skey in ai_keys:
+            totals["ai_ms"] += dur
+        elif skey in sandbox_keys:
+            totals["sandbox_ms"] += dur
+        elif skey in git_keys:
+            totals["git_ms"] += dur
+        elif skey in deploy_keys:
+            totals["deploy_ms"] += dur
+    return items, totals
+
+
 def _cached_member_level(gpid: int, gl_user: dict[str, Any] | None, gl_token: str | None) -> int:
     """Read-only 30s cached GitLab access_level lookup for list/detail rendering (write ops bypass this!)."""
     if not gl_user or not gl_token:
@@ -1308,6 +1400,7 @@ def _plan_with_llm(
         "2. 若原始需求存在未说明的细节（如字段顺序、最小值 0 还是 1、最大长度等），请你按最佳业务常识统一拍板写入契约，并把这些自动拍板的决策逐条列在 `assumptions` 中，便于负责人初审时一眼核对。\n"
         "3. `acceptance_criteria` 列出 3-5 条清晰、可验证的业务验收条件；除非需求明确要求，不要在 subtask spec 中要求重写 README.md 以节省生成耗时与 Token。\n"
         "4. 【重要安全规范】主干分支已有的任何 `tests/` 测试文件均为只读基线（严禁修改）；在 `subtask spec` 中严禁要求修改现有测试文件，新增回归测试一律要求新建独立文件 `tests/test_auto_<英文功能名>.py`。\n"
+        "5. 【精准选仓，禁止挂空仓】若某仓库完全不需要修改业务代码或新增接口（例如纯前端浏览器端下载/排序/筛选/UI 改动，现有后端接口已完全满足），**严禁将该仓库列入 `subtasks`**，也不要为了凑数让无需改动的仓库去写空测试！仅在确实需要前后端联动改动接口/字段时才同时包含多个仓库。\n"
         "严格输出 JSON 对象，不要包含 Markdown 解释文字：\n"
         "{\n"
         '  "summary": "整体实现方案一句话摘要",\n'
@@ -1376,6 +1469,15 @@ def _plan_with_llm(
                             "deploy_order": _infer_deploy_order(proj),
                             "spec": f"根据需求「{title}」及接口契约完成「{proj['label']}」修改与单元测试。",
                         })
+            elif len(subs) >= 2:
+                # Filter out no-op repos when the planner explicitly stated no code change is needed
+                noop_markers = ("不要求修改", "无需修改", "不需要修改", "不改动代码", "零改动")
+                real_subs = [
+                    s for s in subs
+                    if not any(mk in str(s.get("spec") or "")[:120] for mk in noop_markers)
+                ]
+                if real_subs:
+                    subs = real_subs
             if not subs:
                 raise ValueError("empty subtasks from planner")
             contract = plan.get("api_contract") if isinstance(plan.get("api_contract"), dict) else {}
@@ -1480,7 +1582,10 @@ def create_requirement(
     require_approval = bool(settings.get("require_contract_approval", False))
     max_iters = max(1, min(15, int(settings.get("max_ai_iterations") or 5)))
 
+    _plan_t0 = time.monotonic()
+    _plan_started = _iso_now()
     plan = _plan_with_llm(title, description, enabled_projects, project_ids or None)
+    _plan_ms = int((time.monotonic() - _plan_t0) * 1000)
     # Never let multi-repo subtasks blindly start coding on a failed/empty contract!
     pause_for_contract = require_approval or bool(plan.get("planning_failed"))
     initial_status = "contract_review" if pause_for_contract else "in_dev"
@@ -1553,6 +1658,17 @@ def create_requirement(
             ),
         )
 
+    _record_step_timing(
+        req_id,
+        step_key="plan_contract",
+        label="AI 跨仓规划与强契约生成",
+        duration_ms=_plan_ms,
+        status="failed" if plan.get("planning_failed") else "ok",
+        project_id=plan["subtasks"][0]["project_id"],
+        detail=f"涉及 {len(plan['subtasks'])} 个仓库" + ("（规划失败已暂停）" if plan.get("planning_failed") else ""),
+        started_at=_plan_started,
+    )
+
     if pause_for_contract:
         mentions: list[tuple[str, str]] = []
         for sub in plan["subtasks"]:
@@ -1584,7 +1700,19 @@ def replan_requirement(req_id: str, *, actor_name: str, auto_start: bool = False
         subs = conn.execute("SELECT project_id FROM requirement_subtasks WHERE requirement_id = %s", (req_id,)).fetchall()
     projects = _load_registered_projects()
     pids = [int(s["project_id"]) for s in subs]
+    _rp_t0 = time.monotonic()
+    _rp_started = _iso_now()
     plan = _plan_with_llm(req["title"], req["description"], projects, pids or None)
+    _record_step_timing(
+        req_id,
+        step_key="plan_contract",
+        label="重新生成跨仓强契约",
+        duration_ms=int((time.monotonic() - _rp_t0) * 1000),
+        status="failed" if plan.get("planning_failed") else "ok",
+        project_id=pids[0] if pids else 1,
+        detail=f"涉及 {len(plan['subtasks'])} 个仓库",
+        started_at=_rp_started,
+    )
     if plan.get("planning_failed"):
         raise RuntimeError(f"重新生成跨仓强契约失败：{plan['api_contract'].get('planning_error') or '模型暂时超时'}，请稍后重试")
     next_ver = int(req.get("contract_version") or 1) + 1
@@ -1929,9 +2057,14 @@ def run_subtask_ai_round(
         pub_entry = broker_projects.get(gpid) or {}
         pub_token = str(pub_entry.get("publication_token") or "")
         try:
+            _req_id_str = str(row["requirement_id"])
+            _pid_int = int(row["project_id"])
+            _repo_lbl = str(row["project_label"])
             if not pub_token:
                 raise RuntimeError(f"GitLab 项目 {gpid} 未配置 publication_token，无法向分支 {branch_name} 推送提交")
             # 1. Resolve latest main SHA & ensure dev + fixed feature branch exist
+            _t_git0 = time.monotonic()
+            _t_git_started = _iso_now()
             st_m, m_data = _gitlab_api(
                 "GET", f"/api/v4/projects/{gpid}/repository/branches/{urllib.parse.quote(default_branch, safe='')}", token=pub_token
             )
@@ -1963,9 +2096,21 @@ def run_subtask_ai_round(
             # Also track active cross-repo audit issues & sibling implemented diffs (backend -> frontend handoff!)
             cross_audit = row.get("cross_repo_audit") if isinstance(row.get("cross_repo_audit"), dict) else {}
             active_audit_issues = cross_audit.get("issues") if cross_audit.get("status") in ("mismatch", "warning") else []
-            peer_snapshots = _collect_peer_repo_snapshots(str(row["requirement_id"]), subtask_id)
+            peer_snapshots = _collect_peer_repo_snapshots(_req_id_str, subtask_id)
+            _record_step_timing(
+                _req_id_str,
+                step_key="subtask_git_fetch",
+                label=f"拉取仓库代码与上下文",
+                duration_ms=int((time.monotonic() - _t_git0) * 1000),
+                project_id=_pid_int,
+                repo_label=_repo_lbl,
+                round_no=round_no,
+                detail=f"{len(editable_files)} 个可编辑文件" + (f" · 携带 {len(peer_snapshots)} 个兄弟仓快照" if peer_snapshots else ""),
+                started_at=_t_git_started,
+            )
 
             # 3. Call LLM (FR-004 hybrid Search/Replace partial patch + full-file fallback + incremental self-heal)
+            first_test_error = ""
             last_test_error = ""
             last_edit_error = ""
             sandbox_rt = _sandbox_runtime_info()
@@ -2011,7 +2156,7 @@ def run_subtask_ai_round(
                     "兄弟仓已落地的真实代码快照（peer_repos_implemented_snapshot，如有）、跨仓对账问题（如有）和当前最新代码生成精准代码补丁。\n"
                     "【强制要求】\n"
                     "1. 若 `peer_repos_implemented_snapshot` 中已有上游/兄弟仓的真实实现，必须与其路由路径、字段名、类型、校验上下限、最大长度、错误码和字段顺序保持 100% 一致，绝不自行另起口径。\n"
-                    "2. 必须覆盖 `api_contract.boundary_cases` 中的边界校验，并在 `tests/test_auto_*.py` 中编写对应断言验证；严禁在测试中调用 `sandbox_runtime` 中未安装的工具（如无 node 时禁止用 subprocess 调 node，须纯用 Python 标准库校验）。\n"
+                    "2. 必须覆盖 `api_contract.boundary_cases` 中的边界校验，并在 `tests/test_auto_*.py` 中编写对应断言验证；严禁在测试中调用 `sandbox_runtime` 中未安装的工具（如无 node 时禁止用 subprocess 调 node，须纯用 Python 标准库校验）。编写前端 HTML/JS/CSS 的 Python 静态校验测试时，**严禁**把一整行 JS 复合语句原文（如 `self.assertIn(\"if (!this.user || this.parseLoading || ...) return;\", APP)`）写死在 `assertIn` 中导致脆弱误报，应改为检查关键函数定义、HTML 属性、事件绑定或用 `re.search` 校验核心逻辑结构。\n"
                     "3. 只能修改或新增 `scope`（allowed_paths）允许范围内的文件，严禁触碰范围外文件；未改动的文件不要输出。\n"
                     "4. 严禁修改主干 `main` 原有的基础测试文件（`immutable_main_tests`）；若需新增回归测试，文件名必须严格匹配 `tests/test_auto_<小写字母数字下划线>.py`（例如 `tests/test_auto_req_r"
                     + str(round_no)
@@ -2067,6 +2212,8 @@ def run_subtask_ai_round(
                 _cancel_fn = lambda: _is_cancelled(_req_id_for_cancel, subtask_id)
                 if _is_cancelled(_req_id_for_cancel, subtask_id, check_db=True):
                     raise CancelledExecutionError("任务已被用户取消或暂停")
+                _t_llm0 = time.monotonic()
+                _t_llm_started = _iso_now()
                 llm_obj = _call_llm_json(
                     sys_prompt,
                     json.dumps(usr_payload, ensure_ascii=False),
@@ -2074,6 +2221,7 @@ def run_subtask_ai_round(
                     stream=True,
                     cancel_check=_cancel_fn,
                 )
+                _llm_ms = int((time.monotonic() - _t_llm0) * 1000)
                 normalized_out: dict[str, Any] = {
                     "summary": str(llm_obj.get("summary") or cumulative_summary or f"{row['req_code']} Round {round_no}")[:1800],
                 }
@@ -2089,6 +2237,12 @@ def run_subtask_ai_round(
                     normalized_out["edits"] = raw_edits_in
                 if not normalized_out.get("files") and not normalized_out.get("edits"):
                     last_edit_error = "模型未返回任何有效 edits 或 files 改动"
+                    _record_step_timing(
+                        _req_id_str, step_key="subtask_llm_gen",
+                        label=f"AI 编码与补丁生成（第 {attempt + 1} 次）",
+                        duration_ms=_llm_ms, status="failed", project_id=_pid_int,
+                        repo_label=_repo_lbl, round_no=round_no, detail=last_edit_error, started_at=_t_llm_started,
+                    )
                     continue
 
                 try:
@@ -2100,6 +2254,12 @@ def run_subtask_ai_round(
                     )
                 except EditMatchError as exc:
                     last_edit_error = str(exc)
+                    _record_step_timing(
+                        _req_id_str, step_key="subtask_llm_gen",
+                        label=f"AI 编码与补丁生成（第 {attempt + 1} 次）",
+                        duration_ms=_llm_ms, status="failed", project_id=_pid_int,
+                        repo_label=_repo_lbl, round_no=round_no, detail=f"局部补丁匹配失败：{last_edit_error[:160]}", started_at=_t_llm_started,
+                    )
                     continue
 
                 # Syntax guard on modified/created Python files before launching sandbox unittest
@@ -2113,7 +2273,22 @@ def run_subtask_ai_round(
                             syntax_errors.append(f"{fp}:{syn_exc.lineno}: SyntaxError: {syn_exc.msg}")
                 if syntax_errors:
                     last_edit_error = "局部补丁应用后触发 Python 语法错误，请修正补丁：\n" + "\n".join(syntax_errors)
+                    _record_step_timing(
+                        _req_id_str, step_key="subtask_llm_gen",
+                        label=f"AI 编码与补丁生成（第 {attempt + 1} 次）",
+                        duration_ms=_llm_ms, status="failed", project_id=_pid_int,
+                        repo_label=_repo_lbl, round_no=round_no, detail=syntax_errors[0][:160], started_at=_t_llm_started,
+                    )
                     continue
+
+                _record_step_timing(
+                    _req_id_str, step_key="subtask_llm_gen",
+                    label=f"AI {'自愈修复' if is_incremental_fix else '编码'}生成（第 {attempt + 1} 次）",
+                    duration_ms=_llm_ms, status="ok", project_id=_pid_int,
+                    repo_label=_repo_lbl, round_no=round_no,
+                    detail=f"{p_meta.get('patch_mode', 'full_file')} · {int(p_meta.get('edits_count') or 0)} edits + {int(p_meta.get('full_files_count') or 0)} files",
+                    started_at=_t_llm_started,
+                )
 
                 # Apply materialized attempt files onto working workspace & build cumulative candidate against live_head_sha
                 cand_editable = dict(working_editable_files)
@@ -2147,7 +2322,18 @@ def run_subtask_ai_round(
                 cumulative_summary = mat_obj["summary"]
 
                 test_runs += 1
+                _t_test0 = time.monotonic()
+                _t_test_started = _iso_now()
                 ok, out = _run_isolated_tests(cand_all, test_command)
+                _record_step_timing(
+                    _req_id_str, step_key="subtask_sandbox_test",
+                    label=f"隔离沙盒单元测试（第 {test_runs} 次）",
+                    duration_ms=int((time.monotonic() - _t_test0) * 1000),
+                    status="ok" if ok else "failed",
+                    project_id=_pid_int, repo_label=_repo_lbl, round_no=round_no,
+                    detail="全部通过" if ok else (out.splitlines()[0][:120] if out else "单测未通过"),
+                    started_at=_t_test_started,
+                )
                 final_patch = patch
                 final_merged_files = cand_all
                 test_passed = ok
@@ -2159,16 +2345,22 @@ def run_subtask_ai_round(
                 working_editable_files = cand_editable
                 working_all_files = cand_all
                 cumulative_touched = cand_touched
+                if test_runs == 1:
+                    first_test_error = out
                 last_test_error = out
 
             if not final_patch or not test_passed:
                 err_detail = test_output or last_edit_error or "未生成有效补丁"
+                if test_output and last_edit_error:
+                    err_detail = f"{test_output}\n\n【末轮局部补丁匹配/校验失败原因】\n{last_edit_error}"
                 raise RuntimeError(f"沙盒单元测试未通过：\n{err_detail}")
 
             if _is_cancelled(str(row["requirement_id"]), subtask_id, check_db=True):
                 raise CancelledExecutionError("任务已被用户取消或暂停，已阻止推送至 GitLab")
 
             # 4. Atomic commit onto fixed branch `fde/req-...` via GitLab Commits API
+            _t_commit0 = time.monotonic()
+            _t_commit_started = _iso_now()
             actions = []
             changed_paths = []
             for item in final_patch.files:
@@ -2212,6 +2404,17 @@ def run_subtask_ai_round(
                 round_no=round_no,
                 feedback_text=feedback_text,
                 sandbox_summary=test_output,
+            )
+            _record_step_timing(
+                _req_id_str,
+                step_key="subtask_git_commit",
+                label="推送提交与创建/更新 dev MR",
+                duration_ms=int((time.monotonic() - _t_commit0) * 1000),
+                project_id=_pid_int,
+                repo_label=_repo_lbl,
+                round_no=round_no,
+                detail=f"Commit {new_head_sha[:8]} · MR !{dev_mr_iid} ({len(changed_paths)} 个文件)",
+                started_at=_t_commit_started,
             )
 
             receipt_digest = hashlib.sha256(
@@ -2300,8 +2503,14 @@ def run_subtask_ai_round(
             fkind = _classify_failure_kind(exc)
             raw_err = str(exc)[:1000]
             prior_test_note = ""
-            if "last_test_error" in locals() and last_test_error:
-                prior_test_note = f"\n\n【首轮沙盒单测报错（触发自愈重跑的真因）】\n{str(last_test_error)[:700]}"
+            if (
+                "first_test_error" in locals()
+                and first_test_error
+                and "test_runs" in locals()
+                and test_runs >= 2
+                and first_test_error != last_test_error
+            ):
+                prior_test_note = f"\n\n【首轮沙盒单测报错（触发自愈重跑的真因）】\n{str(first_test_error)[:700]}"
             err_msg = (
                 f"⚡ [环境/模型瞬态故障 · 未扣除 AI 迭代额度] {raw_err}{prior_test_note}"
                 if fkind == "infra"
@@ -2758,6 +2967,8 @@ def ai_resolve_dev_conflict_cleanly(
         if m_st != 200 or int((member or {}).get("access_level") or 0) < 30:
             raise PermissionError(f"您的 GitLab 账号 ({gl_user['username']}) 在该项目缺少 Developer (30+) 权限")
 
+    _dm_t0 = time.monotonic()
+    _dm_started = _iso_now()
     # Verify source branch head matches verified SHA
     enc_b = urllib.parse.quote(branch_name, safe="")
     st_b, b_data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/{enc_b}", token=gl_token, use_bearer=True)
@@ -3140,6 +3351,17 @@ def ai_resolve_dev_conflict_cleanly(
             ),
         )
 
+    _record_step_timing(
+        req_id,
+        step_key="dev_clean_merge",
+        label="AI dev 侧无污染三方融合",
+        duration_ms=int((time.monotonic() - _dm_t0) * 1000),
+        project_id=int(row["project_id"]),
+        repo_label=str(row["project_label"]),
+        detail=f"冲突文件 {len(overlapping)} 个 · dev 提交 {new_dev_sha[:8] or 'no-op'}",
+        started_at=_dm_started,
+    )
+
     if all_ready:
         _feishu_notify(
             row.get("source_chat_id") or "",
@@ -3297,6 +3519,8 @@ def deploy_test_environment(req_id: str, *, actor_name: str, actor_role: str, je
             (req_id,),
         ).fetchall()
 
+    _dt_t0 = time.monotonic()
+    _dt_started = _iso_now()
     results = []
     preview_urls: list[str] = []
     for sub in subs:
@@ -3315,6 +3539,16 @@ def deploy_test_environment(req_id: str, *, actor_name: str, actor_role: str, je
             "preview_url": p_url,
             **res,
         })
+    _record_step_timing(
+        req_id,
+        step_key="deploy_test",
+        label="触发测试环境 Jenkins 部署",
+        duration_ms=int((time.monotonic() - _dt_t0) * 1000),
+        status="failed" if any(r.get("mode") == "jenkins_error" for r in results) else "ok",
+        project_id=int(subs[0]["project_id"]) if subs else 1,
+        detail=f"触发 {sum(1 for r in results if r.get('triggered'))}/{len(results)} 个 Job",
+        started_at=_dt_started,
+    )
 
     active_cand = _sync_requirement_candidate(req_id)
     deploy_info = {
@@ -3410,6 +3644,8 @@ def deploy_prod_environment(
             if not has_maint:
                 raise PermissionError(f"您的 GitLab 账号 ({gl_user.get('username')}) 缺少 Maintainer (40+) 权限，不可触发正式环境发布")
 
+    _dp_t0 = time.monotonic()
+    _dp_started = _iso_now()
     results = []
     preview_urls: list[str] = []
     for sub in merged_subs:
@@ -3429,6 +3665,16 @@ def deploy_prod_environment(
             "preview_url": p_url,
             **res,
         })
+    _record_step_timing(
+        req_id,
+        step_key="deploy_prod",
+        label="触发正式环境 Jenkins 发布",
+        duration_ms=int((time.monotonic() - _dp_t0) * 1000),
+        status="failed" if any(r.get("mode") == "jenkins_error" for r in results) else "ok",
+        project_id=int(merged_subs[0]["project_id"]) if merged_subs else 1,
+        detail=f"触发 {sum(1 for r in results if r.get('triggered'))}/{len(results)} 个正式 Job",
+        started_at=_dp_started,
+    )
 
     prod_deploy_info = {
         "deployed_by": actor_name,
@@ -4151,6 +4397,7 @@ def get_requirement_detail(
             "SELECT * FROM requirement_candidates WHERE requirement_id = %s ORDER BY candidate_no DESC LIMIT 10",
             (req_id,),
         ).fetchall()
+        step_timings, timing_summary = _load_step_timings(conn, req_id)
 
     settings = _load_settings()
     gl_public = str(settings.get("gitlab_public_url") or "").rstrip("/")
@@ -4268,6 +4515,8 @@ def get_requirement_detail(
         "qa_signed_candidate": signed_cand,
         "defects": [dict(d) for d in defects],
         "release_batches": [dict(b) for b in batches],
+        "step_timings": step_timings,
+        "timing_summary": timing_summary,
         "require_contract_approval": bool(settings.get("require_contract_approval", False)),
         "zentao_enabled": bool(settings.get("zentao_enabled", False)),
     }
@@ -4562,9 +4811,10 @@ def _finalize_feishu_requirement_async(
     code: str,
     title: str,
     description: str,
-    chosen_projects: list[dict[str, Any]],
+    candidate_projects: list[dict[str, Any]],
     reporter_name: str,
     source_chat_id: str,
+    explicit_project_ids: list[int] | None = None,
 ) -> None:
     """Background worker: generate locked api_contract + subtasks and start AI coding (or pause for contract review)."""
     try:
@@ -4572,18 +4822,30 @@ def _finalize_feishu_requirement_async(
         require_approval = bool(settings.get("require_contract_approval", False))
         max_iters = max(1, min(15, int(settings.get("max_ai_iterations") or 5)))
         branch_name = f"fde/{code.lower()}"
-        chosen_ids = [int(p["id"]) for p in chosen_projects]
-        proj_map = {int(p["id"]): p for p in chosen_projects}
+        proj_map = {int(p["id"]): p for p in candidate_projects}
 
+        _p_t0 = time.monotonic()
+        _p_started = _iso_now()
         plan = _plan_with_llm(
             title,
             description,
-            chosen_projects,
-            chosen_ids,
+            candidate_projects,
+            explicit_project_ids or None,
             cancel_check=lambda: _is_cancelled(req_id),
         )
+        _p_ms = int((time.monotonic() - _p_t0) * 1000)
         if _is_cancelled(req_id, check_db=True):
             return
+        _record_step_timing(
+            req_id,
+            step_key="plan_contract",
+            label="AI 跨仓规划与强契约生成",
+            duration_ms=_p_ms,
+            status="failed" if plan.get("planning_failed") else "ok",
+            project_id=plan["subtasks"][0]["project_id"] if plan.get("subtasks") else int(candidate_projects[0]["id"]),
+            detail=f"涉及 {len(plan.get('subtasks') or [])} 个仓库" + ("（规划失败已暂停）" if plan.get("planning_failed") else ""),
+            started_at=_p_started,
+        )
         pause_for_contract = require_approval or bool(plan.get("planning_failed"))
         next_status = "contract_review" if pause_for_contract else "in_dev"
 
@@ -4736,7 +4998,10 @@ def create_requirement_from_feishu(
                 **routing,
             }
 
+    _fc_t0 = time.monotonic()
+    _fc_started = _iso_now()
     picked_ids, classify_reason = _fast_classify_projects(title, description, enabled_projects, explicit_project_ids)
+    _fc_ms = int((time.monotonic() - _fc_t0) * 1000)
     chosen_projects = [p for p in enabled_projects if int(p["id"]) in picked_ids]
     routing = _aggregate_routing_across_projects(chosen_projects, title, description, classify_reason)
 
@@ -4773,16 +5038,28 @@ def create_requirement_from_feishu(
             ),
         )
 
+    _record_step_timing(
+        req_id,
+        step_key="feishu_classify",
+        label="飞书接单与快速选仓路由",
+        duration_ms=_fc_ms,
+        project_id=int(chosen_projects[0]["id"]),
+        detail=f"{classify_reason}（初筛 {len(chosen_projects)} 仓）",
+        started_at=_fc_started,
+    )
+
     # Kick off full contract planning + subtask AI coding asynchronously so Feishu replies in ~2s!
+    # Pass all app-group-scoped enabled_projects + only user-explicit project_ids so planner can drop no-op repos cleanly!
     _AI_EXECUTOR.submit(
         _finalize_feishu_requirement_async,
         req_id,
         code,
         title,
         description,
-        chosen_projects,
+        enabled_projects,
         reporter_name,
         chat_id,
+        explicit_project_ids or None,
     )
 
     return {
@@ -4975,6 +5252,7 @@ def get_requirement_status_summary(req_id: str) -> dict[str, Any] | None:
     sub_tail = f"（{' | '.join(sub_parts)}）" if sub_parts else ""
     return {
         "task_id": str(req["id"]),
+        "requirement_code": str(req["code"]),
         "status": f"{req['code']} · {req_cn}{sub_tail}",
         "mode": "read-only-status",
         "result": {
@@ -5299,6 +5577,8 @@ def run_cross_repo_audit(
             ensure_ascii=False,
         )
 
+        _aud_t0 = time.monotonic()
+        _aud_started = _iso_now()
         try:
             llm_res = _call_llm_json(sys_prompt, usr_prompt, timeout=120.0)
             raw_issues = llm_res.get("issues") if isinstance(llm_res.get("issues"), list) else []
@@ -5324,7 +5604,27 @@ def run_cross_repo_audit(
                 "前后端接口契约与代码 Diff 完全一致" if final_status == "passed"
                 else f"检测到 {sum(1 for i in issues if i['severity']=='blocker')} 处严重不一致、{sum(1 for i in issues if i['severity']=='warning')} 处口径提醒"
             ))[:400]
+            _record_step_timing(
+                req_id,
+                step_key="cross_repo_audit",
+                label="跨仓 Diff 交叉对账",
+                duration_ms=int((time.monotonic() - _aud_t0) * 1000),
+                status="ok",
+                project_id=int(subs[0]["project_id"]),
+                detail=f"结论：{final_status}（{len(issues)} 项提醒）",
+                started_at=_aud_started,
+            )
         except Exception as exc:
+            _record_step_timing(
+                req_id,
+                step_key="cross_repo_audit",
+                label="跨仓 Diff 交叉对账",
+                duration_ms=int((time.monotonic() - _aud_t0) * 1000),
+                status="failed",
+                project_id=int(subs[0]["project_id"]),
+                detail=f"{type(exc).__name__}: {str(exc)[:120]}",
+                started_at=_aud_started,
+            )
             err_result = {
                 "status": "warning",
                 "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),

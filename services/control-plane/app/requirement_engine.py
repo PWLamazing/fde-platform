@@ -37,7 +37,7 @@ from psycopg.types.json import Jsonb
 
 from . import product_runtime
 from .module_router import resolve_mr_assignment
-from .resident_policy import validate_candidate
+from .resident_policy import EditMatchError, materialize_candidate_files, validate_candidate
 
 
 _SUBTASK_LOCKS_GUARD = threading.Lock()
@@ -1952,40 +1952,64 @@ def run_subtask_ai_round(
             active_audit_issues = cross_audit.get("issues") if cross_audit.get("status") in ("mismatch", "warning") else []
             peer_snapshots = _collect_peer_repo_snapshots(str(row["requirement_id"]), subtask_id)
 
-            # 3. Call LLM (streaming SSE, with 1 automatic self-heal retry if unit tests fail)
+            # 3. Call LLM (FR-004 hybrid Search/Replace partial patch + full-file fallback + incremental self-heal)
             last_test_error = ""
+            last_edit_error = ""
             sandbox_rt = _sandbox_runtime_info()
             final_patch = None
             final_merged_files = None
             test_passed = False
             test_output = ""
-            for attempt in range(2):
-                # On self-heal retry, if an earlier branch auto-test failed, include its body so AI can update conflicting assertions
-                attempt_files = dict(prompt_files)
-                if last_test_error:
+            total_edits_applied = 0
+            total_full_files = 0
+            last_patch_mode = "full_file"
+            working_editable_files = dict(editable_files)
+            working_all_files = dict(all_files)
+            cumulative_touched: list[str] = []
+            cumulative_summary = ""
+            # Protect main baseline tests strictly, while allowing AI to update its own branch-local tests/test_auto_*.py across rounds
+            validation_baseline = {
+                k: v.encode("utf-8")
+                for k, v in editable_files.items()
+                if not (k.startswith("tests/test_auto_") and k not in main_test_paths)
+            }
+            test_runs = 0
+            for attempt in range(3):
+                if test_runs >= 2:
+                    break
+                # On incremental self-heal retry, include all files already touched in attempt 1 + any failing branch auto-tests
+                attempt_files = {
+                    k: v for k, v in working_editable_files.items()
+                    if (not k.startswith("tests/test_auto_")) or (k in cumulative_touched)
+                }
+                if last_test_error or last_edit_error:
+                    err_probe = f"{last_test_error}\n{last_edit_error}"
                     for tp in auto_test_paths:
-                        if tp.rsplit("/", 1)[-1].replace(".py", "") in last_test_error or len(auto_test_paths) <= 3:
-                            attempt_files[tp] = editable_files[tp]
+                        if tp in working_editable_files and (tp.rsplit("/", 1)[-1].replace(".py", "") in err_probe or len(auto_test_paths) <= 3):
+                            attempt_files[tp] = working_editable_files[tp]
                 elif active_audit_issues:
-                    # Cross-repo alignment may need to adjust assertions in earlier branch auto-tests
                     for tp in auto_test_paths:
-                        if len(editable_files[tp]) <= 12000:
-                            attempt_files[tp] = editable_files[tp]
+                        if tp in working_editable_files and len(working_editable_files[tp]) <= 12000:
+                            attempt_files[tp] = working_editable_files[tp]
 
+                is_incremental_fix = bool(last_test_error and cumulative_touched)
                 sys_prompt = (
                     "你是 FDE 企业级自动研发工程师。请严格按业务需求、验收条件（acceptance_criteria）、锁定版强契约（api_contract 及 boundary_cases）、"
                     "兄弟仓已落地的真实代码快照（peer_repos_implemented_snapshot，如有）、跨仓对账问题（如有）和当前最新代码生成精准代码补丁。\n"
                     "【强制要求】\n"
                     "1. 若 `peer_repos_implemented_snapshot` 中已有上游/兄弟仓的真实实现，必须与其路由路径、字段名、类型、校验上下限、最大长度、错误码和字段顺序保持 100% 一致，绝不自行另起口径。\n"
                     "2. 必须覆盖 `api_contract.boundary_cases` 中的边界校验，并在 `tests/test_auto_*.py` 中编写对应断言验证；严禁在测试中调用 `sandbox_runtime` 中未安装的工具（如无 node 时禁止用 subprocess 调 node，须纯用 Python 标准库校验）。\n"
-                    "3. 只能修改或新增 `scope`（allowed_paths）允许范围内的文件，严禁触碰范围外文件；只输出需要修改或新增的文件，未改动的文件不要输出。\n"
+                    "3. 只能修改或新增 `scope`（allowed_paths）允许范围内的文件，严禁触碰范围外文件；未改动的文件不要输出。\n"
                     "4. 严禁修改主干 `main` 原有的基础测试文件（`immutable_main_tests`）；若需新增回归测试，文件名必须严格匹配 `tests/test_auto_<小写字母数字下划线>.py`（例如 `tests/test_auto_req_r"
                     + str(round_no)
                     + ".py`）。若 `subtask_spec` 不慎提及修改 `immutable_main_tests` 中的已有测试文件，一律以本规则为准改为新建 `tests/test_auto_req_r"
                     + str(round_no)
-                    + ".py`（绝不修改主干原测试，也不要反复纠结）。若本需求前几轮新增的 `existing_branch_auto_tests` 中有与最新口径冲突的旧断言，可同步更新该 `tests/test_auto_*.py` 文件，确保全套单元测试全部通过。\n"
-                    "5. 只返回严格 JSON，顶层仅允许 `summary` 和 `files` 两个字段（files 中每个元素仅含 `path` 和完整 UTF-8 `content`）：\n"
-                    '{"summary": "一句话改动说明", "files": [{"path": "相对路径", "content": "完整UTF-8文件内容"}]}'
+                    + ".py`。若本需求前几轮新增的 `existing_branch_auto_tests` 中有与最新口径冲突的旧断言，可同步更新该 `tests/test_auto_*.py` 文件，确保全套单元测试全部通过。\n"
+                    "5. **【FR-004 局部补丁输出协议 — 极速省 Token】**：\n"
+                    "   - 修改**已有文件**时，**优先使用 `edits` 局部精准替换**（严禁把未改动的几百行原样重写！），每条 `edit` 包含 `path`、`target`（当前文件中**逐字一致且唯一出现**的原始片段，带 2~3 行上下文确保唯一）、`replacement`（替换后的代码片段）；同一文件可写多条顺序 `edits`。\n"
+                    "   - **新建文件**（例如新建 `tests/test_auto_*.py`）或局部替换遇到复杂重构/兜底时，放入 `files` 列表输出完整内容。\n"
+                    "   - 严格返回合法 JSON（注意转义双引号与换行），顶层仅允许 `summary`、`edits`、`files` 三个字段（`edits` 和 `files` 至少提供一个）：\n"
+                    '{"summary": "一句话改动说明", "edits": [{"path": "已有文件相对路径", "target": "原文唯一片段", "replacement": "替换后片段"}], "files": [{"path": "新建文件路径", "content": "完整UTF-8内容"}]}'
                 )
                 usr_payload: dict[str, Any] = {
                     "requirement_code": row["req_code"],
@@ -2013,8 +2037,19 @@ def run_subtask_ai_round(
                 if active_audit_issues:
                     usr_payload["cross_repo_audit_summary"] = cross_audit.get("summary") or ""
                     usr_payload["cross_repo_audit_issues"] = active_audit_issues
+                if last_edit_error:
+                    usr_payload["previous_edit_match_error"] = last_edit_error
+                    usr_payload["edit_recovery_instruction"] = (
+                        "上一轮局部补丁 target 匹配失败，请核对 `files` 原文修正 `target` 上下文使其唯一匹配；"
+                        "若该文件改动分散，可直接将该文件放入 `files` 列表用整文件输出兜底。"
+                    )
                 if last_test_error:
                     usr_payload["previous_test_failure_to_fix"] = last_test_error
+                    if is_incremental_fix:
+                        usr_payload["incremental_fix_note"] = (
+                            "上一轮你的修改已经应用到当前 `files` 中！请不要重写整份已经正确的代码，"
+                            "只需用少量精准 `edits` 补丁修复上面单测报错的具体位置即可。"
+                        )
                 _req_id_for_cancel = str(row["requirement_id"])
                 _cancel_fn = lambda: _is_cancelled(_req_id_for_cancel, subtask_id)
                 if _is_cancelled(_req_id_for_cancel, subtask_id, check_db=True):
@@ -2026,40 +2061,96 @@ def run_subtask_ai_round(
                     stream=True,
                     cancel_check=_cancel_fn,
                 )
-                clean_files = []
-                for f_item in (llm_obj.get("files") or []):
-                    if isinstance(f_item, dict) and isinstance(f_item.get("path"), str) and isinstance(f_item.get("content"), str):
-                        clean_files.append({"path": f_item["path"].strip(), "content": f_item["content"]})
-                candidate_obj = {
-                    "summary": str(llm_obj.get("summary") or f"{row['req_code']} Round {round_no}")[:1800],
-                    "files": clean_files,
+                normalized_out: dict[str, Any] = {
+                    "summary": str(llm_obj.get("summary") or cumulative_summary or f"{row['req_code']} Round {round_no}")[:1800],
                 }
-                # Protect main baseline tests strictly, while allowing AI to update its own branch-local tests/test_auto_*.py across rounds
-                validation_baseline = {
-                    k: v.encode("utf-8")
-                    for k, v in editable_files.items()
-                    if not (k.startswith("tests/test_auto_") and k not in main_test_paths)
+                raw_files_in = llm_obj.get("files")
+                if isinstance(raw_files_in, list) and raw_files_in:
+                    normalized_out["files"] = [
+                        {"path": f_item["path"].strip(), "content": f_item["content"]}
+                        for f_item in raw_files_in
+                        if isinstance(f_item, dict) and isinstance(f_item.get("path"), str) and isinstance(f_item.get("content"), str)
+                    ]
+                raw_edits_in = llm_obj.get("edits")
+                if isinstance(raw_edits_in, list) and raw_edits_in:
+                    normalized_out["edits"] = raw_edits_in
+                if not normalized_out.get("files") and not normalized_out.get("edits"):
+                    last_edit_error = "模型未返回任何有效 edits 或 files 改动"
+                    continue
+
+                try:
+                    mat_obj, p_meta = materialize_candidate_files(
+                        normalized_out,
+                        current_files=working_editable_files,
+                        baseline=validation_baseline,
+                        allowed_paths=allowed_paths,
+                    )
+                except EditMatchError as exc:
+                    last_edit_error = str(exc)
+                    continue
+
+                # Syntax guard on modified/created Python files before launching sandbox unittest
+                syntax_errors: list[str] = []
+                for f_entry in mat_obj["files"]:
+                    fp = f_entry["path"]
+                    if fp.endswith(".py"):
+                        try:
+                            ast.parse(f_entry["content"], filename=fp)
+                        except SyntaxError as syn_exc:
+                            syntax_errors.append(f"{fp}:{syn_exc.lineno}: SyntaxError: {syn_exc.msg}")
+                if syntax_errors:
+                    last_edit_error = "局部补丁应用后触发 Python 语法错误，请修正补丁：\n" + "\n".join(syntax_errors)
+                    continue
+
+                # Apply materialized attempt files onto working workspace & build cumulative candidate against live_head_sha
+                cand_editable = dict(working_editable_files)
+                cand_all = dict(working_all_files)
+                cand_touched = list(cumulative_touched)
+                for f_entry in mat_obj["files"]:
+                    fp = f_entry["path"]
+                    cand_editable[fp] = f_entry["content"]
+                    cand_all[fp] = f_entry["content"]
+                    if fp not in cand_touched:
+                        cand_touched.append(fp)
+
+                cumulative_candidate = {
+                    "summary": mat_obj["summary"],
+                    "files": [
+                        {"path": fp, "content": cand_all[fp]}
+                        for fp in cand_touched
+                        if cand_all.get(fp) != all_files.get(fp)
+                    ],
                 }
                 patch = validate_candidate(
-                    candidate_obj,
+                    cumulative_candidate,
                     base_sha=live_head_sha,
                     baseline=validation_baseline,
                     allowed_paths=allowed_paths,
                 )
-                merged_files = dict(all_files)
-                for item in patch.files:
-                    merged_files[item.path] = item.content.decode("utf-8")
-                ok, out = _run_isolated_tests(merged_files, test_command)
+                last_edit_error = ""
+                total_edits_applied += int(p_meta.get("edits_count") or 0)
+                total_full_files += int(p_meta.get("full_files_count") or 0)
+                last_patch_mode = str(p_meta.get("patch_mode") or "full_file")
+                cumulative_summary = mat_obj["summary"]
+
+                test_runs += 1
+                ok, out = _run_isolated_tests(cand_all, test_command)
                 final_patch = patch
-                final_merged_files = merged_files
+                final_merged_files = cand_all
                 test_passed = ok
-                test_output = out
+                mode_tag = f"[FR-004 补丁模式: {last_patch_mode}（累计 {total_edits_applied} 处局部 edits + {total_full_files} 个新建/整文件）]"
+                test_output = f"{mode_tag}\n{out}"
                 if ok:
                     break
+                # Preserve attempt 1's valid changes so attempt 2 only emits surgical edits to fix failing tests!
+                working_editable_files = cand_editable
+                working_all_files = cand_all
+                cumulative_touched = cand_touched
                 last_test_error = out
 
             if not final_patch or not test_passed:
-                raise RuntimeError(f"沙盒单元测试未通过：\n{test_output}")
+                err_detail = test_output or last_edit_error or "未生成有效补丁"
+                raise RuntimeError(f"沙盒单元测试未通过：\n{err_detail}")
 
             if _is_cancelled(str(row["requirement_id"]), subtask_id, check_db=True):
                 raise CancelledExecutionError("任务已被用户取消或暂停，已阻止推送至 GitLab")

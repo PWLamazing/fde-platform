@@ -1915,10 +1915,9 @@ def run_subtask_ai_round(
         broker_projects = _load_broker_tokens()
         pub_entry = broker_projects.get(gpid) or {}
         pub_token = str(pub_entry.get("publication_token") or "")
-        if not pub_token:
-            raise RuntimeError(f"GitLab 项目 {gpid} 未配置 publication_token，无法向分支 {branch_name} 推送提交")
-
         try:
+            if not pub_token:
+                raise RuntimeError(f"GitLab 项目 {gpid} 未配置 publication_token，无法向分支 {branch_name} 推送提交")
             # 1. Resolve latest main SHA & ensure dev + fixed feature branch exist
             st_m, m_data = _gitlab_api(
                 "GET", f"/api/v4/projects/{gpid}/repository/branches/{urllib.parse.quote(default_branch, safe='')}", token=pub_token

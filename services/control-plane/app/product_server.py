@@ -459,6 +459,34 @@ def internal_feishu_requirement_status(req_id: str):
     return info
 
 
+class InternalFeishuCancelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    actor_name: str = Field(default="飞书群成员", max_length=120)
+    reason: str = Field(default="通过飞书群指令取消作废", max_length=500)
+
+
+@app.post("/internal/v2/feishu-requirement/{req_id}/cancel")
+def internal_feishu_requirement_cancel(req_id: str, body: InternalFeishuCancelRequest):
+    from . import requirement_engine
+    try:
+        res = requirement_engine.cancel_requirement(
+            req_id,
+            actor_name=body.actor_name,
+            actor_role="admin",
+            reason=body.reason,
+        )
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except (RuntimeError, PermissionError) as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {
+        "result": "cancelled",
+        "task_id": str(res.get("code") or res.get("id") or req_id),
+        "status": "已取消",
+        "mode": "v2-cancelled",
+    }
+
+
 class InternalFeishuQARequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     question: str = Field(min_length=1, max_length=8000)

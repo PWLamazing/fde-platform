@@ -54,6 +54,53 @@ _MEMBER_CACHE_TTL = 30.0
 _MAIN_SHA_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
 _MAIN_SHA_TTL = 15.0
 
+# In-memory cooperative abort registry for mid-flight planning / AI coding cancellation or pause
+_CANCEL_LOCK = threading.Lock()
+_CANCELLED_REQ_IDS: set[str] = set()
+_CANCELLED_SUBTASK_IDS: set[str] = set()
+
+
+class CancelledExecutionError(RuntimeError):
+    """Raised when an in-flight LLM planning or coding round is cancelled or paused by a user."""
+
+
+def _mark_cancelled(*, req_id: str | None = None, subtask_ids: list[str] | None = None) -> None:
+    with _CANCEL_LOCK:
+        if req_id:
+            _CANCELLED_REQ_IDS.add(str(req_id))
+        for sid in (subtask_ids or []):
+            if sid:
+                _CANCELLED_SUBTASK_IDS.add(str(sid))
+
+
+def _clear_subtask_cancelled(subtask_id: str) -> None:
+    with _CANCEL_LOCK:
+        _CANCELLED_SUBTASK_IDS.discard(str(subtask_id))
+
+
+def _is_cancelled(req_id: str | None = None, subtask_id: str | None = None, *, check_db: bool = False) -> bool:
+    with _CANCEL_LOCK:
+        if req_id and str(req_id) in _CANCELLED_REQ_IDS:
+            return True
+        if subtask_id and str(subtask_id) in _CANCELLED_SUBTASK_IDS:
+            return True
+    if check_db:
+        try:
+            with _db("console") as conn:
+                if req_id:
+                    r = conn.execute("SELECT status FROM requirements WHERE id = %s", (str(req_id),)).fetchone()
+                    if r and r["status"] == "cancelled":
+                        _mark_cancelled(req_id=str(req_id))
+                        return True
+                if subtask_id:
+                    s = conn.execute("SELECT status, execution_owner FROM requirement_subtasks WHERE id = %s", (str(subtask_id),)).fetchone()
+                    if s and (s["status"] == "cancelled" or s["execution_owner"] == "human"):
+                        _mark_cancelled(subtask_ids=[str(subtask_id)])
+                        return True
+        except Exception:
+            pass
+    return False
+
 
 def _cached_member_level(gpid: int, gl_user: dict[str, Any] | None, gl_token: str | None) -> int:
     """Read-only 30s cached GitLab access_level lookup for list/detail rendering (write ops bypass this!)."""
@@ -325,11 +372,14 @@ def _call_llm_json(
     stream: bool = True,
     max_stream_bytes: int = 524288,
     reasoning_effort: str | None = None,
+    cancel_check: Any = None,
 ) -> dict[str, Any]:
     """Call OpenAI-compatible LLM with SSE streaming, 120s per-chunk guard, and 1 auto-retry on transient infra blips."""
     attempts = 2 if float(timeout) >= 30.0 else 1
     last_exc: Exception | None = None
     for idx in range(attempts):
+        if cancel_check and cancel_check():
+            raise CancelledExecutionError("任务已被用户取消或暂停")
         try:
             return _call_llm_json_once(
                 system_prompt,
@@ -338,7 +388,10 @@ def _call_llm_json(
                 stream=stream,
                 max_stream_bytes=max_stream_bytes,
                 reasoning_effort=reasoning_effort,
+                cancel_check=cancel_check,
             )
+        except CancelledExecutionError:
+            raise
         except Exception as exc:
             last_exc = exc
             # Never blindly re-run another 270s after a full wall-clock timeout! Only retry fast transient network/5xx/429 errors.
@@ -359,6 +412,7 @@ def _call_llm_json_once(
     stream: bool = True,
     max_stream_bytes: int = 524288,
     reasoning_effort: str | None = None,
+    cancel_check: Any = None,
 ) -> dict[str, Any]:
     settings = _load_settings()
     base_url = str(settings.get("model_base_url") or "").strip().rstrip("/")
@@ -420,6 +474,8 @@ def _call_llm_json_once(
         max_wire_bytes = 32 * 1024 * 1024  # 32MB wire cap (SSE framing adds ~240B/token and is discarded line-by-line)
         max_reasoning_chars = 524288
         while True:
+            if cancel_check and cancel_check():
+                raise CancelledExecutionError("任务已被用户取消或暂停")
             if time.monotonic() > deadline:
                 raise TimeoutError(f"AI 模型流式生成超过总时限 ({int(timeout)}s)")
             raw_line = resp.readline(262144)
@@ -1204,7 +1260,14 @@ def _maybe_launch_downstream_subtasks(req_id: str, actor_name: str) -> list[str]
     return to_launch
 
 
-def _plan_with_llm(title: str, description: str, projects: list[dict[str, Any]], selected_project_ids: list[int] | None) -> dict[str, Any]:
+def _plan_with_llm(
+    title: str,
+    description: str,
+    projects: list[dict[str, Any]],
+    selected_project_ids: list[int] | None,
+    *,
+    cancel_check: Any = None,
+) -> dict[str, Any]:
     """Use streaming LLM to split requirement into repo subtasks, strong api_contract, acceptance_criteria & assumptions."""
     repo_summaries = []
     for p in projects:
@@ -1273,7 +1336,7 @@ def _plan_with_llm(title: str, description: str, projects: list[dict[str, Any]],
     last_exc: Exception | None = None
     for _attempt in range(2):
         try:
-            plan = _call_llm_json(system_prompt, user_prompt, timeout=210.0, stream=True)
+            plan = _call_llm_json(system_prompt, user_prompt, timeout=210.0, stream=True, cancel_check=cancel_check)
             valid_pids = {int(p["id"]) for p in projects}
             raw_subs = plan.get("subtasks") or []
             subs = []
@@ -1953,7 +2016,17 @@ def run_subtask_ai_round(
                     usr_payload["cross_repo_audit_issues"] = active_audit_issues
                 if last_test_error:
                     usr_payload["previous_test_failure_to_fix"] = last_test_error
-                llm_obj = _call_llm_json(sys_prompt, json.dumps(usr_payload, ensure_ascii=False), timeout=270.0, stream=True)
+                _req_id_for_cancel = str(row["requirement_id"])
+                _cancel_fn = lambda: _is_cancelled(_req_id_for_cancel, subtask_id)
+                if _is_cancelled(_req_id_for_cancel, subtask_id, check_db=True):
+                    raise CancelledExecutionError("任务已被用户取消或暂停")
+                llm_obj = _call_llm_json(
+                    sys_prompt,
+                    json.dumps(usr_payload, ensure_ascii=False),
+                    timeout=270.0,
+                    stream=True,
+                    cancel_check=_cancel_fn,
+                )
                 clean_files = []
                 for f_item in (llm_obj.get("files") or []):
                     if isinstance(f_item, dict) and isinstance(f_item.get("path"), str) and isinstance(f_item.get("content"), str):
@@ -1988,6 +2061,9 @@ def run_subtask_ai_round(
 
             if not final_patch or not test_passed:
                 raise RuntimeError(f"沙盒单元测试未通过：\n{test_output}")
+
+            if _is_cancelled(str(row["requirement_id"]), subtask_id, check_db=True):
+                raise CancelledExecutionError("任务已被用户取消或暂停，已阻止推送至 GitLab")
 
             # 4. Atomic commit onto fixed branch `fde/req-...` via GitLab Commits API
             actions = []
@@ -2115,6 +2191,8 @@ def run_subtask_ai_round(
             maybe_trigger_cross_repo_audit_async(req_id_str)
             return {"ok": True, "head_sha": new_head_sha, "round_no": round_no, "dev_mr_iid": dev_mr_iid}
 
+        except CancelledExecutionError as exc:
+            return {"ok": False, "cancelled": True, "error": str(exc)}
         except Exception as exc:
             fkind = _classify_failure_kind(exc)
             raw_err = str(exc)[:1000]
@@ -2145,6 +2223,7 @@ def run_subtask_ai_round(
 
 def launch_subtask_ai_async(subtask_id: str, *, trigger_type: str, actor_name: str, feedback_text: str) -> None:
     """Submit AI round to bounded 4-worker pool so concurrent requests queue cleanly."""
+    _clear_subtask_cancelled(subtask_id)
     _AI_EXECUTOR.submit(
         run_subtask_ai_round,
         subtask_id,
@@ -2159,19 +2238,20 @@ def takeover_subtask(subtask_id: str, *, actor_name: str) -> dict[str, Any]:
         sub = conn.execute("SELECT * FROM requirement_subtasks WHERE id = %s", (subtask_id,)).fetchone()
         if not sub:
             raise ValueError("子任务不存在")
-        if sub["status"] == "ai_working":
-            raise RuntimeError("AI 正在生成本轮补丁，请等待数秒完成后再接管")
+        was_working = sub["status"] == "ai_working"
+        if was_working:
+            _mark_cancelled(subtask_ids=[subtask_id])
         conn.execute(
             """
             UPDATE requirement_subtasks
             SET execution_owner = 'human', takeover_by = %s, status = 'manual_takeover',
-                last_error = '', updated_at = now()
+                last_failure_kind = '', last_error = %s, updated_at = now()
             WHERE id = %s
             """,
-            (actor_name, subtask_id),
+            (actor_name, "已由研发中途暂停 AI 并接管（进行中的 AI 轮次已中止，不会推送代码）" if was_working else "", subtask_id),
         )
         req_id = str(sub["requirement_id"])
-    return {"id": req_id}
+    return {"id": req_id, "paused_ai": was_working}
 
 
 def sync_human_commits(subtask_id: str, *, actor_name: str, note: str = "") -> dict[str, Any]:
@@ -4392,7 +4472,15 @@ def _finalize_feishu_requirement_async(
         chosen_ids = [int(p["id"]) for p in chosen_projects]
         proj_map = {int(p["id"]): p for p in chosen_projects}
 
-        plan = _plan_with_llm(title, description, chosen_projects, chosen_ids)
+        plan = _plan_with_llm(
+            title,
+            description,
+            chosen_projects,
+            chosen_ids,
+            cancel_check=lambda: _is_cancelled(req_id),
+        )
+        if _is_cancelled(req_id, check_db=True):
+            return
         pause_for_contract = require_approval or bool(plan.get("planning_failed"))
         next_status = "contract_review" if pause_for_contract else "in_dev"
 
@@ -4472,7 +4560,11 @@ def _finalize_feishu_requirement_async(
             )
         else:
             _start_initial_subtasks_dag(req_id, reporter_name)
+    except CancelledExecutionError:
+        return
     except Exception as exc:
+        if _is_cancelled(req_id, check_db=True):
+            return
         with _db("control") as conn:
             conn.execute(
                 "UPDATE requirements SET api_contract = jsonb_set(api_contract, '{plan_error}', to_jsonb(%s::text)), updated_at = now() WHERE id = %s",
@@ -4630,20 +4722,147 @@ _SUBTASK_STATUS_CN = {
 }
 
 
-def get_requirement_status_summary(req_id: str) -> dict[str, Any] | None:
-    try:
-        UUID(str(req_id))
-    except ValueError:
+def _resolve_requirement_row(conn, req_id_or_code: str) -> dict[str, Any] | None:
+    key = str(req_id_or_code or "").strip()
+    if not key:
         return None
+    try:
+        UUID(key)
+        row = conn.execute("SELECT * FROM requirements WHERE id = %s", (key,)).fetchone()
+        if row:
+            return dict(row)
+    except ValueError:
+        pass
+    row = conn.execute("SELECT * FROM requirements WHERE UPPER(code) = UPPER(%s) LIMIT 1", (key,)).fetchone()
+    return dict(row) if row else None
+
+
+def cancel_requirement(
+    req_id_or_code: str,
+    *,
+    actor_name: str,
+    actor_role: str = "admin",
+    reason: str = "",
+    gl_token: str | None = None,
+    gl_user: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Cancel/abort an in-flight or active requirement, stop running AI rounds, and close unmerged GitLab MRs."""
+    if actor_role in ("qa", "pm", "operator"):
+        raise PermissionError("当前角色无权取消研发需求单，请联系管理员或项目研发负责人")
+
     with _db("console") as conn:
-        req = conn.execute("SELECT id, code, title, status, updated_at FROM requirements WHERE id = %s", (req_id,)).fetchone()
+        req = _resolve_requirement_row(conn, req_id_or_code)
+        if not req:
+            raise ValueError(f"未找到需求单：{req_id_or_code}")
+        req_id = str(req["id"])
+        subs = conn.execute(
+            """
+            SELECT s.*, p.gitlab_project_id, p.label AS project_label
+            FROM requirement_subtasks s
+            JOIN projects p ON p.id = s.project_id
+            WHERE s.requirement_id = %s
+            ORDER BY s.deploy_order ASC
+            """,
+            (req_id,),
+        ).fetchall()
+
+    if req["status"] == "released":
+        raise RuntimeError(f"需求 {req['code']} 已合入 main 完成发布，无法取消")
+    if req["status"] == "cancelled":
+        return {"id": req_id, "code": req["code"], "status": "cancelled", "closed_mrs": [], "already_cancelled": True}
+
+    if actor_role != "admin" and subs:
+        if not gl_user or not gl_token:
+            raise PermissionError("取消需求需要管理员或已关联 GitLab 的项目研发成员（Developer 30+）权限")
+        if not gl_user.get("is_admin"):
+            has_perm = any(_cached_member_level(int(s["gitlab_project_id"]), gl_user, gl_token) >= 30 for s in subs)
+            if not has_perm:
+                raise PermissionError(f"您的 GitLab 账号 ({gl_user.get('username')}) 在该需求涉及的仓库中缺少 Developer (30+) 权限")
+
+    sub_ids = [str(s["id"]) for s in subs]
+    _mark_cancelled(req_id=req_id, subtask_ids=sub_ids)
+
+    cancel_reason = (reason or "").strip() or "人工手动取消作废"
+    cancel_note = f"已由 {actor_name} 取消作废：{cancel_reason}"
+
+    with _db("control") as conn:
+        conn.execute(
+            "UPDATE requirements SET status = 'cancelled', updated_at = now() WHERE id = %s",
+            (req_id,),
+        )
+        conn.execute(
+            """
+            UPDATE requirement_subtasks
+            SET status = 'cancelled', last_failure_kind = '', last_error = %s, updated_at = now()
+            WHERE requirement_id = %s AND status <> 'merged_to_main'
+            """,
+            (cancel_note[:1000], req_id),
+        )
+        conn.execute(
+            "UPDATE release_batches SET status = 'cancelled', updated_at = now() WHERE requirement_id = %s AND status <> 'released'",
+            (req_id,),
+        )
+        conn.execute(
+            "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(0,%s,%s,'v2.requirement.cancel','ok',%s)",
+            (
+                actor_name,
+                int(subs[0]["project_id"]) if subs else 1,
+                Jsonb({"requirement_id": req_id, "code": req["code"], "reason": cancel_reason}),
+            ),
+        )
+
+    # Best-effort close still-open dev / main MRs in GitLab
+    broker_tokens = _load_broker_tokens()
+    closed_mrs: list[str] = []
+    for s in subs:
+        gpid = int(s["gitlab_project_id"])
+        pub_tok = str((broker_tokens.get(gpid) or {}).get("publication_token") or "")
+        if not pub_tok:
+            continue
+        for field_name, label in (("dev_mr_iid", "dev"), ("main_mr_iid", "main")):
+            mr_iid = s.get(field_name)
+            if not mr_iid:
+                continue
+            try:
+                st_g, mr_obj = _gitlab_api("GET", f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}", token=pub_tok)
+                if st_g == 200 and isinstance(mr_obj, dict) and mr_obj.get("state") == "opened":
+                    _gitlab_api(
+                        "POST",
+                        f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}/notes",
+                        token=pub_tok,
+                        payload={"body": f"🛑 **[FDE 需求已取消作废]** 操作人：`{actor_name}`\n\n原因：{cancel_reason}\n系统已自动关闭本未合入 MR。"},
+                    )
+                    _gitlab_api(
+                        "PUT",
+                        f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}",
+                        token=pub_tok,
+                        payload={"state_event": "close"},
+                    )
+                    closed_mrs.append(f"{s['project_label']} !{mr_iid} ({label})")
+            except Exception:
+                pass
+
+    closed_line = f"\n- 已自动关闭未合入 MR：{', '.join(closed_mrs)}" if closed_mrs else ""
+    _feishu_notify(
+        req.get("source_chat_id") or "",
+        f"🛑 [FDE {req['code']}] 需求单已取消作废！\n"
+        f"- 需求：{req['title']}\n"
+        f"- 操作人：{actor_name}\n"
+        f"- 取消原因：{cancel_reason}{closed_line}",
+    )
+    return {"id": req_id, "code": req["code"], "status": "cancelled", "closed_mrs": closed_mrs}
+
+
+def get_requirement_status_summary(req_id: str) -> dict[str, Any] | None:
+    with _db("console") as conn:
+        req = _resolve_requirement_row(conn, req_id)
         if not req:
             return None
         subs = conn.execute(
             "SELECT p.label, s.status, s.branch_name, s.dev_mr_iid, s.main_mr_iid "
             "FROM requirement_subtasks s JOIN projects p ON p.id = s.project_id "
             "WHERE s.requirement_id = %s ORDER BY s.deploy_order ASC",
-            (req_id,),
+            (str(req["id"]),),
         ).fetchall()
     req_cn = _REQ_STATUS_CN.get(str(req["status"]), str(req["status"]))
     sub_parts = [

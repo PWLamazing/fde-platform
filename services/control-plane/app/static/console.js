@@ -2640,6 +2640,7 @@ function renderRequirementDetail(detail) {
     const workingHtml = activeSub.status === 'ai_working' ? `
       <div class="v2-alert-banner ok">
         <div><strong>🤖 AI 正在基于最新分支代码生成本轮补丁并执行隔离单元测试...</strong>（后台轻量心跳自动监测状态变更，完成后无抖动刷新）</div>
+        ${!state.isQa ? `<button id="btn-v2-pause-ai" type="button" class="btn btn-outline btn-sm" style="white-space:nowrap;">⏸ 暂停 AI（转为人工接管）</button>` : ''}
       </div>` : '';
 
     const testModHtml = activeSub.modified_existing_tests_alert ? `
@@ -2995,7 +2996,10 @@ function renderRequirementDetail(detail) {
         <h3 style="margin:0;">${esc(req.title)}</h3>
         ${req.description ? `<p class="card-sub" style="margin-top:6px;white-space:pre-wrap;">${esc(req.description)}</p>` : ''}
       </div>
-      <button id="btn-v2-refresh-one" type="button" class="btn btn-outline btn-sm">刷新详情</button>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        ${(!state.isQa && req.status !== 'released' && req.status !== 'cancelled') ? `<button id="btn-v2-cancel-req" type="button" class="btn btn-outline btn-sm" style="color:#c92a2a;border-color:#ffa8a8;">🛑 取消需求</button>` : ''}
+        <button id="btn-v2-refresh-one" type="button" class="btn btn-outline btn-sm">刷新详情</button>
+      </div>
     </div>
     ${stepperHtml}
     ${criteriaAssumpHtml}
@@ -3035,6 +3039,35 @@ function renderRequirementDetail(detail) {
   // Bind dynamic handlers
   if ($('btn-v2-refresh-one')) {
     $('btn-v2-refresh-one').onclick = () => withBtnLoading($('btn-v2-refresh-one'), '刷新中...', () => selectRequirement(req.id, true));
+  }
+  if ($('btn-v2-cancel-req')) {
+    $('btn-v2-cancel-req').onclick = () => {
+      const reason = window.prompt(`确认取消并作废需求 ${req.code} 吗？\n\n进行中的 AI 规划/编码将立即中止，未合入的 GitLab MR 也会自动关闭。\n（可选填写取消原因，点取消按钮放弃操作）`, '需求调整或暂缓');
+      if (reason === null) return;
+      withBtnLoading($('btn-v2-cancel-req'), '⏳ 正在取消...', async () => {
+        try {
+          const res = await apiPost(`/api/product/requirements/${req.id}/cancel`, { reason: String(reason || '').trim() });
+          showToast(res.message);
+          renderRequirementDetail(res.detail);
+          syncPollingFromDetail(res.detail);
+          loadRequirements(true);
+        } catch (err) { showToast(err.message, true); }
+      });
+    };
+  }
+  if ($('btn-v2-pause-ai') && activeSub) {
+    $('btn-v2-pause-ai').onclick = () => {
+      if (!window.confirm(`确认中途暂停 ${activeSub.project_label} 当前正在运行的 AI 编码并切换为人工接管吗？\n\n进行中的本轮 AI 补丁将被中止，不会推送到 GitLab。`)) return;
+      withBtnLoading($('btn-v2-pause-ai'), '⏳ 正在暂停 AI...', async () => {
+        try {
+          const res = await apiPost(`/api/product/requirements/${req.id}/subtasks/${activeSub.id}/takeover`, { comment: '中途暂停 AI 并接管' });
+          showToast(res.message);
+          renderRequirementDetail(res.detail);
+          syncPollingFromDetail(res.detail);
+          loadRequirements(true);
+        } catch (err) { showToast(err.message, true); }
+      });
+    };
   }
   panel.querySelectorAll('.v2-subtab').forEach(btn => {
     btn.onclick = () => {

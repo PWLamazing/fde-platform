@@ -1,6 +1,7 @@
 """Optional authenticated internal route. Registering it never enables intake."""
 import base64
 import hashlib
+import re
 from urllib.parse import quote
 
 import httpx
@@ -147,6 +148,15 @@ def register(app,git_request):
             return None
         return None
 
+    def _extract_v2_code_arg(text, prefix):
+        raw = str(text or '').strip()
+        if not raw.startswith(prefix):
+            return None
+        val = raw[len(prefix):].strip().split()[0] if raw[len(prefix):].strip() else ''
+        if re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{1,15}-\d{8}-\d{3,}', val):
+            return val.upper()
+        return None
+
     def _try_v2_status(settings, task_id):
         if not product_runtime.enabled():
             return None
@@ -161,6 +171,34 @@ def register(app,git_request):
                 )
             if resp.status_code == 200:
                 return resp.json()
+        except Exception:
+            return None
+        return None
+
+    def _try_v2_cancel(settings, task_id, actor_name='飞书群成员', reason='通过飞书群指令取消作废'):
+        if not product_runtime.enabled():
+            return None
+        headers = _v2_internal_headers(settings)
+        if not headers:
+            return None
+        try:
+            with httpx.Client(timeout=10.0, follow_redirects=False, trust_env=False) as client:
+                resp = client.post(
+                    f'http://fde-product-console:18095/internal/v2/feishu-requirement/{task_id}/cancel',
+                    json={'actor_name': actor_name, 'reason': reason},
+                    headers=headers,
+                )
+            if resp.status_code == 200:
+                return resp.json()
+            if resp.status_code == 409:
+                detail = ''
+                try:
+                    detail = str(resp.json().get('detail') or '')
+                except Exception:
+                    pass
+                raise IntakeError(409, detail or 'cannot-cancel-requirement')
+        except IntakeError:
+            raise
         except Exception:
             return None
         return None
@@ -242,6 +280,11 @@ def register(app,git_request):
             raise HTTPException(404,'飞书任务状态查询未启用')
         try:
             relay,message,journal=await journal_for(request)
+            v2_code = _extract_v2_code_arg(message.text, 'FDE 查询任务 ')
+            if v2_code:
+                v2_st = await run_in_threadpool(_try_v2_status, settings, v2_code)
+                if v2_st is not None:
+                    return v2_st
             try:
                 return await run_in_threadpool(journal.status,relay,message)
             except IntakeError as exc:
@@ -260,7 +303,21 @@ def register(app,git_request):
             raise HTTPException(404,'飞书任务取消未启用')
         try:
             relay,message,journal=await journal_for(request)
-            return await run_in_threadpool(journal.cancel,relay,message)
+            v2_code = _extract_v2_code_arg(message.text, 'FDE 取消任务 ')
+            if v2_code:
+                v2_res = await run_in_threadpool(_try_v2_cancel, settings, v2_code, message.sender_open_id or '飞书群成员')
+                if v2_res is not None:
+                    return v2_res
+            try:
+                return await run_in_threadpool(journal.cancel,relay,message)
+            except IntakeError as exc:
+                if exc.status == 404:
+                    from .feishu_intake import cancel_command
+                    tid = cancel_command(message)
+                    v2_res = await run_in_threadpool(_try_v2_cancel, settings, str(tid), message.sender_open_id or '飞书群成员')
+                    if v2_res is not None:
+                        return v2_res
+                raise
         except IntakeError as exc:raise HTTPException(exc.status,exc.code) from None
 
     @app.post('/internal/feishu/result')
@@ -270,6 +327,11 @@ def register(app,git_request):
             raise HTTPException(404,'飞书任务结果查询未启用')
         try:
             relay,message,journal=await journal_for(request)
+            v2_code = _extract_v2_code_arg(message.text, 'FDE 任务结果 ')
+            if v2_code:
+                v2_st = await run_in_threadpool(_try_v2_status, settings, v2_code)
+                if v2_st is not None:
+                    return v2_st
             try:
                 return await run_in_threadpool(journal.result,relay,message)
             except IntakeError as exc:

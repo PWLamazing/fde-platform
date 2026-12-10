@@ -2423,6 +2423,11 @@ class DeployTestEnvRequest(BaseModel):
     jenkins_jobs: dict[str, str] = Field(default_factory=dict)
 
 
+class CancelRequirementRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(default="", max_length=500)
+
+
 class SubmitDefectRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: str = Field(min_length=2, max_length=200)
@@ -2823,10 +2828,15 @@ def v2_subtask_takeover(req_id: UUID, subtask_id: UUID, request: Request):
         raise HTTPException(403, "测试人员账号不可接管代码分支")
     actor = getattr(request.state, "console_user", None) or "developer"
     try:
-        requirement_engine.takeover_subtask(str(subtask_id), actor_name=str(actor))
+        res = requirement_engine.takeover_subtask(str(subtask_id), actor_name=str(actor))
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
-    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已切换为人工接管模式（AI 已暂停），请本地修改并 push 到原分支"}
+    msg = (
+        "已中途暂停 AI 并切换为人工接管（进行中的 AI 轮次已中止，不会推送代码）"
+        if (res or {}).get("paused_ai")
+        else "已切换为人工接管模式（AI 已暂停），请本地修改并 push 到原分支"
+    )
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": msg}
 
 
 @router.post("/requirements/{req_id}/subtasks/{subtask_id}/sync-human")
@@ -2923,6 +2933,36 @@ def v2_deploy_test(req_id: UUID, body: DeployTestEnvRequest, request: Request):
     else:
         msg = "已登记进入整平台人工测试阶段（当前仓库尚未绑定测试 Jenkins Job，可在项目管理中配置）"
     return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": msg}
+
+
+@router.post("/requirements/{req_id}/cancel")
+def v2_cancel_requirement(req_id: UUID, body: CancelRequirementRequest, request: Request):
+    from . import requirement_engine
+    role = str(getattr(request.state, "console_role", "member") or "member")
+    actor = str(getattr(request.state, "console_user", None) or "admin")
+    gl_token = None
+    gl_user = None
+    if role != "admin":
+        if role in ("qa", "pm", "operator"):
+            raise HTTPException(403, "当前角色无权取消研发需求单，请联系管理员或项目研发负责人")
+        gl_token, gl_user = _require_live_gitlab_identity(request)
+        actor = str(gl_user.get("username") or actor)
+    try:
+        res = requirement_engine.cancel_requirement(
+            str(req_id),
+            actor_name=actor,
+            actor_role=role,
+            reason=body.reason,
+            gl_token=gl_token,
+            gl_user=gl_user,
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from None
+    closed = (res or {}).get("closed_mrs") or []
+    tail = f"（已自动关闭未合入 MR：{', '.join(closed)}）" if closed else ""
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": f"需求 {res.get('code') or ''} 已取消作废{tail}"}
 
 
 @router.post("/requirements/{req_id}/deploy-prod")

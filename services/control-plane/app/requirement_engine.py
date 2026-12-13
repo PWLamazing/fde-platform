@@ -35,7 +35,7 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
-from . import engineering_assets, product_runtime
+from . import engineering_assets, product_runtime, static_contract_checker, v2_queue
 from .module_router import resolve_mr_assignment
 from .resident_policy import EditMatchError, materialize_candidate_files, validate_candidate
 
@@ -165,7 +165,7 @@ def _load_step_timings(conn, req_id: str) -> tuple[list[dict[str, Any]], dict[st
     ai_keys = {"feishu_classify", "plan_contract", "subtask_llm_gen", "cross_repo_audit", "dev_clean_merge"}
     sandbox_keys = {"subtask_sandbox_test"}
     git_keys = {"subtask_git_fetch", "subtask_git_commit"}
-    deploy_keys = {"deploy_test", "deploy_prod"}
+    deploy_keys = {"deploy_test", "deploy_prod", "verify_candidate"}
     for r in rows:
         d = r.get("data") if isinstance(r.get("data"), dict) else {}
         dur = max(0, int(d.get("duration_ms") or 0))
@@ -1865,10 +1865,63 @@ def _sandbox_runtime_info() -> dict[str, Any]:
     return {"available_tools": bins, "note": note}
 
 
+def _run_supervisor_sandbox_tests(files: dict[str, str], command: list[str], *, timeout_seconds: int = 45) -> tuple[bool, str] | None:
+    """FR-002: Dispatch v2 unit tests to the networkless read-only `fde-resident-supervisor` Docker sandbox & verify HMAC receipt."""
+    import hmac as _hmac
+    import os as _os
+    if not product_runtime.enabled():
+        return None
+    if _os.getenv("FDE_V2_SUPERVISOR_SANDBOX", "1").strip().lower() in ("0", "false", "off", "no"):
+        return None
+    try:
+        from .container_transport import secret as _decode_role_secret
+        sup_cfg = product_runtime.read_role("supervisor")
+        service_origin = str(sup_cfg.get("service_origin") or "http://fde-resident-supervisor:8000").rstrip("/")
+        broker_auth_hex = _decode_role_secret(sup_cfg["broker_auth"]).hex()
+        signing_key = _decode_role_secret(sup_cfg["signing_key"])
+        host_hdr = urllib.parse.urlsplit(service_origin).netloc
+        payload_bytes = json.dumps(
+            {"files": files, "command": command, "timeout_seconds": int(timeout_seconds)},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        if len(payload_bytes) > 5 * 1024 * 1024:
+            return None
+        req = urllib.request.Request(
+            f"{service_origin}/v2/sandbox-test",
+            data=payload_bytes,
+            headers={
+                "Host": host_hdr,
+                "Content-Type": "application/json",
+                "X-FDE-Broker-Auth": broker_auth_hex,
+            },
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=max(20, int(timeout_seconds) + 15)) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        passed = bool(data.get("passed"))
+        out_text = str(data.get("output") or "")
+        files_digest = str(data.get("files_digest") or "")
+        sig_got = str(data.get("receipt_sig") or "")
+        mode = str(data.get("sandbox_mode") or "supervisor")
+        out_sha = hashlib.sha256(out_text.encode("utf-8")).hexdigest()
+        sig_msg = f"v2-sandbox:{files_digest}:{json.dumps(command, ensure_ascii=False)}:{int(passed)}:{out_sha}".encode("utf-8")
+        sig_exp = _hmac.new(signing_key, sig_msg, hashlib.sha256).hexdigest()
+        if not sig_got or not _hmac.compare_digest(sig_got, sig_exp):
+            return False, "安全拦截：独立无网容器沙盒签名回执校验失败"
+        tag = f"[🛡️ FR-002 无网只读容器沙盒已签名验证 · {mode} · sig={sig_got[:12]}]"
+        return passed, f"{tag}\n{out_text}"
+    except Exception:
+        return None
+
+
 def _run_isolated_tests(files: dict[str, str], command: list[str], *, timeout_seconds: int = 45) -> tuple[bool, str]:
-    """Execute project unit tests in a clean /tmp directory with zero secret env vars."""
+    """Execute project unit tests in networkless read-only supervisor container sandbox (with /tmp fallback)."""
     if not command:
         return True, "未配置测试命令（跳过）"
+    sup_res = _run_supervisor_sandbox_tests(files, command, timeout_seconds=timeout_seconds)
+    if sup_res is not None:
+        return sup_res
     safe_env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": "/tmp",
@@ -2577,8 +2630,30 @@ def run_subtask_ai_round(
 
 
 def launch_subtask_ai_async(subtask_id: str, *, trigger_type: str, actor_name: str, feedback_text: str) -> None:
-    """Submit AI round to bounded 4-worker pool so concurrent requests queue cleanly."""
+    """Enqueue AI round onto durable PostgreSQL v2 worker queue (falling back to local pool if disabled)."""
     _clear_subtask_cancelled(subtask_id)
+    if v2_queue.durable_queue_enabled():
+        req_id = None
+        try:
+            with _db("console") as conn:
+                r = conn.execute("SELECT requirement_id FROM requirement_subtasks WHERE id = %s", (subtask_id,)).fetchone()
+                if r:
+                    req_id = str(r["requirement_id"])
+        except Exception:
+            pass
+        v2_queue.enqueue_job(
+            "subtask_ai_round",
+            {
+                "subtask_id": subtask_id,
+                "trigger_type": trigger_type,
+                "actor_name": actor_name,
+                "feedback_text": feedback_text,
+            },
+            requirement_id=req_id,
+            subtask_id=subtask_id,
+            max_attempts=2,
+        )
+        return
     _AI_EXECUTOR.submit(
         run_subtask_ai_round,
         subtask_id,
@@ -3918,7 +3993,15 @@ def submit_qa_defect(
             conn.execute("UPDATE requirements SET status = 'in_dev', updated_at = now() WHERE id = %s", (req_id,))
 
     if auto_trigger_ai:
-        _AI_EXECUTOR.submit(_dispatch_defects_background, req_id, [defect_id], reporter_name)
+        if v2_queue.durable_queue_enabled():
+            v2_queue.enqueue_job(
+                "dispatch_defects",
+                {"req_id": req_id, "defect_ids": [defect_id], "actor_name": reporter_name},
+                requirement_id=req_id,
+                max_attempts=2,
+            )
+        else:
+            _AI_EXECUTOR.submit(_dispatch_defects_background, req_id, [defect_id], reporter_name)
     return {"id": req_id, "defect_id": defect_id}
 
 
@@ -3938,7 +4021,15 @@ def dispatch_open_defects_to_ai(req_id: str, *, actor_name: str) -> tuple[dict[s
             (defect_ids,),
         )
         conn.execute("UPDATE requirements SET status = 'in_dev', updated_at = now() WHERE id = %s", (req_id,))
-    _AI_EXECUTOR.submit(_dispatch_defects_background, req_id, defect_ids, actor_name)
+    if v2_queue.durable_queue_enabled():
+        v2_queue.enqueue_job(
+            "dispatch_defects",
+            {"req_id": req_id, "defect_ids": defect_ids, "actor_name": actor_name},
+            requirement_id=req_id,
+            max_attempts=2,
+        )
+    else:
+        _AI_EXECUTOR.submit(_dispatch_defects_background, req_id, defect_ids, actor_name)
     return len(defect_ids)
 
 
@@ -4265,14 +4356,29 @@ def maintainer_merge_main(
         )
     # FR-001: Best-effort async harvest of newly introduced reusable methods from merged `main`
     try:
-        _AI_EXECUTOR.submit(
-            _harvest_reusable_methods_on_main,
-            int(row["project_id"]),
-            gpid,
-            str((row.get("project_config") or {}).get("default_branch") or "main"),
-            str(row["req_code"]),
-            str(gl_user["username"]),
-        )
+        def_branch = str((row.get("project_config") or {}).get("default_branch") or "main")
+        if v2_queue.durable_queue_enabled():
+            v2_queue.enqueue_job(
+                "harvest_methods",
+                {
+                    "project_id": int(row["project_id"]),
+                    "gitlab_project_id": gpid,
+                    "default_branch": def_branch,
+                    "req_code": str(row["req_code"]),
+                    "actor_name": str(gl_user["username"]),
+                },
+                requirement_id=req_id,
+                max_attempts=1,
+            )
+        else:
+            _AI_EXECUTOR.submit(
+                _harvest_reusable_methods_on_main,
+                int(row["project_id"]),
+                gpid,
+                def_branch,
+                str(row["req_code"]),
+                str(gl_user["username"]),
+            )
     except Exception:
         pass
     return {"id": req_id}
@@ -4503,6 +4609,11 @@ def get_requirement_detail(
             (req_id,),
         ).fetchall()
         step_timings, timing_summary = _load_step_timings(conn, req_id)
+    try:
+        from . import verify_runner
+        verification_runs = verify_runner.list_verification_runs(req_id, limit=8)
+    except Exception:
+        verification_runs = []
 
     settings = _load_settings()
     gl_public = str(settings.get("gitlab_public_url") or "").rstrip("/")
@@ -4622,6 +4733,7 @@ def get_requirement_detail(
         "release_batches": [dict(b) for b in batches],
         "step_timings": step_timings,
         "timing_summary": timing_summary,
+        "verification_runs": verification_runs,
         "require_contract_approval": bool(settings.get("require_contract_approval", False)),
         "zentao_enabled": bool(settings.get("zentao_enabled", False)),
     }
@@ -5155,17 +5267,34 @@ def create_requirement_from_feishu(
 
     # Kick off full contract planning + subtask AI coding asynchronously so Feishu replies in ~2s!
     # Pass all app-group-scoped enabled_projects + only user-explicit project_ids so planner can drop no-op repos cleanly!
-    _AI_EXECUTOR.submit(
-        _finalize_feishu_requirement_async,
-        req_id,
-        code,
-        title,
-        description,
-        enabled_projects,
-        reporter_name,
-        chat_id,
-        explicit_project_ids or None,
-    )
+    if v2_queue.durable_queue_enabled():
+        v2_queue.enqueue_job(
+            "plan_feishu_req",
+            {
+                "req_id": req_id,
+                "code": code,
+                "title": title,
+                "description": description,
+                "candidate_projects": enabled_projects,
+                "reporter_name": reporter_name,
+                "source_chat_id": chat_id,
+                "explicit_project_ids": explicit_project_ids or None,
+            },
+            requirement_id=req_id,
+            max_attempts=2,
+        )
+    else:
+        _AI_EXECUTOR.submit(
+            _finalize_feishu_requirement_async,
+            req_id,
+            code,
+            title,
+            description,
+            enabled_projects,
+            reporter_name,
+            chat_id,
+            explicit_project_ids or None,
+        )
 
     return {
         "task_id": req_id,
@@ -5612,8 +5741,9 @@ def run_cross_repo_audit(
         with _db("control") as conn:
             conn.execute("UPDATE requirements SET cross_repo_audit = %s WHERE id = %s", (Jsonb(running_state), req_id))
 
-        # Gather cumulative source diffs (main..fde/req-...) for each repo
+        # Gather cumulative source diffs (main..fde/req-...) + FR-002 millisecond static route pre-check
         repo_diffs = []
+        static_repo_inputs = []
         for s in subs:
             gpid = int(s["gitlab_project_id"])
             cfg = s.get("project_config") or {}
@@ -5633,6 +5763,16 @@ def run_cross_repo_audit(
                         "path": str(d.get("new_path") or d.get("old_path") or ""),
                         "diff": str(d.get("diff") or "")[:5000],
                     })
+            try:
+                head_files = _gitlab_repo_files(gpid, str(s.get("current_head_sha") or s["branch_name"]), allowed_paths=cfg.get("allowed_paths") or None)
+            except Exception:
+                head_files = {}
+            static_repo_inputs.append({
+                "project_id": int(s["project_id"]),
+                "project_label": s["project_label"],
+                "project_path": s["project_path"],
+                "files": head_files,
+            })
             std_aud = engineering_assets.normalize_project_standards(cfg.get("engineering_standards"))
             rd_entry: dict[str, Any] = {
                 "project_id": int(s["project_id"]),
@@ -5677,12 +5817,17 @@ def run_cross_repo_audit(
             "}\n"
             "注：若存在至少 1 个 blocker，status 必须为 mismatch；仅含 warning 时 status 为 warning；完全一致时 issues 为空且 status 为 passed。"
         )
+        static_precheck = static_contract_checker.run_static_cross_repo_precheck(
+            repo_files_list=static_repo_inputs,
+            api_contract=req.get("api_contract") or {},
+        )
         usr_prompt = json.dumps(
             {
                 "requirement_code": req["code"],
                 "requirement_title": req["title"],
                 "requirement_description": req["description"],
                 "api_contract": req.get("api_contract") or {},
+                "static_route_precheck": static_precheck,
                 "repositories": repo_diffs,
             },
             ensure_ascii=False,
@@ -5708,6 +5853,11 @@ def run_cross_repo_audit(
                     "suggested_project_id": int(spid) if isinstance(spid, int) and spid in valid_pids else None,
                     "suggested_fix": str(item.get("suggested_fix") or "")[:600],
                 })
+            # Merge deterministic static route pre-check blockers if LLM missed them
+            existing_titles = {i["title"] for i in issues}
+            for sf in (static_precheck.get("findings") or []):
+                if sf["severity"] == "blocker" and sf["title"] not in existing_titles:
+                    issues.insert(0, sf)
             has_blocker = any(i["severity"] == "blocker" for i in issues)
             has_warning = any(i["severity"] == "warning" for i in issues)
             final_status = "mismatch" if has_blocker else ("warning" if has_warning else "passed")
@@ -5858,6 +6008,14 @@ def maybe_trigger_cross_repo_audit_async(req_id: str) -> None:
             return
         settings = _load_settings()
         auto_rework = bool(settings.get("auto_rework_on_cross_repo_mismatch", False))
-        _AI_EXECUTOR.submit(run_cross_repo_audit, req_id, auto_rework=auto_rework, force=False)
+        if v2_queue.durable_queue_enabled():
+            v2_queue.enqueue_job(
+                "cross_repo_audit",
+                {"req_id": req_id, "auto_rework": auto_rework, "force": False},
+                requirement_id=req_id,
+                max_attempts=2,
+            )
+        else:
+            _AI_EXECUTOR.submit(run_cross_repo_audit, req_id, auto_rework=auto_rework, force=False)
     except Exception:
         pass

@@ -3071,13 +3071,22 @@ def v2_trigger_cross_repo_audit(req_id: UUID, body: CrossRepoAuditRequest, reque
             "UPDATE requirements SET cross_repo_audit = %s WHERE id = %s",
             (requirement_engine.Jsonb(running), str(req_id)),
         )
-    requirement_engine._AI_EXECUTOR.submit(
-        requirement_engine.run_cross_repo_audit,
-        str(req_id),
-        auto_rework=allow_rework,
-        force=True,
-        actor_name=str(actor),
-    )
+    from . import v2_queue
+    if v2_queue.durable_queue_enabled():
+        v2_queue.enqueue_job(
+            "cross_repo_audit",
+            {"req_id": str(req_id), "auto_rework": allow_rework, "force": True, "actor_name": str(actor)},
+            requirement_id=str(req_id),
+            max_attempts=2,
+        )
+    else:
+        requirement_engine._AI_EXECUTOR.submit(
+            requirement_engine.run_cross_repo_audit,
+            str(req_id),
+            auto_rework=allow_rework,
+            force=True,
+            actor_name=str(actor),
+        )
     return {
         "ok": True,
         "detail": _scoped_detail(str(req_id), request),
@@ -3381,3 +3390,59 @@ def product_scan_project_reusable_catalog(project_id: int, body: ProjectStandard
         "version": saved_ver,
         "message": f"已扫描 {len(files)} 个源码文件，识别 {len(scanned)} 个公共方法（新增 {added_count} 条，保留人工说明）",
     }
+
+
+# ======================== FR-003 (Phase B): Independent Verification Runner ========================
+
+class RunVerificationPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sync: bool = False
+    e2e_jenkins_job: str = Field(default="", max_length=160)
+
+
+@router.get("/requirements/{req_id}/verify")
+def v2_list_verification_runs(req_id: UUID):
+    from . import verify_runner
+    return {"items": verify_runner.list_verification_runs(str(req_id), limit=12)}
+
+
+@router.post("/requirements/{req_id}/verify")
+def v2_start_verification(req_id: UUID, body: RunVerificationPayload, request: Request):
+    from . import verify_runner
+    actor = getattr(request.state, "console_user", None) or "admin"
+    try:
+        run_obj = verify_runner.start_verification_run(
+            str(req_id),
+            actor_name=str(actor),
+            sync=body.sync,
+            e2e_jenkins_job=body.e2e_jenkins_job,
+        )
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(500, f"启动 Phase B 验证失败: {exc}") from None
+    msg = run_obj.get("summary") or "已提交 Phase B 独立集成验证任务"
+    return {"ok": True, "run": run_obj, "detail": _scoped_detail(str(req_id), request), "message": msg}
+
+
+@router.post("/requirements/{req_id}/verify/remediate")
+def v2_remediate_verification(req_id: UUID, request: Request):
+    from . import verify_runner
+    role = getattr(request.state, "console_role", "admin")
+    if role == "qa":
+        raise HTTPException(403, "请由研发负责人或管理员确认后触发 AI 带证据自愈")
+    actor = getattr(request.state, "console_user", None) or "admin"
+    try:
+        res = verify_runner.remediate_failed_verification(str(req_id), actor_name=str(actor))
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": res.get("evidence_summary") or "已携带运行态失败证据启动 AI 自愈"}
+
+
+# ======================== FR-002: Durable v2 Worker Queue & Sandbox Observability ========================
+
+@router.get("/v2-queue/status")
+def v2_durable_queue_status():
+    """Expose PostgreSQL durable v2 worker queue metrics & recent jobs (FR-002)."""
+    from . import v2_queue
+    return v2_queue.queue_stats()

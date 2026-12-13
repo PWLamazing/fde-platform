@@ -185,3 +185,164 @@ async def dispatch(job: str, action: str, request: Request):
         return JSONResponse({'error': 'job requires review'}, status_code=409)
     except Exception:
         return JSONResponse({'error': 'dependency unavailable'}, status_code=503)
+
+
+_V2_SANDBOX_ALLOWED_BINS = {'python', 'python3', 'pytest', 'node', 'npm', 'go', 'sh'}
+
+
+def _run_v2_networkless_sandbox(c: Coordinator, payload_obj: dict) -> dict:
+    """FR-002: Execute v2 unit tests inside an ephemeral `--network none --read-only` Docker container with HMAC receipt."""
+    import hashlib
+    import shutil
+    import subprocess
+    import time
+    from uuid import uuid4
+
+    files = payload_obj.get('files')
+    command = payload_obj.get('command')
+    timeout_s = max(10, min(90, int(payload_obj.get('timeout_seconds') or 45)))
+    if not isinstance(files, dict) or not files:
+        raise ValueError('files map required')
+    if not isinstance(command, list) or not command or not all(isinstance(x, str) and x for x in command):
+        raise ValueError('command list required')
+    bin_name = Path(command[0]).name
+    if bin_name not in _V2_SANDBOX_ALLOWED_BINS:
+        raise ValueError(f'disallowed test binary: {bin_name}')
+
+    total_bytes = 0
+    digest_h = hashlib.sha256()
+    run_id = uuid4().hex
+    state_root = Path(c.cfg['state']).resolve()
+    sandbox_root = state_root / 'v2-sandbox'
+    sandbox_root.mkdir(parents=True, exist_ok=True)
+    run_dir = (sandbox_root / run_id).resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(sandbox_root, 0o755)
+    os.chmod(run_dir, 0o755)
+
+    t0 = time.monotonic()
+    try:
+        for rel_path in sorted(files.keys()):
+            val = files[rel_path]
+            if not isinstance(rel_path, str) or not isinstance(val, str):
+                raise ValueError('invalid file entry')
+            if rel_path.startswith('/') or '..' in Path(rel_path).parts:
+                raise ValueError(f'unsafe relative path: {rel_path}')
+            raw = val.encode('utf-8')
+            total_bytes += len(raw)
+            if total_bytes > 4 * 1024 * 1024:
+                raise ValueError('sandbox payload exceeds 4MB limit')
+            target = (run_dir / rel_path).resolve()
+            if not target.is_relative_to(run_dir):
+                raise ValueError(f'path escape: {rel_path}')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+            os.chmod(target, 0o644)
+            digest_h.update(rel_path.encode('utf-8') + b'\0' + raw + b'\0')
+
+        files_digest = digest_h.hexdigest()
+        state_vol = str(c.cfg.get('state_volume') or '').strip()
+        docker_bin = str(c.cfg.get('docker') or '/usr/local/bin/docker')
+        sandbox_image = str(c.cfg.get('test_image') or 'fde-runtime:local')
+
+        # Execute inside a true networkless, read-only, zero-capability ephemeral Docker container!
+        if state_vol and Path(docker_bin).is_file():
+            mount_workdir = f'/v2state/v2-sandbox/{run_id}'
+            docker_cmd = [
+                docker_bin, 'run', '--rm',
+                '--network', 'none',
+                '--read-only',
+                '--cap-drop', 'ALL',
+                '--security-opt', 'no-new-privileges:true',
+                '--tmpfs', '/tmp:rw,nosuid,nodev,size=64m',
+                '--cpus', '1.0',
+                '--memory', '384m',
+                '--pids-limit', '64',
+                '-v', f'{state_vol}:/v2state:ro',
+                '-w', mount_workdir,
+                '-e', 'HOME=/tmp',
+                '-e', 'PYTHONDONTWRITEBYTECODE=1',
+                '-e', 'LANG=C.UTF-8',
+                sandbox_image,
+                *command,
+            ]
+            sandbox_mode = 'supervisor_networkless_container'
+            try:
+                proc = subprocess.run(
+                    docker_cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding='utf-8',
+                    errors='replace',
+                    timeout=timeout_s,
+                )
+                combined = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()
+                passed = proc.returncode == 0
+            except subprocess.TimeoutExpired:
+                passed = False
+                combined = f'无网只读容器单元测试超时 ({timeout_s}s)'
+        else:
+            # Fallback to isolated subprocess inside supervisor container (zero DB / zero secrets)
+            sandbox_mode = 'supervisor_isolated_process'
+            safe_env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/tmp', 'LANG': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1'}
+            try:
+                proc = subprocess.run(
+                    command,
+                    cwd=str(run_dir),
+                    env=safe_env,
+                    capture_output=True,
+                    text=True,
+                    encoding='utf-8',
+                    errors='replace',
+                    timeout=timeout_s,
+                )
+                combined = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()
+                passed = proc.returncode == 0
+            except subprocess.TimeoutExpired:
+                passed = False
+                combined = f'隔离单元测试超时 ({timeout_s}s)'
+
+        if not combined:
+            combined = 'OK' if passed else 'test failed with empty output'
+        if passed:
+            out_text = combined[-2500:]
+        else:
+            compacted_lines = [
+                (ln[:320] + ' ...[truncated]... ' + ln[-80:]) if len(ln) > 450 else ln
+                for ln in combined.splitlines()
+            ]
+            out_text = '\n'.join(compacted_lines)[-6000:]
+
+        out_sha = hashlib.sha256(out_text.encode('utf-8')).hexdigest()
+        sig_msg = f"v2-sandbox:{files_digest}:{json.dumps(command, ensure_ascii=False)}:{int(passed)}:{out_sha}".encode('utf-8')
+        receipt_sig = hmac.new(c.service.key, sig_msg, hashlib.sha256).hexdigest()
+        return {
+            'passed': passed,
+            'output': out_text,
+            'duration_ms': int((time.monotonic() - t0) * 1000),
+            'sandbox_mode': sandbox_mode,
+            'files_digest': files_digest,
+            'receipt_sig': receipt_sig,
+        }
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+
+@app.post('/v2/sandbox-test')
+async def v2_sandbox_test(request: Request):
+    """FR-002: Authenticated v2 unit test execution endpoint inside networkless read-only Docker sandbox."""
+    from starlette.concurrency import run_in_threadpool
+    c = app.state.coordinator
+    if not hmac.compare_digest(request.headers.get('x-fde-broker-auth', ''), c.broker_secret):
+        return JSONResponse({'error': 'supervisor auth required'}, status_code=401)
+    try:
+        body = await request.body()
+        payload_obj = json.loads(body.decode('utf-8'))
+        if not isinstance(payload_obj, dict):
+            return JSONResponse({'error': 'json object required'}, status_code=400)
+        res = await run_in_threadpool(_run_v2_networkless_sandbox, c, payload_obj)
+        return JSONResponse(res, headers={'Cache-Control': 'no-store'})
+    except ValueError as exc:
+        return JSONResponse({'error': str(exc)}, status_code=422)
+    except Exception as exc:
+        return JSONResponse({'error': f'{type(exc).__name__}: {exc}'}, status_code=500)

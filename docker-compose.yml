@@ -188,6 +188,36 @@ services:
       <<: *http-health
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8000/health', headers={'Host':'fde-resident-supervisor:8000'}), timeout=2)"]
 
+  fde-v2-worker:
+    <<: *daemon
+    user: "0:0"
+    cap_add: [DAC_OVERRIDE]
+    command: ["python", "-m", "app.v2_worker"]
+    environment:
+      FDE_PRODUCT_MODE: "1"
+      FDE_V2_DURABLE_QUEUE: "1"
+      FDE_V2_SUPERVISOR_SANDBOX: "1"
+      FDE_V2_WORKER_CONCURRENCY: "4"
+      FDE_V2_WORKER_STATUS_FILE: /tmp/fde-v2-worker-status.json
+    volumes:
+      - setup:/etc/fde/setup:ro
+      - control-config:/etc/fde/control:ro
+      - console-config:/etc/fde/console:ro
+      - broker-config:/etc/fde/broker:ro
+      - supervisor-config:/etc/fde/supervisor:ro
+      - feishu-config:/etc/fde/feishu:ro
+    networks: [database, runtime]
+    depends_on:
+      fde-db:
+        condition: service_healthy
+      fde-schema:
+        condition: service_completed_successfully
+      fde-resident-supervisor:
+        condition: service_healthy
+    healthcheck:
+      <<: *http-health
+      test: ["CMD", "python", "-c", "import json,time; s=json.load(open('/tmp/fde-v2-worker-status.json')); assert time.time()-s['at']<30"]
+
   fde-resident-broker:
     <<: *daemon
     user: "0:0"

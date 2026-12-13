@@ -3293,6 +3293,71 @@ function renderRequirementDetail(detail) {
     </div>
   ` : '';
 
+  // FR-003 (Phase B): Independent Verification Runner & AC Coverage Panel
+  const verifyRuns = Array.isArray(detail.verification_runs) ? detail.verification_runs : [];
+  const latestVRun = verifyRuns[0] || null;
+  const vStatusBadge = st => {
+    if (st === 'passed') return '<span class="pill pill-ok pill-nodot">✅ 集成验证通过</span>';
+    if (st === 'failed') return '<span class="pill pill-err pill-nodot">❌ 验证发现异常</span>';
+    if (st === 'running') return '<span class="pill pill-info pill-nodot">⏳ 排队/执行中</span>';
+    if (st === 'warning') return '<span class="pill pill-warn pill-nodot">⚠️ 未配置探针</span>';
+    return '<span class="pill pill-nodot">未运行</span>';
+  };
+  let verifyBodyHtml = '<div class="card-sub" style="margin:0;">尚未运行 Phase B 独立集成验证。部署测试环境后点击右上角按钮，系统将按 <code>.fde/verify.yaml</code>（或锁定接口契约自动推导）执行服务就绪探针、真实接口联调与 AC 覆盖率核验。</div>';
+  if (latestVRun) {
+    const probesHtml = (latestVRun.probes || []).map(p => `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:5px 8px;border:1px solid ${p.passed ? '#d3f9d8' : '#ffc9c9'};border-radius:6px;background:#fff;font-size:12px;">
+        <div><strong>${esc(p.name)}</strong> <code class="mono" style="color:var(--ink-muted);">${esc(p.url)}</code></div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span class="mono">HTTP ${esc(p.http_status || 0)} · ${esc(p.latency_ms || 0)}ms</span>
+          <span class="pill ${p.passed ? 'pill-ok' : 'pill-err'} pill-nodot">${p.passed ? '通过' : esc(p.error || '失败')}</span>
+        </div>
+      </div>`).join('');
+    const apisHtml = (latestVRun.api_checks || []).map(a => `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:5px 8px;border:1px solid ${a.passed ? '#d3f9d8' : '#ffc9c9'};border-radius:6px;background:#fff;font-size:12px;">
+        <div>${a.ac_id ? `<span class="pill pill-info pill-nodot mono">${esc(a.ac_id)}</span> ` : ''}<strong>${esc(a.name)}</strong> <code class="mono" style="color:var(--ink-muted);">${esc(a.method)} ${esc(a.url)}</code></div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span class="mono">HTTP ${esc(a.http_status || 0)} · ${esc(a.latency_ms || 0)}ms</span>
+          <span class="pill ${a.passed ? 'pill-ok' : 'pill-err'} pill-nodot">${a.passed ? '通过' : esc(a.error || '失败')}</span>
+        </div>
+      </div>`).join('');
+    const acRowsHtml = (latestVRun.ac_matrix || []).map(ac => {
+      const acPill = ac.status === 'passed' ? 'pill-ok' : (ac.status === 'failed' || ac.status === 'blocked' ? 'pill-err' : 'pill-warn');
+      const acLbl = ac.status === 'passed' ? '自动通过' : (ac.status === 'failed' ? '自动失败' : (ac.status === 'blocked' ? '探针阻塞' : '待 QA 复核'));
+      return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px;border-bottom:1px solid #f1f5f9;font-size:12px;">
+        <div><strong class="mono">${esc(ac.ac_id)}</strong>：${esc(ac.text)}</div>
+        <span class="pill ${acPill} pill-nodot" title="${esc(ac.evidence || '')}">${acLbl}</span>
+      </div>`;
+    }).join('');
+    const manifest = latestVRun.delivery_manifest || {};
+    const rollbackHtml = (manifest.rollback_sequence || []).map(rb => `<li>第 ${esc(rb.step)} 步 · <strong>${esc(rb.project_label)}</strong>：${esc(rb.action)}</li>`).join('');
+    verifyBodyHtml = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+        <div class="card-sub" style="margin:0;">${esc(latestVRun.summary || '')} · 操作人：<strong>${esc(latestVRun.actor_name || '')}</strong> · <span class="mono">${esc(fmtBjTime(latestVRun.ended_at || latestVRun.started_at))}</span></div>
+        <div class="card-sub" style="margin:0;">配置来源：${esc((latestVRun.config_sources || []).join(' / '))}</div>
+      </div>
+      ${probesHtml || apisHtml ? `<div style="display:flex;flex-direction:column;gap:5px;margin-bottom:8px;">${probesHtml}${apisHtml}</div>` : ''}
+      ${acRowsHtml ? `<details style="margin-top:6px;"><summary class="card-sub" style="cursor:pointer;font-weight:600;">📋 验收条件（AC）绑定核验矩阵（${(latestVRun.ac_matrix || []).length} 项）</summary><div style="margin-top:6px;background:#fff;border:1px solid #e2e8f0;border-radius:6px;">${acRowsHtml}</div></details>` : ''}
+      ${rollbackHtml ? `<details style="margin-top:6px;"><summary class="card-sub" style="cursor:pointer;font-weight:600;">📦 候选版本交付与回退编排清单${manifest.candidate_no ? ` (C${esc(manifest.candidate_no)})` : ''}</summary><ol style="margin:6px 0 0 18px;font-size:12px;color:var(--ink-secondary);">${rollbackHtml}</ol></details>` : ''}
+    `;
+  }
+  const showVerifyPanel = ['ready_for_test_deploy', 'testing', 'qa_passed', 'release_pending', 'released'].includes(req.status) || verifyRuns.length > 0;
+  const verifyPanelHtml = showVerifyPanel ? `
+    <div class="v2-panel" style="background:#f5f9ff;border-color:#c5dcff;margin-top:12px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+        <div>
+          <strong>🧪 Phase B 独立集成与接口验证 Runner（FR-003）</strong>
+          ${latestVRun ? `<span style="margin-left:6px;">${vStatusBadge(latestVRun.status)}</span>` : ''}
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          ${(!state.isQa && latestVRun && latestVRun.status === 'failed') ? `<button id="btn-v2-verify-remediate" type="button" class="btn btn-outline btn-sm" style="color:#c92a2a;border-color:#ffa8a8;">🤖 带运行态证据打回 AI 自愈</button>` : ''}
+          <button id="btn-v2-run-verify" type="button" class="btn btn-primary btn-sm">▶ 运行独立集成验证</button>
+        </div>
+      </div>
+      ${verifyBodyHtml}
+    </div>
+  ` : '';
+
   // Pipeline step timing breakdown panel
   const fmtDurationMs = ms => {
     const n = Math.max(0, Number(ms) || 0);
@@ -3310,7 +3375,7 @@ function renderRequirementDetail(detail) {
     if (['feishu_classify', 'plan_contract', 'subtask_llm_gen', 'cross_repo_audit', 'dev_clean_merge'].includes(key)) return '#3370ff';
     if (key === 'subtask_sandbox_test') return '#0ca678';
     if (['subtask_git_fetch', 'subtask_git_commit'].includes(key)) return '#7950f2';
-    if (['deploy_test', 'deploy_prod'].includes(key)) return '#f59f00';
+    if (['deploy_test', 'deploy_prod', 'verify_candidate'].includes(key)) return '#f59f00';
     return '#64748b';
   };
   const stepTimingsHtml = stepTimings.length
@@ -3383,6 +3448,7 @@ function renderRequirementDetail(detail) {
     <div class="v2-subtabs">${subtabsHtml}</div>
     ${subtaskHtml}
     ${testPanelHtml}
+    ${verifyPanelHtml}
     ${prodPanelHtml}
     ${stepTimingsHtml}
   `;
@@ -3412,6 +3478,30 @@ function renderRequirementDetail(detail) {
   }
 
   // Bind dynamic handlers
+  if ($('btn-v2-run-verify')) {
+    $('btn-v2-run-verify').onclick = () => withBtnLoading($('btn-v2-run-verify'), '⏳ 正在执行集成验证探针...', async () => {
+      try {
+        const res = await apiPost(`/api/product/requirements/${req.id}/verify`, { sync: true });
+        showToast(res.message, res.run?.status === 'failed');
+        renderRequirementDetail(res.detail);
+        loadRequirements(true);
+      } catch (err) { showToast(err.message, true); }
+    });
+  }
+  if ($('btn-v2-verify-remediate')) {
+    $('btn-v2-verify-remediate').onclick = () => {
+      if (!window.confirm('确认将本次 Phase B 集成验证捕获的运行态失败证据自动回传给 AI 进行修复吗？')) return;
+      withBtnLoading($('btn-v2-verify-remediate'), '⏳ 正在回传证据并启动 AI...', async () => {
+        try {
+          const res = await apiPost(`/api/product/requirements/${req.id}/verify/remediate`, {});
+          showToast(res.message);
+          renderRequirementDetail(res.detail);
+          syncPollingFromDetail(res.detail);
+          loadRequirements(true);
+        } catch (err) { showToast(err.message, true); }
+      });
+    };
+  }
   if ($('btn-v2-refresh-one')) {
     $('btn-v2-refresh-one').onclick = () => withBtnLoading($('btn-v2-refresh-one'), '刷新中...', () => selectRequirement(req.id, true));
   }

@@ -41,6 +41,6 @@ GRANT EXECUTE ON FUNCTION feishu_lock_binding(text) TO fde_publication;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON console_users, requirements, requirement_subtasks,
     requirement_iterations, requirement_defects, release_batches, requirement_candidates,
-    app_groups, person_directory TO fde_control, fde_product_console;
+    app_groups, person_directory, v2_worker_jobs TO fde_control, fde_product_console;
 GRANT USAGE ON SEQUENCE console_users_id_seq, requirement_iterations_id_seq, app_groups_id_seq TO fde_control, fde_product_console;
 GRANT SELECT ON app_groups, person_directory TO fde_feishu_intake;

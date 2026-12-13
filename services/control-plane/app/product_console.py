@@ -3135,3 +3135,249 @@ def v2_maintainer_reject_main(req_id: UUID, subtask_id: UUID, body: SubtaskComme
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from None
     return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已终审驳回并打回 AI 重改"}
+
+
+# ======================== FR-001: Skills, Standards & Reusable Method Catalog ========================
+
+class SkillUpsertPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(min_length=2, max_length=48)
+    name: str = Field(min_length=1, max_length=80)
+    category: str = Field(default="custom", max_length=24)
+    description: str = Field(default="", max_length=240)
+    applies_to: list[str] = Field(default_factory=lambda: ["all"], max_length=5)
+    triggers: list[str] = Field(default_factory=list, max_length=24)
+    instructions: str = Field(min_length=4, max_length=4000)
+    enabled: bool = True
+
+
+class ReusableItemPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=100)
+    path: str = Field(min_length=1, max_length=200)
+    signature: str = Field(default="", max_length=240)
+    purpose: str = Field(default="", max_length=300)
+    source: str = Field(default="manual", max_length=24)
+
+
+class ProjectStandardsPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    engineering_rules: str = Field(default="", max_length=8000)
+    business_rules: str = Field(default="", max_length=8000)
+    enabled_skill_ids: list[str] = Field(default_factory=list, max_length=30)
+    auto_match_skills: bool = True
+    reusable_catalog: list[ReusableItemPayload] = Field(default_factory=list, max_length=80)
+    reason: str = Field(default="通过管理后台更新项目规范、Skill 装配与公共方法库", min_length=2, max_length=300)
+
+
+class ProjectStandardsScanPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    auto_save: bool = False
+    prune_stale_auto: bool = False
+
+
+@router.get("/skills")
+def product_list_skills():
+    """List curated built-in and custom platform Engineering Skills (FR-001)."""
+    from . import engineering_assets
+    return {"items": engineering_assets.load_skill_library()}
+
+
+@router.post("/skills")
+def product_upsert_skill(body: SkillUpsertPayload, request: Request):
+    """Create or update a platform Engineering Skill (or override/toggle a built-in Skill)."""
+    from . import engineering_assets
+    actor = getattr(request.state, "console_user", None) or "admin"
+    try:
+        saved = engineering_assets.upsert_skill(body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(500, f"保存 Skill 失败: {exc}") from None
+    if product_runtime.enabled():
+        try:
+            from psycopg.types.json import Jsonb
+            with _product_db("control") as conn:
+                conn.execute(
+                    "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(0,%s,1,'console.skill.save','ok',%s)",
+                    (str(actor), Jsonb({"skill_id": saved["id"], "name": saved["name"], "enabled": saved["enabled"]})),
+                )
+        except Exception:
+            pass
+    return {"ok": True, "item": saved, "items": engineering_assets.load_skill_library(), "message": f"已保存平台 Skill「{saved['name']}」"}
+
+
+@router.delete("/skills/{skill_id}")
+def product_delete_skill(skill_id: str):
+    """Delete a custom Skill or restore a built-in Skill to default content."""
+    from . import engineering_assets
+    try:
+        res = engineering_assets.delete_skill(skill_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from None
+    msg = f"已将内置 Skill「{res['id']}」恢复默认配置" if res.get("reset_builtin") else f"已删除自定义 Skill「{res['id']}」"
+    return {"ok": True, "items": engineering_assets.load_skill_library(), "message": msg}
+
+
+@router.get("/projects/{project_id}/standards")
+def product_get_project_standards(project_id: int):
+    """Fetch per-project engineering/business rules, mounted Skills, and reusable method catalog."""
+    from . import engineering_assets
+    rows = _db_query(
+        f"""
+        SELECT p.id, p.gitlab_project_id, p.path, p.label,
+               h.version AS config_version, r.config AS current_config
+        FROM projects p
+        JOIN project_config_heads h ON h.project_id = p.id
+        JOIN project_config_revisions r ON r.project_id = p.id AND r.version = h.version
+        WHERE p.id = {int(project_id)}
+        """
+    )
+    if not rows:
+        raise HTTPException(404, "项目不存在")
+    proj = rows[0]
+    cfg = proj.get("current_config") or {}
+    std = engineering_assets.normalize_project_standards(cfg.get("engineering_standards"))
+    skills = engineering_assets.load_skill_library()
+    repo_role = engineering_assets.infer_repo_role(str(proj["label"]), str(proj["path"]))
+    return {
+        "project": {
+            "id": int(proj["id"]),
+            "gitlab_project_id": int(proj["gitlab_project_id"]),
+            "path": proj["path"],
+            "label": proj["label"],
+            "config_version": int(proj["config_version"]),
+            "default_branch": str(cfg.get("default_branch") or "main"),
+            "repo_role": repo_role,
+        },
+        "standards": std,
+        "skills": skills,
+    }
+
+
+@router.post("/projects/{project_id}/standards")
+def product_save_project_standards(project_id: int, body: ProjectStandardsPayload, request: Request):
+    """Persist per-project engineering/business rules, Skills, and reusable catalog as a new config revision."""
+    from . import engineering_assets
+    actor = getattr(request.state, "console_user", None) or "admin"
+    rows = _db_query(
+        f"""
+        SELECT p.id, p.label, h.version AS config_version, r.config AS current_config
+        FROM projects p
+        JOIN project_config_heads h ON h.project_id = p.id
+        JOIN project_config_revisions r ON r.project_id = p.id AND r.version = h.version
+        WHERE p.id = {int(project_id)}
+        """
+    )
+    if not rows:
+        raise HTTPException(404, "项目配置不存在，请先完成项目登记")
+    old_ver = int(rows[0]["config_version"])
+    new_ver = old_ver + 1
+    std_clean = engineering_assets.normalize_project_standards({
+        "engineering_rules": body.engineering_rules,
+        "business_rules": body.business_rules,
+        "enabled_skill_ids": body.enabled_skill_ids,
+        "auto_match_skills": body.auto_match_skills,
+        "reusable_catalog": [x.model_dump() for x in body.reusable_catalog],
+        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    })
+    new_config = {**(rows[0]["current_config"] or {}), "engineering_standards": std_clean}
+    reason = body.reason.strip()
+
+    if product_runtime.enabled():
+        from psycopg.types.json import Jsonb
+        with _product_db("control") as conn:
+            conn.execute(
+                "INSERT INTO project_config_revisions(project_id,version,config,actor_id,actor_name,reason) "
+                "VALUES(%s,%s,%s,0,%s,%s)",
+                (int(project_id), new_ver, Jsonb(new_config), str(actor), reason),
+            )
+            conn.execute(
+                "UPDATE project_config_heads SET version=%s WHERE project_id=%s",
+                (new_ver, int(project_id)),
+            )
+            conn.execute(
+                "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) "
+                "VALUES(0,%s,%s,'console.standards.update','ok',%s)",
+                (
+                    str(actor),
+                    int(project_id),
+                    Jsonb({
+                        "version": new_ver,
+                        "skills_count": len(std_clean["enabled_skill_ids"]),
+                        "catalog_count": len(std_clean["reusable_catalog"]),
+                        "has_engineering_rules": bool(std_clean["engineering_rules"]),
+                        "has_business_rules": bool(std_clean["business_rules"]),
+                        "reason": reason,
+                    }),
+                ),
+            )
+    return {
+        "ok": True,
+        "version": new_ver,
+        "standards": std_clean,
+        "message": f"已保存项目「{rows[0]['label']}」的工程规范、Skill 装配与公共方法库（版本 v{new_ver}）",
+    }
+
+
+@router.post("/projects/{project_id}/standards/scan")
+def product_scan_project_reusable_catalog(project_id: int, body: ProjectStandardsScanPayload, request: Request):
+    """Scan the repository's default branch on GitLab to extract reusable functions/methods."""
+    from . import engineering_assets, requirement_engine
+    actor = getattr(request.state, "console_user", None) or "admin"
+    rows = _db_query(
+        f"""
+        SELECT p.id, p.gitlab_project_id, p.path, p.label,
+               h.version AS config_version, r.config AS current_config
+        FROM projects p
+        JOIN project_config_heads h ON h.project_id = p.id
+        JOIN project_config_revisions r ON r.project_id = p.id AND r.version = h.version
+        WHERE p.id = {int(project_id)}
+        """
+    )
+    if not rows:
+        raise HTTPException(404, "项目不存在")
+    proj = rows[0]
+    cfg = proj.get("current_config") or {}
+    gpid = int(proj["gitlab_project_id"])
+    default_branch = str(cfg.get("default_branch") or "main")
+    allowed_paths = list(cfg.get("allowed_paths") or [])
+    files = requirement_engine._gitlab_repo_files(gpid, default_branch, allowed_paths=allowed_paths or None)
+    scanned = engineering_assets.scan_reusable_catalog(files, source_tag="auto_scanned")
+    existing_std = engineering_assets.normalize_project_standards(cfg.get("engineering_standards"))
+    merged, added_count = engineering_assets.merge_reusable_catalogs(
+        existing_std["reusable_catalog"],
+        scanned,
+        prune_stale_auto=body.prune_stale_auto,
+    )
+    saved_ver = int(proj["config_version"])
+    if body.auto_save:
+        updated_std = {
+            **existing_std,
+            "reusable_catalog": merged,
+            "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        new_ver = saved_ver + 1
+        new_config = {**cfg, "engineering_standards": updated_std}
+        if product_runtime.enabled():
+            from psycopg.types.json import Jsonb
+            with _product_db("control") as conn:
+                conn.execute(
+                    "INSERT INTO project_config_revisions(project_id,version,config,actor_id,actor_name,reason) "
+                    "VALUES(%s,%s,%s,0,%s,%s)",
+                    (int(project_id), new_ver, Jsonb(new_config), str(actor), f"自动扫描仓库 {default_branch} 更新公共方法资产库"),
+                )
+                conn.execute(
+                    "UPDATE project_config_heads SET version=%s WHERE project_id=%s",
+                    (new_ver, int(project_id)),
+                )
+                saved_ver = new_ver
+    return {
+        "ok": True,
+        "scanned_files": len(files),
+        "discovered_count": len(scanned),
+        "added_count": added_count,
+        "reusable_catalog": merged,
+        "version": saved_ver,
+        "message": f"已扫描 {len(files)} 个源码文件，识别 {len(scanned)} 个公共方法（新增 {added_count} 条，保留人工说明）",
+    }

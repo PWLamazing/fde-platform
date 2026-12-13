@@ -277,6 +277,7 @@ function switchTab(tabId) {
     loadAppGroups();
     loadPersonDirectory();
     loadProjectModules();
+    loadProjectStandards();
   }
   if (tabId === 'tab-knowledge') loadKnowledgeAndBindings();
   if (tabId === 'tab-audit' && state.isAdmin) loadAudit();
@@ -480,7 +481,7 @@ function populateProjectSelects(projects) {
     }
     sel.value = prev;
   }
-  const requiredSelects = [$('modal-task-project'), $('binding-project-select'), $('matrix-project-select')];
+  const requiredSelects = [$('modal-task-project'), $('binding-project-select'), $('matrix-project-select'), $('standards-project-select')];
   for (const sel of requiredSelects) {
     if (!sel) continue;
     const prev = sel.value;
@@ -1431,8 +1432,10 @@ function renderRegisteredProjectsGrid() {
       const sel = $('matrix-project-select');
       if (sel) {
         sel.value = String(p.id);
+        if ($('standards-project-select')) $('standards-project-select').value = String(p.id);
         renderRegisteredProjectsGrid();
         loadProjectModules();
+        loadProjectStandards();
       }
     });
     const toggleBtn = card.querySelector('[data-toggle-project]');
@@ -1789,9 +1792,11 @@ $('register-form').addEventListener('submit', async e => {
     await loadOverview();
     if (isRegistered && res.project_id) {
       if ($('matrix-project-select')) $('matrix-project-select').value = String(res.project_id);
+      if ($('standards-project-select')) $('standards-project-select').value = String(res.project_id);
       if ($('new-project-panel')) $('new-project-panel').hidden = true;
       renderRegisteredProjectsGrid();
       await loadProjectModules();
+      await loadProjectStandards();
     }
   } catch (err) {
     out.textContent = err.message;
@@ -1799,6 +1804,309 @@ $('register-form').addEventListener('submit', async e => {
     showToast(err.message, true);
   }
 });
+
+// ---------------- FR-001: Project Engineering Standards, Reusable Catalog & Skill Assembly ----------------
+state.standardsSkills = [];
+state.standardsCatalog = [];
+state.standardsEnabledSkillIds = [];
+state.standardsMeta = null;
+
+const SKILL_CAT_LABEL = {
+  frontend: '前端工程',
+  backend: '后端接口',
+  architecture: '架构/复用',
+  security: '安全审计',
+  testing: '测试规范',
+  custom: '自定义',
+};
+
+const SOURCE_BADGE_MAP = {
+  auto_scanned: { text: '自动扫描', cls: 'pill-info' },
+  harvested: { text: '合入沉淀', cls: 'pill-ok' },
+  manual: { text: '人工维护', cls: 'pill-nodot' },
+};
+
+function renderStandardsCatalog() {
+  const wrap = $('std-catalog-list');
+  if (!wrap) return;
+  const list = state.standardsCatalog || [];
+  if (!list.length) {
+    wrap.innerHTML = '<div class="card-sub" style="padding:10px;border:1px dashed var(--border-card);border-radius:8px;text-align:center;">暂无已登记的公共方法。点击上方「✨ 扫描仓库提取公共方法」即可自动从代码仓提取，或点击「＋ 手动登记方法」补充。</div>';
+    return;
+  }
+  wrap.innerHTML = list.map((item, idx) => {
+    const sb = SOURCE_BADGE_MAP[item.source] || SOURCE_BADGE_MAP.manual;
+    return `
+      <div class="proj-item" data-cat-idx="${idx}" style="padding:8px 10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="pill ${sb.cls} pill-nodot">${esc(sb.text)}</span>
+            <input type="text" data-cat-field="name" value="${esc(item.name || '')}" placeholder="函数/模块名" class="mono" style="width:160px;padding:3px 7px;font-size:12px;">
+            <input type="text" data-cat-field="path" value="${esc(item.path || '')}" placeholder="文件路径 (如 app.js)" class="mono" style="width:160px;padding:3px 7px;font-size:12px;">
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-cat-del="${idx}" style="color:#c92a2a;padding:2px 6px;">删除</button>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1.3fr;gap:6px;">
+          <input type="text" data-cat-field="signature" value="${esc(item.signature || '')}" placeholder="函数签名，如 formatCell(value)" class="mono" style="padding:4px 7px;font-size:12px;">
+          <input type="text" data-cat-field="purpose" value="${esc(item.purpose || '')}" placeholder="用途与复用说明（AI 写代码前会按此判断是否复用）" style="padding:4px 7px;font-size:12px;">
+        </div>
+      </div>`;
+  }).join('');
+
+  wrap.querySelectorAll('[data-cat-del]').forEach(btn => {
+    btn.onclick = () => {
+      state.standardsCatalog = collectCatalogFromUI();
+      const idx = Number(btn.dataset.catDel);
+      state.standardsCatalog.splice(idx, 1);
+      renderStandardsCatalog();
+    };
+  });
+}
+
+function collectCatalogFromUI() {
+  const wrap = $('std-catalog-list');
+  if (!wrap) return [];
+  const rows = [];
+  wrap.querySelectorAll('[data-cat-idx]').forEach((card, i) => {
+    const prev = (state.standardsCatalog || [])[i] || {};
+    const name = (card.querySelector('[data-cat-field="name"]')?.value || '').trim();
+    const path = (card.querySelector('[data-cat-field="path"]')?.value || '').trim();
+    const signature = (card.querySelector('[data-cat-field="signature"]')?.value || '').trim();
+    const purpose = (card.querySelector('[data-cat-field="purpose"]')?.value || '').trim();
+    if (!name || !path) return;
+    const editedPurpose = purpose !== (prev.purpose || '');
+    rows.push({
+      name,
+      path,
+      signature: signature || name,
+      purpose,
+      source: editedPurpose ? 'manual' : (prev.source || 'manual'),
+    });
+  });
+  return rows;
+}
+
+function renderStandardsSkills() {
+  const wrap = $('std-skills-list');
+  if (!wrap) return;
+  const skills = state.standardsSkills || [];
+  const enabledSet = new Set(state.standardsEnabledSkillIds || []);
+  if (!skills.length) {
+    wrap.innerHTML = '<div class="card-sub">暂无可用 Skill</div>';
+    return;
+  }
+  wrap.innerHTML = skills.map(s => {
+    const checked = enabledSet.has(s.id) ? 'checked' : '';
+    const catLabel = SKILL_CAT_LABEL[s.category] || s.category;
+    const roleHint = (s.applies_to || ['all']).join('/');
+    return `
+      <div class="proj-item" style="padding:9px 11px;${s.enabled ? '' : 'opacity:0.6;'}">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;">
+          <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;flex:1;">
+            <input type="checkbox" class="std-skill-chk" value="${esc(s.id)}" ${checked} ${s.enabled ? '' : 'disabled'} style="width:auto;margin-top:3px;">
+            <div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <strong>${esc(s.name)}</strong>
+                <span class="pill pill-info pill-nodot">${esc(catLabel)}</span>
+                <span class="pill pill-nodot mono">${esc(roleHint)}</span>
+                ${s.builtin ? '<span class="pill pill-nodot">内置</span>' : '<span class="pill pill-ok pill-nodot">自定义</span>'}
+                ${s.enabled ? '' : '<span class="pill pill-warn pill-nodot">已全局停用</span>'}
+              </div>
+              <div class="card-sub" style="margin:3px 0 0;">${esc(s.description || '')}</div>
+            </div>
+          </label>
+          <div style="display:flex;gap:4px;flex-shrink:0;">
+            <button type="button" class="btn btn-outline btn-sm" data-skill-edit="${esc(s.id)}" style="padding:2px 8px;font-size:11.5px;">编辑</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-skill-del="${esc(s.id)}" style="padding:2px 6px;font-size:11.5px;color:#c92a2a;" title="${s.builtin ? '恢复内置默认内容' : '删除自定义 Skill'}">${s.builtin ? '重置' : '删除'}</button>
+          </div>
+        </div>
+        <details style="margin-top:6px;">
+          <summary class="card-sub" style="cursor:pointer;font-size:11.5px;">查看注入指令（${(s.triggers || []).length ? '自动触发词: ' + esc((s.triggers || []).slice(0, 6).join('、')) : '显式挂载生效'}）</summary>
+          <pre class="code-box" style="margin-top:5px;max-height:140px;overflow:auto;white-space:pre-wrap;">${esc(s.instructions || '')}</pre>
+        </details>
+      </div>`;
+  }).join('');
+
+  wrap.querySelectorAll('.std-skill-chk').forEach(chk => {
+    chk.onchange = () => {
+      state.standardsEnabledSkillIds = Array.from(wrap.querySelectorAll('.std-skill-chk:checked')).map(c => c.value);
+    };
+  });
+  wrap.querySelectorAll('[data-skill-edit]').forEach(btn => {
+    btn.onclick = () => {
+      const target = (state.standardsSkills || []).find(x => x.id === btn.dataset.skillEdit);
+      if (target) openSkillEditorModal(target);
+    };
+  });
+  wrap.querySelectorAll('[data-skill-del]').forEach(btn => {
+    btn.onclick = async () => {
+      const sid = btn.dataset.skillDel;
+      const target = (state.standardsSkills || []).find(x => x.id === sid);
+      const tip = target?.builtin ? `确认将内置 Skill「${target.name}」恢复为平台默认内容吗？` : `确认删除自定义 Skill「${target?.name || sid}」吗？`;
+      if (!window.confirm(tip)) return;
+      try {
+        const res = await apiDelete(`/api/product/skills/${encodeURIComponent(sid)}`);
+        showToast(res.message || '操作已完成');
+        state.standardsSkills = res.items || [];
+        renderStandardsSkills();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    };
+  });
+}
+
+async function loadProjectStandards() {
+  const sel = $('standards-project-select');
+  if (!sel || !state.isAdmin) return;
+  if (!sel.value && state.projects.length) {
+    sel.value = String($('matrix-project-select')?.value || state.projects[0].id);
+  }
+  const pid = sel.value;
+  if (!pid) return;
+  try {
+    const res = await apiGet(`/api/product/projects/${encodeURIComponent(pid)}/standards`);
+    const std = res.standards || {};
+    state.standardsMeta = res.project || null;
+    state.standardsSkills = res.skills || [];
+    state.standardsCatalog = std.reusable_catalog || [];
+    state.standardsEnabledSkillIds = std.enabled_skill_ids || [];
+
+    if ($('std-engineering-rules')) $('std-engineering-rules').value = std.engineering_rules || '';
+    if ($('std-business-rules')) $('std-business-rules').value = std.business_rules || '';
+    if ($('std-auto-match-skills')) $('std-auto-match-skills').checked = std.auto_match_skills !== false;
+
+    const bar = $('standards-meta-bar');
+    if (bar && res.project) {
+      bar.hidden = false;
+      bar.innerHTML = `
+        <span>当前配置仓库：<strong>${esc(res.project.label)}</strong> (<code class="mono">${esc(res.project.path)}</code> · 默认分支 <code class="mono">${esc(res.project.default_branch)}</code>)</span>
+        <span>配置版本：<code class="mono">v${esc(res.project.config_version)}</code> · 识别类型：<span class="pill pill-info pill-nodot">${esc(res.project.repo_role)}</span> · 已登记公共方法 <strong>${state.standardsCatalog.length}</strong> 条 · 显式挂载 Skill <strong>${state.standardsEnabledSkillIds.length}</strong> 个</span>
+      `;
+    }
+    renderStandardsCatalog();
+    renderStandardsSkills();
+  } catch (err) {
+    showToast('加载项目工程规范与 Skill 失败: ' + err.message, true);
+  }
+}
+
+function openSkillEditorModal(skill = null) {
+  const dlg = $('modal-skill-editor');
+  const form = $('form-skill-editor');
+  if (!dlg || !form) return;
+  form.reset();
+  const isEdit = Boolean(skill);
+  $('modal-skill-title').textContent = isEdit ? `编辑平台 Skill：${skill.name}` : '新增平台工程 Skill';
+  form.elements.id.value = isEdit ? skill.id : '';
+  form.elements.id.readOnly = isEdit;
+  form.elements.name.value = isEdit ? skill.name : '';
+  form.elements.category.value = isEdit ? (skill.category || 'custom') : 'custom';
+  form.elements.applies_to.value = isEdit ? ((skill.applies_to || ['all'])[0] || 'all') : 'all';
+  form.elements.description.value = isEdit ? (skill.description || '') : '';
+  form.elements.triggers.value = isEdit ? (skill.triggers || []).join(', ') : '';
+  form.elements.instructions.value = isEdit ? (skill.instructions || '') : '';
+  form.elements.enabled.checked = isEdit ? skill.enabled !== false : true;
+  dlg.showModal();
+}
+
+if ($('standards-project-select')) {
+  $('standards-project-select').addEventListener('change', () => loadProjectStandards());
+}
+if ($('btn-add-reusable-item')) {
+  $('btn-add-reusable-item').addEventListener('click', () => {
+    state.standardsCatalog = collectCatalogFromUI();
+    state.standardsCatalog.unshift({ name: '', path: '', signature: '', purpose: '', source: 'manual' });
+    renderStandardsCatalog();
+  });
+}
+if ($('btn-scan-reusable')) {
+  $('btn-scan-reusable').addEventListener('click', async () => {
+    const pid = $('standards-project-select')?.value;
+    if (!pid) { showToast('请先选择目标项目', true); return; }
+    const btn = $('btn-scan-reusable');
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '⏳ 正在扫描 GitLab 仓库源码...';
+    try {
+      const res = await apiPost(`/api/product/projects/${encodeURIComponent(pid)}/standards/scan`, {
+        auto_save: false,
+        prune_stale_auto: true,
+      });
+      state.standardsCatalog = res.reusable_catalog || [];
+      renderStandardsCatalog();
+      showToast(res.message || '扫描完成，请核对后点击「💾 保存项目规范与资产」');
+    } catch (err) {
+      showToast('扫描仓库失败: ' + err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  });
+}
+if ($('btn-save-standards')) {
+  $('btn-save-standards').addEventListener('click', async () => {
+    const pid = $('standards-project-select')?.value;
+    if (!pid) { showToast('请先选择目标项目', true); return; }
+    const btn = $('btn-save-standards');
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '⏳ 正在保存...';
+    try {
+      const catalog = collectCatalogFromUI();
+      const enabledIds = Array.from(document.querySelectorAll('#std-skills-list .std-skill-chk:checked')).map(c => c.value);
+      const res = await apiPost(`/api/product/projects/${encodeURIComponent(pid)}/standards`, {
+        engineering_rules: ($('std-engineering-rules')?.value || '').trim(),
+        business_rules: ($('std-business-rules')?.value || '').trim(),
+        enabled_skill_ids: enabledIds,
+        auto_match_skills: Boolean($('std-auto-match-skills')?.checked),
+        reusable_catalog: catalog,
+        reason: '通过总控台更新项目工程规范、Skill 装配与公共方法资产库',
+      });
+      showToast(res.message || '已保存项目规范与资产');
+      await loadProjectStandards();
+    } catch (err) {
+      showToast('保存失败: ' + err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  });
+}
+if ($('btn-open-skill-modal')) {
+  $('btn-open-skill-modal').addEventListener('click', () => openSkillEditorModal(null));
+}
+if ($('btn-close-skill-modal')) {
+  $('btn-close-skill-modal').addEventListener('click', () => $('modal-skill-editor')?.close());
+}
+if ($('btn-cancel-skill-modal')) {
+  $('btn-cancel-skill-modal').addEventListener('click', () => $('modal-skill-editor')?.close());
+}
+if ($('form-skill-editor')) {
+  $('form-skill-editor').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const f = ev.target;
+    const triggers = (f.elements.triggers.value || '').split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
+    try {
+      const res = await apiPost('/api/product/skills', {
+        id: f.elements.id.value.trim(),
+        name: f.elements.name.value.trim(),
+        category: f.elements.category.value,
+        applies_to: [f.elements.applies_to.value || 'all'],
+        description: f.elements.description.value.trim(),
+        triggers,
+        instructions: f.elements.instructions.value.trim(),
+        enabled: Boolean(f.elements.enabled.checked),
+      });
+      showToast(res.message || '平台 Skill 已保存');
+      $('modal-skill-editor')?.close();
+      state.standardsSkills = res.items || [];
+      renderStandardsSkills();
+    } catch (err) {
+      showToast('保存 Skill 失败: ' + err.message, true);
+    }
+  });
+}
 
 // ---------------- Tab 5: Feishu Bindings & Knowledge ----------------
 async function loadKnowledgeAndBindings() {

@@ -35,7 +35,7 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
-from . import product_runtime
+from . import engineering_assets, product_runtime
 from .module_router import resolve_mr_assignment
 from .resident_policy import EditMatchError, materialize_candidate_files, validate_candidate
 
@@ -1374,19 +1374,41 @@ def _plan_with_llm(
     cancel_check: Any = None,
 ) -> dict[str, Any]:
     """Use streaming LLM to split requirement into repo subtasks, strong api_contract, acceptance_criteria & assumptions."""
+    skill_library = engineering_assets.load_skill_library()
+    req_full_text = f"{title}\n{description}"
     repo_summaries = []
     for p in projects:
         cfg = p.get("current_config") or {}
         files = _gitlab_repo_files(int(p["gitlab_project_id"]), cfg.get("default_branch") or "main", allowed_paths=cfg.get("allowed_paths") or [])
         impl_files = [(k, v) for k, v in files.items() if not k.startswith("tests/")][:4]
-        repo_summaries.append({
+        eng_ctx = engineering_assets.assemble_project_context(
+            project_cfg=cfg,
+            project_label=str(p["label"]),
+            project_path=str(p["path"]),
+            repo_files=files,
+            requirement_text=req_full_text,
+            skill_library=skill_library,
+        )
+        entry: dict[str, Any] = {
             "project_id": int(p["id"]),
             "path": p["path"],
             "label": p["label"],
             "allowed_paths": cfg.get("allowed_paths") or [],
             "files": list(files.keys())[:25],
             "snippets": {k: v[:1200] for k, v in impl_files},
-        })
+        }
+        if eng_ctx["engineering_rules"]:
+            entry["engineering_rules"] = eng_ctx["engineering_rules"][:2000]
+        if eng_ctx["business_rules"]:
+            entry["business_rules"] = eng_ctx["business_rules"][:2000]
+        if eng_ctx["reusable_catalog"]:
+            entry["reusable_methods_catalog"] = eng_ctx["reusable_catalog"][:20]
+        if eng_ctx["active_skills"]:
+            entry["active_skills"] = [
+                {"name": s["name"], "instructions": s["instructions"][:500]}
+                for s in eng_ctx["active_skills"][:4]
+            ]
+        repo_summaries.append(entry)
 
     if selected_project_ids:
         target_hint = f"用户已显式指定涉及的项目 ID 列表：{selected_project_ids}（请严格围绕这些项目制定方案与契约）。"
@@ -1401,6 +1423,7 @@ def _plan_with_llm(
         "3. `acceptance_criteria` 列出 3-5 条清晰、可验证的业务验收条件；除非需求明确要求，不要在 subtask spec 中要求重写 README.md 以节省生成耗时与 Token。\n"
         "4. 【重要安全规范】主干分支已有的任何 `tests/` 测试文件均为只读基线（严禁修改）；在 `subtask spec` 中严禁要求修改现有测试文件，新增回归测试一律要求新建独立文件 `tests/test_auto_<英文功能名>.py`。\n"
         "5. 【精准选仓，禁止挂空仓】若某仓库完全不需要修改业务代码或新增接口（例如纯前端浏览器端下载/排序/筛选/UI 改动，现有后端接口已完全满足），**严禁将该仓库列入 `subtasks`**，也不要为了凑数让无需改动的仓库去写空测试！仅在确实需要前后端联动改动接口/字段时才同时包含多个仓库。\n"
+        "6. 【FR-001 工程与业务规范 + 公共方法优先复用】若仓库提供 `engineering_rules`、`business_rules`、`reusable_methods_catalog` 或 `active_skills`，契约设计与 `subtask spec` 必须严格遵守这些规范，并在 `spec` 中明确指明优先复用哪些现有公共方法、禁止重复造轮子。\n"
         "严格输出 JSON 对象，不要包含 Markdown 解释文字：\n"
         "{\n"
         '  "summary": "整体实现方案一句话摘要",\n'
@@ -2097,6 +2120,14 @@ def run_subtask_ai_round(
             cross_audit = row.get("cross_repo_audit") if isinstance(row.get("cross_repo_audit"), dict) else {}
             active_audit_issues = cross_audit.get("issues") if cross_audit.get("status") in ("mismatch", "warning") else []
             peer_snapshots = _collect_peer_repo_snapshots(_req_id_str, subtask_id)
+            eng_ctx = engineering_assets.assemble_project_context(
+                project_cfg=project_cfg,
+                project_label=_repo_lbl,
+                project_path=str(row["project_path"]),
+                repo_files=all_files,
+                requirement_text=f"{row['req_title']}\n{row['req_description']}\n{row.get('subtask_spec') or ''}",
+                skill_library=engineering_assets.load_skill_library(),
+            )
             _record_step_timing(
                 _req_id_str,
                 step_key="subtask_git_fetch",
@@ -2105,7 +2136,7 @@ def run_subtask_ai_round(
                 project_id=_pid_int,
                 repo_label=_repo_lbl,
                 round_no=round_no,
-                detail=f"{len(editable_files)} 个可编辑文件" + (f" · 携带 {len(peer_snapshots)} 个兄弟仓快照" if peer_snapshots else ""),
+                detail=f"{len(editable_files)} 个可编辑文件" + (f" · 携带 {len(peer_snapshots)} 个兄弟仓快照" if peer_snapshots else "") + f" · {eng_ctx['summary_badge']}",
                 started_at=_t_git_started,
             )
 
@@ -2167,7 +2198,8 @@ def run_subtask_ai_round(
                     "   - 修改**已有文件**时，**优先使用 `edits` 局部精准替换**（严禁把未改动的几百行原样重写！），每条 `edit` 包含 `path`、`target`（当前文件中**逐字一致且唯一出现**的原始片段，带 2~3 行上下文确保唯一）、`replacement`（替换后的代码片段）；同一文件可写多条顺序 `edits`。\n"
                     "   - **新建文件**（例如新建 `tests/test_auto_*.py`）或局部替换遇到复杂重构/兜底时，放入 `files` 列表输出完整内容。\n"
                     "   - 严格返回合法 JSON（注意转义双引号与换行），顶层仅允许 `summary`、`edits`、`files` 三个字段（`edits` 和 `files` 至少提供一个）：\n"
-                    '{"summary": "一句话改动说明", "edits": [{"path": "已有文件相对路径", "target": "原文唯一片段", "replacement": "替换后片段"}], "files": [{"path": "新建文件路径", "content": "完整UTF-8内容"}]}'
+                    '{"summary": "一句话改动说明", "edits": [{"path": "已有文件相对路径", "target": "原文唯一片段", "replacement": "替换后片段"}], "files": [{"path": "新建文件路径", "content": "完整UTF-8内容"}]}\n'
+                    "6. **【FR-001 规范约束与公共方法复用】**：必须严格遵守 `project_engineering_rules`、`project_business_rules` 与 `active_skills` 中的每一条规范；写代码前须先检索 `reusable_methods_catalog`，已有可复用函数/工具必须直接调用或平滑扩展，严禁在同仓重复造轮子！"
                 )
                 usr_payload: dict[str, Any] = {
                     "requirement_code": row["req_code"],
@@ -2190,6 +2222,14 @@ def run_subtask_ai_round(
                     "existing_branch_auto_tests_ast_summary": auto_test_skeletons,
                     "files": attempt_files,
                 }
+                if eng_ctx["engineering_rules"]:
+                    usr_payload["project_engineering_rules"] = eng_ctx["engineering_rules"]
+                if eng_ctx["business_rules"]:
+                    usr_payload["project_business_rules"] = eng_ctx["business_rules"]
+                if eng_ctx["reusable_catalog"]:
+                    usr_payload["reusable_methods_catalog"] = eng_ctx["reusable_catalog"]
+                if eng_ctx["active_skills"]:
+                    usr_payload["active_skills"] = eng_ctx["active_skills"]
                 if peer_snapshots:
                     usr_payload["peer_repos_implemented_snapshot"] = peer_snapshots
                 if active_audit_issues:
@@ -2337,7 +2377,10 @@ def run_subtask_ai_round(
                 final_patch = patch
                 final_merged_files = cand_all
                 test_passed = ok
-                mode_tag = f"[FR-004 补丁模式: {last_patch_mode}（累计 {total_edits_applied} 处局部 edits + {total_full_files} 个新建/整文件）]"
+                mode_tag = (
+                    f"[FR-004 补丁模式: {last_patch_mode}（累计 {total_edits_applied} 处局部 edits + {total_full_files} 个新建/整文件）]\n"
+                    f"[{eng_ctx['summary_badge']}]"
+                )
                 test_output = f"{mode_tag}\n{out}"
                 if ok:
                     break
@@ -4220,7 +4263,69 @@ def maintainer_merge_main(
             f"- 需求：{row['req_title']}\n"
             f"- 最终合入审核人：`@{gl_user['username']}`",
         )
+    # FR-001: Best-effort async harvest of newly introduced reusable methods from merged `main`
+    try:
+        _AI_EXECUTOR.submit(
+            _harvest_reusable_methods_on_main,
+            int(row["project_id"]),
+            gpid,
+            str((row.get("project_config") or {}).get("default_branch") or "main"),
+            str(row["req_code"]),
+            str(gl_user["username"]),
+        )
+    except Exception:
+        pass
     return {"id": req_id}
+
+
+def _harvest_reusable_methods_on_main(
+    project_id: int,
+    gitlab_project_id: int,
+    default_branch: str,
+    req_code: str,
+    actor_name: str,
+) -> None:
+    """FR-001 closed-loop: scan newly merged `main` and harvest newly added reusable methods into project catalog."""
+    try:
+        with _db("console") as conn:
+            proj = conn.execute(
+                """
+                SELECT h.version AS config_version, r.config AS current_config
+                FROM project_config_heads h
+                JOIN project_config_revisions r ON r.project_id = h.project_id AND r.version = h.version
+                WHERE h.project_id = %s
+                """,
+                (int(project_id),),
+            ).fetchone()
+        if not proj:
+            return
+        cfg = dict(proj.get("current_config") or {})
+        allowed_paths = list(cfg.get("allowed_paths") or [])
+        files = _gitlab_repo_files(gitlab_project_id, default_branch, allowed_paths=allowed_paths or None)
+        scanned = engineering_assets.scan_reusable_catalog(files, source_tag="harvested")
+        existing_std = engineering_assets.normalize_project_standards(cfg.get("engineering_standards"))
+        merged, added = engineering_assets.merge_reusable_catalogs(existing_std["reusable_catalog"], scanned)
+        if added <= 0:
+            return
+        new_ver = int(proj["config_version"]) + 1
+        updated_std = {
+            **existing_std,
+            "reusable_catalog": merged,
+            "updated_at": _iso_now(),
+        }
+        new_cfg = {**cfg, "engineering_standards": updated_std}
+        with _db("control") as conn:
+            conn.execute(
+                "INSERT INTO project_config_revisions(project_id,version,config,actor_id,actor_name,reason) "
+                "VALUES(%s,%s,%s,0,%s,%s)",
+                (int(project_id), new_ver, Jsonb(new_cfg), actor_name, f"FR-001 合入 {req_code} 后自动沉淀 {added} 个新公共方法"),
+            )
+            conn.execute(
+                "UPDATE project_config_heads SET version=%s WHERE project_id=%s",
+                (new_ver, int(project_id)),
+            )
+    except Exception:
+        pass
 
 
 def maintainer_reject_main(subtask_id: str, *, gl_token: str, gl_user: dict[str, Any], comment: str) -> dict[str, Any]:
@@ -5528,14 +5633,20 @@ def run_cross_repo_audit(
                         "path": str(d.get("new_path") or d.get("old_path") or ""),
                         "diff": str(d.get("diff") or "")[:5000],
                     })
-            repo_diffs.append({
+            std_aud = engineering_assets.normalize_project_standards(cfg.get("engineering_standards"))
+            rd_entry: dict[str, Any] = {
                 "project_id": int(s["project_id"]),
                 "project_label": s["project_label"],
                 "project_path": s["project_path"],
                 "subtask_status": s["status"],
                 "head_sha": str(s.get("current_head_sha") or "")[:12],
                 "diffs": file_diffs,
-            })
+            }
+            if std_aud["business_rules"]:
+                rd_entry["business_rules"] = std_aud["business_rules"][:1500]
+            if std_aud["engineering_rules"]:
+                rd_entry["engineering_rules"] = std_aud["engineering_rules"][:1500]
+            repo_diffs.append(rd_entry)
 
         sys_prompt = (
             "你是资深全栈架构审查专家。请对同一业务需求下的后端与前端代码 Diff 做严格的【跨仓一致性交叉对账】。\n"

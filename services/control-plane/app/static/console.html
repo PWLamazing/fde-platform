@@ -604,6 +604,66 @@
               </div>
             </div>
           </div>
+
+          <!-- STEP 3 (FR-001): PROJECT ENGINEERING/BUSINESS STANDARDS, REUSABLE CATALOG & SKILL ASSEMBLY -->
+          <div class="card" style="margin-top:18px;">
+            <div class="card-header">
+              <div>
+                <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+                  <span class="step-pill">步骤 3</span>
+                  <h3 style="margin:0;">AI 工程规范、公共方法复用库与 Skill 装配（FR-001）</h3>
+                </div>
+                <p class="card-sub">为每个代码仓库沉淀<strong>项目工程规范</strong>、<strong>业务域规范</strong>与<strong>可复用公共方法目录</strong>，并挂载精选 Skill；AI 跨仓规划、改代码与对账前会自动注入这些资产，优先复用已有方法、严禁重复造轮子。（同时自动合并仓库内可选的 <code class="mono">.fde/project-rules.md</code> / <code class="mono">business-rules.md</code>）</p>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <select id="standards-project-select" style="width:240px;"></select>
+                <button id="btn-scan-reusable" type="button" class="btn btn-secondary btn-sm">✨ 扫描仓库提取公共方法</button>
+                <button id="btn-open-skill-modal" type="button" class="btn btn-outline btn-sm">＋ 新增平台 Skill</button>
+                <button id="btn-save-standards" type="button" class="btn btn-primary btn-sm">💾 保存项目规范与资产</button>
+              </div>
+            </div>
+
+            <div id="standards-meta-bar" class="matrix-context-bar" hidden></div>
+
+            <div class="panel-grid-2">
+              <div class="stack-form">
+                <label class="field-label">
+                  <span>1. 项目工程规范（技术栈约定、目录/命名风格、异常处理与测试要求）</span>
+                  <textarea id="std-engineering-rules" rows="5" placeholder="例如：&#10;- 本仓为 Vue 3 无构建单页应用，所有派生列表必须用 computed，禁止直接修改原始 table.rows&#10;- 新增工具函数请先提取为独立纯函数并附中文注释&#10;- Python 静态单测用 re.search 或结构检查，禁止写整行 JS 字面量 assertIn"></textarea>
+                </label>
+
+                <label class="field-label">
+                  <span>2. 业务域规范（字段口径、状态机、权限规则与默认边界约定）</span>
+                  <textarea id="std-business-rules" rows="5" placeholder="例如：&#10;- 所有导出动作必须校验登录态与非空表格数据&#10;- 导出文件名统一格式：json-table-YYYYMMDD-HHmmss.xls&#10;- 空值/null 在表格与导出中统一显示为空字符串，排序时恒排末尾"></textarea>
+                </label>
+
+                <div class="form-section" style="margin:0;">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+                    <div>
+                      <h4 class="form-section-title" style="margin:0;">3. 可复用公共方法 / 模块资产库</h4>
+                      <p class="card-sub" style="margin:2px 0 0;">AI 写代码前会先检索此表并优先复用；点击上方「✨ 扫描仓库提取公共方法」可自动解析仓库 <code class="mono">main</code> 分支函数，合入 <code class="mono">main</code> 时也会自动沉淀新函数。</p>
+                    </div>
+                    <button id="btn-add-reusable-item" type="button" class="btn btn-outline btn-sm">＋ 手动登记方法</button>
+                  </div>
+                  <div id="std-catalog-list" class="stack-list"></div>
+                </div>
+              </div>
+
+              <div class="form-section" style="margin:0;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+                  <div>
+                    <h4 class="form-section-title" style="margin:0;">4. Skill 技能装配（勾选即强制注入本仓 AI 编码）</h4>
+                    <p class="card-sub" style="margin:2px 0 0;">勾选本仓库固定启用的工程/安全/测试 Skill；也可以点击任意 Skill 右侧编辑内容或新增企业自定义 Skill。</p>
+                  </div>
+                </div>
+                <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;padding:8px 10px;background:#f7faff;border:1px solid #d6e4ff;border-radius:8px;margin-bottom:10px;cursor:pointer;">
+                  <input id="std-auto-match-skills" type="checkbox" checked style="width:auto;">
+                  <span><strong>智能按需补充装配</strong>：除下方已勾选 Skill 外，当需求命中安全/导出/契约等关键词时自动补充匹配平台已启用 Skill（推荐）</span>
+                </label>
+                <div id="std-skills-list" class="stack-list"></div>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- TAB 5: FEISHU COLLABORATION & KNOWLEDGE -->
@@ -1265,6 +1325,63 @@
       <div style="display:flex;justify-content:flex-end;gap:8px;">
         <button type="button" id="btn-cancel-app-group" class="btn btn-outline">取消</button>
         <button type="submit" class="btn btn-primary">保存业务项目</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: CREATE / EDIT PLATFORM SKILL (FR-001) -->
+  <dialog id="modal-skill-editor" class="modal" style="width:620px;">
+    <form id="form-skill-editor" class="stack-form">
+      <div class="card-header" style="margin-bottom:4px;">
+        <div>
+          <h3 id="modal-skill-title">新增平台工程 Skill</h3>
+          <p class="card-sub">保存后可供全平台任意项目勾选装配，或按关键词自动触发注入 AI 提示词</p>
+        </div>
+        <button type="button" id="btn-close-skill-modal" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <div class="form-row-2">
+        <label class="field-label">Skill 唯一标识（小写字母/数字/短横线）
+          <input type="text" name="id" class="mono" required pattern="^[a-z0-9][a-z0-9_-]{1,47}$" placeholder="例如 company-vue-rules">
+        </label>
+        <label class="field-label">Skill 名称
+          <input type="text" name="name" required maxlength="80" placeholder="例如 公司 Vue3 组件与表单规范">
+        </label>
+      </div>
+      <div class="form-row-2">
+        <label class="field-label">分类
+          <select name="category">
+            <option value="frontend">前端工程 (frontend)</option>
+            <option value="backend">后端接口 (backend)</option>
+            <option value="architecture">架构与复用 (architecture)</option>
+            <option value="security">安全审计 (security)</option>
+            <option value="testing">测试规范 (testing)</option>
+            <option value="custom" selected>自定义 (custom)</option>
+          </select>
+        </label>
+        <label class="field-label">适用仓库类型
+          <select name="applies_to">
+            <option value="all" selected>全部仓库 (all)</option>
+            <option value="frontend">仅前端仓库 (frontend)</option>
+            <option value="backend">仅后端仓库 (backend)</option>
+          </select>
+        </label>
+      </div>
+      <label class="field-label">简短说明
+        <input type="text" name="description" maxlength="240" placeholder="一句话说明该 Skill 解决什么质量问题">
+      </label>
+      <label class="field-label">自动匹配触发关键词（逗号或空格分隔，可选）
+        <input type="text" name="triggers" placeholder="例如 导出, 表格, 鉴权, 表单, 权限">
+      </label>
+      <label class="field-label">Skill 指导指令内容（Markdown 条目，注入 AI 编码提示词）
+        <textarea name="instructions" rows="7" required maxlength="4000" placeholder="- 规范条款 1...&#10;- 规范条款 2..."></textarea>
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+        <input type="checkbox" name="enabled" checked style="width:auto;">
+        <span>全局启用该 Skill</span>
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" id="btn-cancel-skill-modal" class="btn btn-outline">取消</button>
+        <button type="submit" class="btn btn-primary">保存平台 Skill</button>
       </div>
     </form>
   </dialog>

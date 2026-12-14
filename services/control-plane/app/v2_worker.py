@@ -7,6 +7,7 @@ v2 AI/audit/verification workloads completely decoupled from `fde-product-consol
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -112,11 +113,46 @@ def _execute_one(job: dict[str, Any], worker_id: str) -> None:
             _ACTIVE_JOBS.discard(jid)
 
 
+def _start_health_server(worker_id: str, concurrency: int, port: int = 8001) -> None:
+    class _H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path not in ("/health", "/"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            with _ACTIVE_JOBS_LOCK:
+                running = len(_ACTIVE_JOBS)
+            body = json.dumps({
+                "status": "ok",
+                "worker_id": worker_id,
+                "concurrency": concurrency,
+                "running": running,
+                "queue": v2_queue.queue_stats().get("counts") or {},
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            return
+
+    try:
+        srv = ThreadingHTTPServer(("0.0.0.0", port), _H)
+        t = threading.Thread(target=srv.serve_forever, daemon=True, name="v2-worker-health")
+        t.start()
+        print(f"[fde-v2-worker] health server listening on :{port}", flush=True)
+    except Exception as exc:
+        print(f"[fde-v2-worker] health server warning: {exc}", flush=True)
+
+
 def main() -> None:
     worker_id = f"v2-worker-{socket.gethostname()}-{os.getpid()}"
     concurrency = max(1, min(8, int(os.getenv("FDE_V2_WORKER_CONCURRENCY", "4"))))
     poll_interval = max(0.5, float(os.getenv("FDE_V2_WORKER_POLL_SECONDS", "1.5")))
     status_path = Path(os.getenv("FDE_V2_WORKER_STATUS_FILE", "/tmp/fde-v2-worker-status.json"))
+    health_port = int(os.getenv("FDE_V2_WORKER_HEALTH_PORT", "8001"))
 
     def _handle_sig(signum, _frame):
         print(f"[fde-v2-worker] received signal {signum}, draining...", flush=True)
@@ -125,6 +161,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _handle_sig)
     signal.signal(signal.SIGINT, _handle_sig)
 
+    _start_health_server(worker_id, concurrency, health_port)
     print(f"[fde-v2-worker] started id={worker_id} concurrency={concurrency}", flush=True)
     last_recover = 0.0
     with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="v2-durable-exec") as pool:

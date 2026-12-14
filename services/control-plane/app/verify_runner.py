@@ -396,8 +396,9 @@ def _execute_verification_run(
                 "source": "manual_override",
             })
 
-        # Stage 1: Execute Readiness Probes
+        # Stage 1: Execute Readiness Probes (+ automatic frontend static asset verification on HTML portals)
         probe_results: list[dict[str, Any]] = []
+        discovered_asset_urls: list[tuple[str, str]] = []
         for probe in plan["readiness_probes"]:
             st_code, body_txt, lat_ms, err = _http_probe("GET", probe["url"], timeout=8.0)
             ok = not err and _status_matches(st_code, probe["expect_status"])
@@ -414,6 +415,31 @@ def _execute_verification_run(
                 "latency_ms": lat_ms,
                 "error": err,
                 "response_excerpt": body_txt[:240] if not ok else "",
+            })
+            if ok and probe.get("target_role") == "frontend" and "<html" in body_txt.lower():
+                for m in re.finditer(r"""(?:src|href)=["']([^"'#?]+\.(?:js|css))["']""", body_txt, re.IGNORECASE):
+                    rel_asset = m.group(1).strip()
+                    if rel_asset.startswith(("http://", "https://", "//")):
+                        continue
+                    asset_url = urllib.parse.urljoin(probe["url"].rstrip("/") + "/", rel_asset)
+                    if not any(u == asset_url for _, u in discovered_asset_urls):
+                        discovered_asset_urls.append((rel_asset, asset_url))
+
+        for rel_asset, asset_url in discovered_asset_urls[:6]:
+            st_a, _, lat_a, err_a = _http_probe("GET", asset_url, timeout=6.0)
+            ok_a = not err_a and st_a == 200
+            probe_results.append({
+                "name": f"前端静态资源加载校验 ({rel_asset})",
+                "url": asset_url,
+                "expect_status": 200,
+                "expect_contains": "",
+                "target_role": "frontend",
+                "source": "html_asset_probe",
+                "passed": ok_a,
+                "http_status": st_a,
+                "latency_ms": lat_a,
+                "error": err_a or ("" if ok_a else f"静态资源返回 HTTP {st_a}"),
+                "response_excerpt": "",
             })
 
         # Stage 2: Execute Live API Integration & Boundary Checks

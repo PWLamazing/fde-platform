@@ -32,7 +32,7 @@ BUILTIN_SKILLS: list[dict[str, Any]] = [
             "- 安全渲染：拼接 HTML / 导出表格单元格时必须对 `& < > \" '` 做转义，禁止直接将用户输入塞进 `innerHTML`。\n"
             "- 交互健壮性：异步提交/下载/解析按钮须有 loading 或禁用态防连点；空数据或未登录时优雅禁用并给出明确提示。\n"
             "- 兼容既有 DOM 钩子：严禁随意删除/改名已有元素的 `id`、`name`、`data-*` 或既有 CSS 类名。\n"
-            "- 测试稳健性：在 Python 静态单测中校验关键函数名、结构或 `re.search`，严禁把一整行 JS 复合语句原文写死在 `assertIn` 里。"
+            "- 测试稳健性：在 Python 静态单测中校验关键函数名、结构或 `re.search`，严禁把一整行 JS 复合语句原文写死在 `assertIn` 里；当沙盒无 node 环境时严禁调用 `subprocess.run(['node', ...])`，须纯用 Python 标准库完成校验。"
         ),
         "enabled": True,
         "builtin": True,

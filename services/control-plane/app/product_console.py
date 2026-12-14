@@ -155,6 +155,7 @@ def _managed_overview():
         ("fde-resident-gateway", "任务准入网关", "http://fde-resident-gateway:8000/health", "127.0.0.1:18094"),
         ("fde-resident-supervisor", "独立测试与签名", "http://fde-resident-supervisor:8000/health", None),
         ("fde-resident-broker", "GitLab 草稿发布", "http://fde-resident-broker:8000/health", None),
+        ("fde-v2-worker", "v2 持久化 Worker (FR-002)", "http://fde-v2-worker:8001/health", None),
         ("fde-p7-knowledge", "P7 知识库", "http://fde-p7-knowledge:18107/health", "localhost"),
         ("gitlab", "GitLab", settings["gitlab_internal_url"] + "/users/sign_in", None),
         ("jenkins", "Jenkins", settings["jenkins_url"] + "/login", None),

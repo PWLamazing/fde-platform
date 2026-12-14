@@ -4758,7 +4758,13 @@ def get_requirement_light_status(req_id: str) -> dict[str, Any]:
             "FROM requirement_defects WHERE requirement_id = %s ORDER BY created_at DESC",
             (req_id,),
         ).fetchall()
+        latest_v = conn.execute(
+            "SELECT data->>'run_id' AS run_id, data->>'status' AS status FROM audit_logs "
+            "WHERE action = 'v2.verify_run' AND data->>'requirement_id' = %s ORDER BY id DESC LIMIT 1",
+            (req_id,),
+        ).fetchone()
     audit = req.get("cross_repo_audit") if isinstance(req.get("cross_repo_audit"), dict) else {}
+    v_status = str((latest_v or {}).get("status") or "")
     fp_obj = {
         "req_status": req["status"],
         "req_updated": str(req["updated_at"]),
@@ -4767,6 +4773,8 @@ def get_requirement_light_status(req_id: str) -> dict[str, Any]:
         "contract_version": int(req.get("contract_version") or 1),
         "audit_status": audit.get("status") or "",
         "audit_checked": audit.get("checked_at") or "",
+        "verify_run_id": str((latest_v or {}).get("run_id") or ""),
+        "verify_status": v_status,
         "subs": [
             (str(s["id"]), s["status"], s["current_head_sha"], s["iteration_count"], s["max_iterations"], s["dev_mr_iid"], s["main_mr_iid"], s["last_failure_kind"], s["last_error"])
             for s in subs
@@ -4778,6 +4786,7 @@ def get_requirement_light_status(req_id: str) -> dict[str, Any]:
         any(s["status"] in ("ai_working", "waiting_upstream") for s in subs)
         or any(d["status"] == "fixing" and "正在后台" in str(d.get("triage_reason") or "") for d in defects)
         or (audit.get("status") == "running")
+        or (v_status == "running")
         or (req["status"] == "planning")
     )
     return {

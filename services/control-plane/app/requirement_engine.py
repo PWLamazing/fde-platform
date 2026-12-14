@@ -3049,6 +3049,194 @@ def owner_approve_merge_dev(subtask_id: str, *, gl_token: str, gl_user: dict[str
     return {"id": req_id}
 
 
+_JS_VUE_SECTION_KEY_RE = re.compile(
+    r"^\s*(computed|methods|watch|props|components|emits|directives|mixins|provide|inject)\s*:\s*\{"
+)
+_JS_VUE_HOOK_KEY_RE = re.compile(
+    r"^\s*(data|setup|beforeCreate|created|beforeMount|mounted|beforeUpdate|updated|beforeUnmount|unmounted|beforeDestroy|destroyed)\s*\("
+)
+_JS_MEMBER_KEY_RE = re.compile(
+    r"^\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*(?:\(|:)"
+)
+_JS_TOP_FUNC_RE = re.compile(
+    r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\("
+)
+
+
+def _detect_semantic_merge_duplications(path: str, text: str) -> list[str]:
+    """Catch silent semantic merge bugs that pass `git merge-file` and syntax checks.
+
+    Examples caught:
+    - JS/TS/Vue: duplicate `computed:`, `methods:`, `watch:`, `data()`, `mounted()` blocks
+      inside the exact same `{ ... }` object scope (where the second silently overwrites the first).
+    - JS/TS/Vue: duplicate member names inside the same `computed:` / `methods:` / `watch:` block,
+      or duplicate top-level `function foo(...)` declarations.
+    - Python: SyntaxError, duplicate module-level `def`/`class`, or duplicate method names inside
+      the same class (excluding `@overload`, `@property`, `@x.setter`, `@x.deleter`).
+    """
+    issues: list[str] = []
+    if not text:
+        return issues
+    low = path.replace("\\", "/").lower()
+    ext = "." + low.rsplit(".", 1)[-1] if "." in low.rsplit("/", 1)[-1] else ""
+
+    if ext == ".py":
+        import ast as _ast
+        try:
+            tree = _ast.parse(text, filename=path)
+        except SyntaxError as exc:
+            issues.append(f"{path} Python 语法错误（第 {exc.lineno or '?'} 行）：{exc.msg}")
+            return issues
+
+        def _is_exempt_decorator(dec: Any) -> bool:
+            if isinstance(dec, _ast.Name) and dec.id in ("overload", "property"):
+                return True
+            if isinstance(dec, _ast.Attribute) and dec.attr in ("overload", "setter", "deleter", "getter"):
+                return True
+            return False
+
+        seen_top: dict[str, int] = {}
+        for node in tree.body:
+            if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
+                decs = getattr(node, "decorator_list", []) or []
+                if any(_is_exempt_decorator(d) for d in decs):
+                    continue
+                if node.name in seen_top:
+                    issues.append(
+                        f"{path} 存在重复的顶层定义 `{node.name}`（第 {seen_top[node.name]} 行与第 {node.lineno} 行），后者会覆盖前者"
+                    )
+                else:
+                    seen_top[node.name] = node.lineno
+            if isinstance(node, _ast.ClassDef):
+                seen_methods: dict[str, int] = {}
+                for sub in node.body:
+                    if isinstance(sub, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                        decs = getattr(sub, "decorator_list", []) or []
+                        if any(_is_exempt_decorator(d) for d in decs):
+                            continue
+                        if sub.name in seen_methods:
+                            issues.append(
+                                f"{path} 类 `{node.name}` 内存在重复方法 `{sub.name}`（第 {seen_methods[sub.name]} 行与第 {sub.lineno} 行），后者会覆盖前者"
+                            )
+                        else:
+                            seen_methods[sub.name] = sub.lineno
+        return issues
+
+    if ext in (".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".vue"):
+        src = text
+        line_offset = 0
+        if ext == ".vue":
+            m_script = re.search(r"<script[^>]*>([\s\S]*?)</script>", text, re.IGNORECASE)
+            if not m_script:
+                return issues
+            line_offset = text[: m_script.start(1)].count("\n")
+            src = m_script.group(1)
+
+        # Scope stack: each entry is {"section": Optional[str], "sections": {key: lineno}, "members": {key: lineno}}
+        # Root scope (index 0) represents top-level module scope.
+        scopes: list[dict[str, Any]] = [{"section": None, "sections": {}, "members": {}}]
+        seen_top_funcs: dict[str, int] = {}
+        in_block_comment = False
+        in_quote: str | None = None  # "'", '"', or '`'
+
+        for idx, raw_line in enumerate(src.splitlines(), start=1):
+            lineno = idx + line_offset
+            # Check declarations at the line's starting scope (only when not inside a multi-line comment or template string)
+            if not in_block_comment and in_quote is None:
+                stripped = raw_line.strip()
+                if stripped and not stripped.startswith("//") and not stripped.startswith("/*") and not stripped.startswith("*"):
+                    cur_scope = scopes[-1]
+                    if len(scopes) == 1:
+                        m_fn = _JS_TOP_FUNC_RE.match(raw_line)
+                        if m_fn:
+                            fn_name = m_fn.group(1)
+                            if fn_name in seen_top_funcs:
+                                issues.append(
+                                    f"{path} 存在重复的顶层函数 `{fn_name}`（第 {seen_top_funcs[fn_name]} 行与第 {lineno} 行），后者会静默覆盖前者"
+                                )
+                            else:
+                                seen_top_funcs[fn_name] = lineno
+                    else:
+                        m_sec = _JS_VUE_SECTION_KEY_RE.match(raw_line)
+                        m_hook = _JS_VUE_HOOK_KEY_RE.match(raw_line) if not m_sec else None
+                        if m_sec:
+                            sec_key = m_sec.group(1)
+                            if sec_key in cur_scope["sections"]:
+                                issues.append(
+                                    f"{path} 同一对象作用域内存在重复的 `{sec_key}:` 块（第 {cur_scope['sections'][sec_key]} 行与第 {lineno} 行），JS 中后者会静默覆盖前者导致功能失效，必须合并为同一个 `{sec_key}: {{ ... }}` 块"
+                                )
+                            else:
+                                cur_scope["sections"][sec_key] = lineno
+                        elif m_hook and cur_scope.get("section") is None:
+                            hook_key = m_hook.group(1)
+                            if hook_key in cur_scope["sections"]:
+                                issues.append(
+                                    f"{path} 同一对象作用域内存在重复的生命周期/钩子 `{hook_key}()`（第 {cur_scope['sections'][hook_key]} 行与第 {lineno} 行），JS 中后者会静默覆盖前者，必须合并"
+                                )
+                            else:
+                                cur_scope["sections"][hook_key] = lineno
+                        elif cur_scope.get("section") in ("computed", "methods", "watch", "props", "components"):
+                            m_mem = _JS_MEMBER_KEY_RE.match(raw_line)
+                            if m_mem:
+                                mem_name = m_mem.group(1)
+                                if mem_name not in ("if", "for", "while", "switch", "catch", "return", "case", "default"):
+                                    if mem_name in cur_scope["members"]:
+                                        issues.append(
+                                            f"{path} 的 `{cur_scope['section']}` 块内存在重复成员 `{mem_name}`（第 {cur_scope['members'][mem_name]} 行与第 {lineno} 行），后者会覆盖前者"
+                                        )
+                                    else:
+                                        cur_scope["members"][mem_name] = lineno
+
+            # Advance brace scope state across raw_line, skipping strings & comments
+            pending_section: str | None = None
+            if not in_block_comment and in_quote is None:
+                m_sec_open = _JS_VUE_SECTION_KEY_RE.match(raw_line)
+                if m_sec_open:
+                    pending_section = m_sec_open.group(1)
+            i = 0
+            n = len(raw_line)
+            while i < n:
+                ch = raw_line[i]
+                nxt = raw_line[i + 1] if i + 1 < n else ""
+                if in_block_comment:
+                    if ch == "*" and nxt == "/":
+                        in_block_comment = False
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                if in_quote is not None:
+                    if ch == "\\":
+                        i += 2
+                        continue
+                    if ch == in_quote:
+                        in_quote = None
+                    i += 1
+                    continue
+                if ch == "/" and nxt == "/":
+                    break
+                if ch == "/" and nxt == "*":
+                    in_block_comment = True
+                    i += 2
+                    continue
+                if ch in ("'", '"', "`"):
+                    in_quote = ch
+                    i += 1
+                    continue
+                if ch == "{":
+                    scopes.append({"section": pending_section, "sections": {}, "members": {}})
+                    pending_section = None
+                elif ch == "}":
+                    if len(scopes) > 1:
+                        scopes.pop()
+                i += 1
+            # Single/double quoted JS strings cannot span lines without backslash
+            if in_quote in ("'", '"') and not raw_line.rstrip().endswith("\\"):
+                in_quote = None
+
+    return issues
+
+
 def ai_resolve_dev_conflict_cleanly(
     subtask_id: str,
     *,
@@ -3161,6 +3349,7 @@ def ai_resolve_dev_conflict_cleanly(
     # Fast-path: run deterministic `git merge-file` on each overlapping file first (~5ms per file)
     auto_merged_files: list[str] = []
     still_conflicting: list[str] = []
+    semantic_warnings: dict[str, list[str]] = {}
     if overlapping and shutil.which("git"):
         with tempfile.TemporaryDirectory(prefix="fde-3way-") as tmp3:
             troot = Path(tmp3)
@@ -3176,12 +3365,24 @@ def ai_resolve_dev_conflict_cleanly(
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
                 )
                 if proc.returncode == 0 and not any(mk in proc.stdout for mk in ("<<<<<<<", "=======", ">>>>>>>")):
-                    working_files[p] = proc.stdout
-                    auto_merged_files.append(p)
+                    sem_issues = _detect_semantic_merge_duplications(p, proc.stdout)
+                    if sem_issues:
+                        semantic_warnings[p] = sem_issues
+                        still_conflicting.append(p)
+                    else:
+                        working_files[p] = proc.stdout
+                        auto_merged_files.append(p)
                 else:
                     still_conflicting.append(p)
     else:
         still_conflicting = list(overlapping)
+
+    def _check_semantic_integrity(files_map: dict[str, str], target_paths: list[str]) -> list[str]:
+        all_issues: list[str] = []
+        for fp in target_paths:
+            if fp in files_map:
+                all_issues.extend(_detect_semantic_merge_duplications(fp, files_map[fp]))
+        return all_issues
 
     if not still_conflicting:
         if auto_merged_files:
@@ -3199,8 +3400,9 @@ def ai_resolve_dev_conflict_cleanly(
             "严格要求：\n"
             "1. 你会收到每个冲突文件的当前 dev 代码（`dev_current`，已包含其他并行联调需求）以及本次新需求相对 main 的精准变更 diff（`incoming_diff`）。\n"
             "2. **必须完整保留 `dev_current` 中已有的全部并行需求功能 AND 合入 `incoming_diff` 中的全部新需求改动**，严禁丢弃任何一方的功能、字段、按钮或样式。\n"
-            "3. **优先使用局部精准替换 `patches`（极速省 Token）**：每条补丁的 `old` 必须是 `dev_current` 中**逐字完全一致、唯一出现**的原始片段，`new` 是融合后的片段；同一文件可写多条顺序补丁。仅当文件极短或改动过于分散时才用 `merged_files` 兜底。\n"
-            "4. 不能遗留任何 `<<<<<<<` / `=======` / `>>>>>>>` 冲突标记；严格返回合法 JSON：\n"
+            "3. **严禁出现重复对象键或重复定义（语义合并红线）**：例如 Vue/JS 中绝不能在同一对象内同时存在两个 `computed:`、`methods:`、`watch:`、`data()` 或 `mounted()` 块（JS 后者会静默覆盖前者导致整个功能失效！），必须把两端的新属性/方法合并进同一个块中；Python 中绝不能出现重复同名函数或类方法。\n"
+            "4. **优先使用局部精准替换 `patches`（极速省 Token）**：每条补丁的 `old` 必须是 `dev_current` 中**逐字完全一致、唯一出现**的原始片段，`new` 是融合后的片段；同一文件可写多条顺序补丁。仅当文件极短或改动过于分散时才用 `merged_files` 兜底。\n"
+            "5. 不能遗留任何 `<<<<<<<` / `=======` / `>>>>>>>` 冲突标记；严格返回合法 JSON：\n"
             '{"summary": "一句话说明如何融合两端改动", "patches": [{"path": "index.html", "old": "dev原文唯一片段", "new": "融合后片段"}], "merged_files": []}'
         )
         conflict_payload = []
@@ -3208,11 +3410,14 @@ def ai_resolve_dev_conflict_cleanly(
             base_lines = main_files.get(p, "").splitlines(keepends=True)
             inc_lines = branch_files.get(p, "").splitlines(keepends=True)
             udiff = "".join(_difflib.unified_diff(base_lines, inc_lines, fromfile=f"main/{p}", tofile=f"feature/{p}", n=3))
-            conflict_payload.append({
+            item_payload: dict[str, Any] = {
                 "path": p,
                 "dev_current": dev_files.get(p, ""),
                 "incoming_diff": udiff[:6000] if udiff else branch_files.get(p, "")[:6000],
-            })
+            }
+            if p in semantic_warnings:
+                item_payload["semantic_merge_warnings"] = semantic_warnings[p]
+            conflict_payload.append(item_payload)
         usr_obj: dict[str, Any] = {
             "requirement_code": row["req_code"],
             "requirement_title": row["req_title"],
@@ -3230,6 +3435,13 @@ def ai_resolve_dev_conflict_cleanly(
             )
         except TimeoutError:
             err_msg = "AI 在 dev 侧三方融合超时（模型响应过慢），已中止写入 dev，源分支保持干净未动，请稍后重试"
+            _persist_dev_merge_error(err_msg)
+            raise RuntimeError(err_msg) from None
+        except urllib.error.HTTPError as exc:
+            hint = "（账户余额或配额不足，请检查大模型中转站余额）" if exc.code == 402 else (
+                "（请求触发限流，请稍后重试）" if exc.code == 429 else ""
+            )
+            err_msg = f"AI 在 dev 侧三方融合调用模型失败：HTTP {exc.code}{hint}，已中止写入 dev，源分支保持干净未动"
             _persist_dev_merge_error(err_msg)
             raise RuntimeError(err_msg) from None
 
@@ -3273,12 +3485,16 @@ def ai_resolve_dev_conflict_cleanly(
             working_files = cand_files
             auto_note = f"（Git 已自动无冲突融合 {', '.join(auto_merged_files)}）" if auto_merged_files else ""
             merge_summary = str(res.get("summary") or f"AI 完成 {', '.join(still_conflicting)} 三方无污染融合") + auto_note
-            ok, test_out = _run_isolated_tests(working_files, test_command)
-            if ok:
-                merged_dev_files = working_files
-                passed = True
+            sem_post = _check_semantic_integrity(working_files, overlapping)
+            if sem_post:
+                last_test_err = "语义合并检查未通过（存在重复代码块/键或语法错误，必须合并去重）：\n" + "\n".join(sem_post)
             else:
-                last_test_err = test_out
+                ok, test_out = _run_isolated_tests(working_files, test_command)
+                if ok:
+                    merged_dev_files = working_files
+                    passed = True
+                else:
+                    last_test_err = test_out
         else:
             missing = sorted(set(still_conflicting) - set(applied_paths))
             last_test_err = (last_test_err + "\n" if last_test_err else "") + f"首轮融合缺少冲突文件的输出：{', '.join(missing)}"
@@ -3368,6 +3584,13 @@ def ai_resolve_dev_conflict_cleanly(
                 err_msg = "AI 在 dev 侧测试兼容修复阶段超时（模型响应过慢），已中止写入 dev，源分支保持干净未动，请稍后重试"
                 _persist_dev_merge_error(err_msg)
                 raise RuntimeError(err_msg) from None
+            except urllib.error.HTTPError as exc:
+                hint = "（账户余额或配额不足，请检查大模型中转站余额）" if exc.code == 402 else (
+                    "（请求触发限流，请稍后重试）" if exc.code == 429 else ""
+                )
+                err_msg = f"AI 在 dev 侧测试兼容修复阶段调用模型失败：HTTP {exc.code}{hint}，已中止写入 dev，源分支保持干净未动"
+                _persist_dev_merge_error(err_msg)
+                raise RuntimeError(err_msg) from None
             except (ValueError, json.JSONDecodeError) as exc:
                 last_test_err = f"{last_test_err}\n[AI 补丁 JSON 解析失败，重试]: {exc}"
                 continue
@@ -3412,6 +3635,10 @@ def ai_resolve_dev_conflict_cleanly(
             for fp in changed_in_fix:
                 if fp in failing_tests and fp not in adapted_test_files:
                     adapted_test_files.append(fp)
+            sem_post2 = _check_semantic_integrity(working_files, sorted(set(overlapping) | set(changed_in_fix)))
+            if sem_post2:
+                last_test_err = "语义合并检查未通过（存在重复代码块/键或语法错误，必须合并去重）：\n" + "\n".join(sem_post2)
+                continue
             ok2, test_out2 = _run_isolated_tests(working_files, test_command)
             if ok2:
                 merged_dev_files = working_files

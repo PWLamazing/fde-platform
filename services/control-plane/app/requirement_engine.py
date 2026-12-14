@@ -3158,7 +3158,34 @@ def ai_resolve_dev_conflict_cleanly(
 
     working_files = dict(base_merged)
 
-    if not overlapping:
+    # Fast-path: run deterministic `git merge-file` on each overlapping file first (~5ms per file)
+    auto_merged_files: list[str] = []
+    still_conflicting: list[str] = []
+    if overlapping and shutil.which("git"):
+        with tempfile.TemporaryDirectory(prefix="fde-3way-") as tmp3:
+            troot = Path(tmp3)
+            for idx, p in enumerate(overlapping):
+                f_dev = troot / f"dev_{idx}"
+                f_base = troot / f"base_{idx}"
+                f_inc = troot / f"inc_{idx}"
+                f_dev.write_text(dev_files.get(p, ""), encoding="utf-8")
+                f_base.write_text(main_files.get(p, ""), encoding="utf-8")
+                f_inc.write_text(branch_files.get(p, ""), encoding="utf-8")
+                proc = subprocess.run(
+                    ["git", "merge-file", "-p", str(f_dev), str(f_base), str(f_inc)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+                )
+                if proc.returncode == 0 and not any(mk in proc.stdout for mk in ("<<<<<<<", "=======", ">>>>>>>")):
+                    working_files[p] = proc.stdout
+                    auto_merged_files.append(p)
+                else:
+                    still_conflicting.append(p)
+    else:
+        still_conflicting = list(overlapping)
+
+    if not still_conflicting:
+        if auto_merged_files:
+            merge_summary = f"Git 三方算法零冲突自动融合：{', '.join(auto_merged_files)}"
         ok, test_out = _run_isolated_tests(working_files, test_command)
         if ok:
             merged_dev_files = working_files
@@ -3166,27 +3193,30 @@ def ai_resolve_dev_conflict_cleanly(
         else:
             last_test_err = test_out
     else:
+        import difflib as _difflib
         sys_prompt_merge = (
-            "你是资深 Git 三方合并专家。现在需要将一个干净功能分支的改动【正向融合到共享联调分支 dev】。\n"
+            "你是资深 Git 三方合并专家。现在需要将一个干净功能分支的新改动【正向融合到共享联调分支 dev】。\n"
             "严格要求：\n"
-            "1. 你会收到每个冲突文件的三个版本：`base_main`（共同基线）、`dev_current`（已包含其他并行联调需求的 dev 代码）、`incoming_feature`（本次需融合的新需求代码）。\n"
-            "2. **必须同时完整保留 `dev_current` 中已有的并行需求改动 AND `incoming_feature` 的全部新需求改动**，严禁丢弃任何一方的功能、字段或校验。\n"
-            "3. 不能遗留任何 `<<<<<<<` / `=======` / `>>>>>>>` 冲突标记；保持代码语法完整并能通过全部单元测试。\n"
-            "4. 仅输出冲突文件列表的最终完整内容，严格返回 JSON：\n"
-            '{"summary": "一句话说明如何融合两端改动", "merged_files": [{"path": "form.js", "content": "完整合并后文件内容"}]}'
+            "1. 你会收到每个冲突文件的当前 dev 代码（`dev_current`，已包含其他并行联调需求）以及本次新需求相对 main 的精准变更 diff（`incoming_diff`）。\n"
+            "2. **必须完整保留 `dev_current` 中已有的全部并行需求功能 AND 合入 `incoming_diff` 中的全部新需求改动**，严禁丢弃任何一方的功能、字段、按钮或样式。\n"
+            "3. **优先使用局部精准替换 `patches`（极速省 Token）**：每条补丁的 `old` 必须是 `dev_current` 中**逐字完全一致、唯一出现**的原始片段，`new` 是融合后的片段；同一文件可写多条顺序补丁。仅当文件极短或改动过于分散时才用 `merged_files` 兜底。\n"
+            "4. 不能遗留任何 `<<<<<<<` / `=======` / `>>>>>>>` 冲突标记；严格返回合法 JSON：\n"
+            '{"summary": "一句话说明如何融合两端改动", "patches": [{"path": "index.html", "old": "dev原文唯一片段", "new": "融合后片段"}], "merged_files": []}'
         )
-        conflict_payload = [
-            {
+        conflict_payload = []
+        for p in still_conflicting:
+            base_lines = main_files.get(p, "").splitlines(keepends=True)
+            inc_lines = branch_files.get(p, "").splitlines(keepends=True)
+            udiff = "".join(_difflib.unified_diff(base_lines, inc_lines, fromfile=f"main/{p}", tofile=f"feature/{p}", n=3))
+            conflict_payload.append({
                 "path": p,
-                "base_main": main_files.get(p, ""),
                 "dev_current": dev_files.get(p, ""),
-                "incoming_feature": branch_files.get(p, ""),
-            }
-            for p in overlapping
-        ]
+                "incoming_diff": udiff[:6000] if udiff else branch_files.get(p, "")[:6000],
+            })
         usr_obj: dict[str, Any] = {
             "requirement_code": row["req_code"],
             "requirement_title": row["req_title"],
+            "auto_merged_files": auto_merged_files,
             "non_overlapping_applied": non_overlapping,
             "conflicting_files": conflict_payload,
         }
@@ -3194,9 +3224,9 @@ def ai_resolve_dev_conflict_cleanly(
             res = _call_llm_json(
                 sys_prompt_merge,
                 json.dumps(usr_obj, ensure_ascii=False),
-                timeout=90.0,
+                timeout=150.0,
                 stream=True,
-                reasoning_effort="none",
+                reasoning_effort="low",
             )
         except TimeoutError:
             err_msg = "AI 在 dev 侧三方融合超时（模型响应过慢），已中止写入 dev，源分支保持干净未动，请稍后重试"
@@ -3204,24 +3234,45 @@ def ai_resolve_dev_conflict_cleanly(
             raise RuntimeError(err_msg) from None
 
         cand_files = dict(working_files)
-        returned = res.get("merged_files") or []
         applied_paths: list[str] = []
-        for item in returned:
+        # Apply lightweight Search/Replace patches first
+        from .resident_policy import _apply_one_search_replace as _apply_sr
+        for patch in (res.get("patches") or []):
+            if not isinstance(patch, dict):
+                continue
+            fp = str(patch.get("path") or "").strip()
+            old_s = patch.get("old") if patch.get("old") is not None else patch.get("target")
+            new_s = patch.get("new") if patch.get("new") is not None else patch.get("replacement")
+            if fp in still_conflicting and isinstance(old_s, str) and old_s and isinstance(new_s, str):
+                if any(mk in new_s for mk in ("<<<<<<<", "=======", ">>>>>>>")):
+                    err_msg = f"AI 融合补丁中残留冲突标记：{fp}"
+                    _persist_dev_merge_error(err_msg)
+                    raise RuntimeError(err_msg)
+                try:
+                    cand_files[fp] = _apply_sr(cand_files.get(fp, ""), old_s, new_s, fp)
+                    if fp not in applied_paths:
+                        applied_paths.append(fp)
+                except EditMatchError as exc:
+                    last_test_err = f"三方融合局部补丁匹配失败 ({fp}): {exc}"
+        # Also support full-file fallback if returned
+        for item in (res.get("merged_files") or []):
             if not isinstance(item, dict):
                 continue
             fp = str(item.get("path") or "").strip()
             content = item.get("content")
-            if fp in overlapping and isinstance(content, str):
+            if fp in still_conflicting and isinstance(content, str):
                 if any(mk in content for mk in ("<<<<<<<", "=======", ">>>>>>>")):
                     err_msg = f"AI 融合结果中残留冲突标记：{fp}"
                     _persist_dev_merge_error(err_msg)
                     raise RuntimeError(err_msg)
                 cand_files[fp] = content
-                applied_paths.append(fp)
+                if fp not in applied_paths:
+                    applied_paths.append(fp)
 
-        if set(applied_paths) == set(overlapping):
+        if set(applied_paths) == set(still_conflicting):
             working_files = cand_files
-            merge_summary = str(res.get("summary") or f"AI 完成 {', '.join(overlapping)} 三方无污染融合")
+            auto_note = f"（Git 已自动无冲突融合 {', '.join(auto_merged_files)}）" if auto_merged_files else ""
+            merge_summary = str(res.get("summary") or f"AI 完成 {', '.join(still_conflicting)} 三方无污染融合") + auto_note
             ok, test_out = _run_isolated_tests(working_files, test_command)
             if ok:
                 merged_dev_files = working_files
@@ -3229,8 +3280,8 @@ def ai_resolve_dev_conflict_cleanly(
             else:
                 last_test_err = test_out
         else:
-            missing = sorted(set(overlapping) - set(applied_paths))
-            last_test_err = f"首轮融合缺少冲突文件的输出：{', '.join(missing)}"
+            missing = sorted(set(still_conflicting) - set(applied_paths))
+            last_test_err = (last_test_err + "\n" if last_test_err else "") + f"首轮融合缺少冲突文件的输出：{', '.join(missing)}"
 
     # Stage 2: If tests failed due to parallel-requirement assumptions (e.g. HTML/signature changes on dev),
     # use lightweight Search/Replace patches + line-window excerpts + reasoning_effort="none" for sub-15s repair!

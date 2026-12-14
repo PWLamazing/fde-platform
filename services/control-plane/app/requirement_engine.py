@@ -3516,7 +3516,8 @@ def ai_resolve_dev_conflict_cleanly(
         return joined[:max_len]
 
     if not passed:
-        for _fix_round in range(2):
+        from .resident_policy import _apply_one_search_replace as _apply_sr_fix
+        for _fix_round in range(3):
             compact_err = _compact_test_error(last_test_err)
             failing_tests = _extract_failing_test_files(last_test_err, working_files)
             editable_paths = sorted(set(overlapping) | set(failing_tests))
@@ -3578,7 +3579,7 @@ def ai_resolve_dev_conflict_cleanly(
                     json.dumps(fix_usr_obj, ensure_ascii=False),
                     timeout=90.0,
                     stream=True,
-                    reasoning_effort="none",
+                    reasoning_effort="low",
                 )
             except TimeoutError:
                 err_msg = "AI 在 dev 侧测试兼容修复阶段超时（模型响应过慢），已中止写入 dev，源分支保持干净未动，请稍后重试"
@@ -3598,23 +3599,25 @@ def ai_resolve_dev_conflict_cleanly(
             cand2 = dict(working_files)
             allowed_set = set(editable_paths)
             changed_in_fix: list[str] = []
-            # Support lightweight Search/Replace patches first
+            patch_errs: list[str] = []
+            # Support lightweight fuzzy-tolerant Search/Replace patches first
             for patch in (res2.get("patches") or []):
                 if not isinstance(patch, dict):
                     continue
                 fp = str(patch.get("path") or "").strip()
-                old_s = patch.get("old")
-                new_s = patch.get("new")
+                old_s = patch.get("old") if patch.get("old") is not None else patch.get("target")
+                new_s = patch.get("new") if patch.get("new") is not None else patch.get("replacement")
                 if fp in allowed_set and isinstance(old_s, str) and old_s and isinstance(new_s, str):
                     if any(mk in new_s for mk in ("<<<<<<<", "=======", ">>>>>>>")):
                         err_msg = f"AI 修复补丁中残留冲突标记：{fp}"
                         _persist_dev_merge_error(err_msg)
                         raise RuntimeError(err_msg)
-                    cur_txt = cand2.get(fp, "")
-                    if old_s in cur_txt:
-                        cand2[fp] = cur_txt.replace(old_s, new_s, 1)
+                    try:
+                        cand2[fp] = _apply_sr_fix(cand2.get(fp, ""), old_s, new_s, fp)
                         if fp not in changed_in_fix:
                             changed_in_fix.append(fp)
+                    except EditMatchError as exc:
+                        patch_errs.append(f"{fp}: {exc}")
             # Also accept full-file fallback if returned
             for item in (res2.get("merged_files") or []):
                 if not isinstance(item, dict):
@@ -3630,6 +3633,9 @@ def ai_resolve_dev_conflict_cleanly(
                     if fp not in changed_in_fix:
                         changed_in_fix.append(fp)
             if not changed_in_fix:
+                if patch_errs:
+                    last_test_err = f"{last_test_err}\n[上一轮局部补丁未命中，请核对原文后重试]: {'; '.join(patch_errs[:3])}"
+                    continue
                 break
             working_files = cand2
             for fp in changed_in_fix:
@@ -3650,7 +3656,7 @@ def ai_resolve_dev_conflict_cleanly(
             last_test_err = test_out2
 
     if not passed:
-        err_msg = f"AI 在 dev 侧三方融合后沙盒单测未通过，已中止写入 dev（源分支 {branch_name} 保持干净未动）：{last_test_err[:420]}"
+        err_msg = f"AI 在 dev 侧三方融合后沙盒单测未通过，已中止写入 dev（源分支 {branch_name} 保持干净未动）：{_compact_test_error(last_test_err, max_len=1400)}"
         _persist_dev_merge_error(err_msg)
         raise RuntimeError(err_msg)
 

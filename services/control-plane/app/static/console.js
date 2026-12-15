@@ -3741,25 +3741,109 @@ function renderRequirementDetail(detail) {
       <button id="btn-v2-dispatch-defects" type="button" class="btn btn-primary btn-sm">🤖 打包全部 ${esc(openDefectsCount)} 个 Bug 一次性修复</button>
     </div>` : '';
 
+  const sevLabelMap = { blocker: '阻塞', high: '高优', normal: '一般', low: '低优' };
   const defectsHtml = defects.length
     ? defects.map(d => {
-        const stCls = d.status === 'closed' ? 'pill-ok' : (d.status === 'resolved' ? 'pill-info' : (d.status === 'open' ? 'pill-warn' : 'pill-err'));
-        const stTxt = { open: '待打包修复', fixing: 'AI 修复中 / 待重部署复测', resolved: '已修复待复测', closed: '已关闭' }[d.status] || d.status;
-        const closeTip = d.status === 'fixing' ? 'AI 修复尚未完成重部署验收；仅在确认无需再修或已验证通过时关闭' : '确认该缺陷已解决并关闭';
+        const targetIds = Array.isArray(d.target_subtask_ids) ? d.target_subtask_ids.map(String) : [];
+        const targetSubs = targetIds.length
+          ? subs.filter(s => targetIds.includes(String(s.id)))
+          : [];
+        const targetLabels = targetSubs.map(s => s.project_label);
+        let stCls = 'pill-info';
+        let stTxt = d.status;
+        let stepIdx = 0; // 0: 待派发, 1: AI修复, 2: 初审合dev, 3: 部署测试, 4: QA复测, 5: 已关闭
+        let stepErr = false;
+        let jumpSub = null;
+
+        if (d.status === 'closed') {
+          stCls = 'pill-ok';
+          stTxt = '🟢 已验收关闭';
+          stepIdx = 5;
+        } else if (d.status === 'resolved') {
+          stCls = 'pill-ok';
+          stTxt = '✅ 已发测试环境 · 待 QA 复测';
+          stepIdx = 4;
+        } else if (d.status === 'open') {
+          stCls = 'pill-warn';
+          stTxt = '📦 待打包派发给 AI';
+          stepIdx = 0;
+        } else if (d.status === 'fixing') {
+          const triaging = String(d.triage_reason || '').includes('正在后台');
+          const anyWorking = targetSubs.some(s => ['ai_working', 'waiting_upstream'].includes(s.status));
+          const anyMerging = targetSubs.some(s => Boolean(s.dev_merge_running?.active));
+          const anyFailed = targetSubs.some(s => s.status === 'failed');
+          const reviewSub = targetSubs.find(s => ['owner_review', 'manual_takeover'].includes(s.status));
+          const allDevMerged = targetSubs.length > 0 && targetSubs.every(s => ['merged_to_dev', 'main_mr_open', 'merged_to_main'].includes(s.status));
+
+          if (triaging) {
+            stCls = 'pill-info';
+            stTxt = '⏳ AI 判责分派中';
+            stepIdx = 1;
+          } else if (anyWorking) {
+            stCls = 'pill-info';
+            stTxt = '🤖 AI 正在修复代码';
+            stepIdx = 1;
+          } else if (anyMerging) {
+            stCls = 'pill-info';
+            stTxt = '🔀 正在 dev 侧无污染融合';
+            stepIdx = 2;
+          } else if (anyFailed) {
+            stCls = 'pill-err';
+            stTxt = '❌ AI 修复异常 · 需介入重试';
+            stepIdx = 1;
+            stepErr = true;
+            jumpSub = targetSubs.find(s => s.status === 'failed') || targetSubs[0] || null;
+          } else if (reviewSub) {
+            stCls = 'pill-warn';
+            stTxt = '👀 AI 已改完 · 待初审合 dev';
+            stepIdx = 2;
+            jumpSub = reviewSub;
+          } else if (allDevMerged) {
+            stCls = 'pill-info';
+            stTxt = '🚀 已合入 dev · 待部署测试环境';
+            stepIdx = 3;
+          } else {
+            stCls = 'pill-warn';
+            stTxt = '🔄 修复处理中';
+            stepIdx = 1;
+          }
+        }
+
+        const miniSteps = [
+          { idx: 1, label: '1. AI 修复出码' },
+          { idx: 2, label: '2. 初审合 dev' },
+          { idx: 3, label: '3. 部署测试环境' },
+          { idx: 4, label: '4. QA 复测关闭' },
+        ];
+        const stepsStripHtml = d.status !== 'open' ? `
+          <div class="fde-bug-steps">
+            ${miniSteps.map((ms, i) => {
+              const cls = stepIdx > ms.idx ? 'done' : (stepIdx === ms.idx ? (stepErr ? 'err' : 'active') : '');
+              const icon = stepIdx > ms.idx ? '✓' : (stepIdx === ms.idx ? (stepErr ? '✕' : '●') : '○');
+              return `${i > 0 ? '<span class="fde-bug-arrow">→</span>' : ''}<span class="fde-bug-step ${cls}">${icon} ${ms.label}</span>`;
+            }).join('')}
+            ${targetLabels.length ? `<span style="margin-left:auto;color:var(--ink-muted);">归属：<strong>${esc(targetLabels.join('、'))}</strong></span>` : ''}
+          </div>` : '';
+
+        const sevZh = sevLabelMap[d.severity] || d.severity || '一般';
+        const closeTip = d.status === 'fixing' ? '修复尚未重新部署到测试环境；仅在确认无需再修或已验证通过时关闭' : '确认该缺陷已解决并关闭';
         return `<div class="v2-defect-item">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-            <div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               <span class="pill ${stCls} pill-nodot">${esc(stTxt)}</span>
-              <strong style="margin-left:6px;">${esc(d.title)}</strong>
-              <span class="card-sub" style="margin-left:6px;">[${esc(d.severity)}] by ${esc(d.reporter_name)}${d.created_at ? ` · <span class="mono">${esc(fmtBjTime(d.created_at))}</span>` : ''}</span>
+              <strong>${esc(d.title)}</strong>
+              <span class="pill pill-nodot">${esc(sevZh)}</span>
+              <span class="card-sub" style="margin:0;">by ${esc(d.reporter_name)}${d.created_at ? ` · <span class="mono">${esc(fmtBjTime(d.created_at))}</span>` : ''}</span>
             </div>
-            <div style="display:flex;gap:6px;">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${jumpSub && !state.isQa ? `<button type="button" class="btn btn-primary btn-sm btn-v2-jump-subtask" data-subtask-id="${esc(jumpSub.id)}">${stepErr ? '去处理异常' : '去初审合 dev'} ↗</button>` : ''}
               ${d.status !== 'closed' ? `<button type="button" class="btn btn-outline btn-sm btn-v2-close-defect" data-defect-id="${esc(d.id)}" title="${esc(closeTip)}">确认关闭</button>` : ''}
               <button type="button" class="btn btn-ghost btn-sm btn-v2-del-defect" data-defect-id="${esc(d.id)}" style="color:var(--ink-muted);">删除</button>
             </div>
           </div>
-          <div class="card-sub" style="margin-top:6px;">${esc(d.description)}</div>
-          ${d.triage_reason ? `<div class="card-sub" style="margin-top:4px;color:var(--lark-blue);">AI 自动判责归因：${esc(d.triage_reason)}</div>` : ''}
+          ${stepsStripHtml}
+          ${d.description && d.description.trim() !== d.title.trim() ? `<div class="card-sub" style="margin-top:6px;line-height:1.6;">${formatFriendlyInline(d.description)}</div>` : ''}
+          ${d.triage_reason ? `<div class="card-sub" style="margin-top:5px;color:var(--lark-blue);line-height:1.6;"><strong>AI 判责归因：</strong>${formatFriendlyInline(d.triage_reason)}</div>` : ''}
         </div>`;
       }).join('')
     : '<div class="card-sub">当前暂无测试 Bug 记录。</div>';
@@ -4466,6 +4550,16 @@ function renderRequirementDetail(detail) {
       } catch (err) { showToast(err.message, true); }
     });
   }
+  panel.querySelectorAll('.btn-v2-jump-subtask').forEach(btn => {
+    btn.onclick = () => {
+      const sid = btn.dataset.subtaskId;
+      if (!sid) return;
+      state.selectedSubtaskId = sid;
+      renderRequirementDetail(detail);
+      const subTabsEl = panel.querySelector('.v2-subtabs');
+      if (subTabsEl) subTabsEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    };
+  });
   panel.querySelectorAll('.btn-v2-close-defect').forEach(btn => {
     btn.onclick = () => withBtnLoading(btn, '处理中...', async () => {
       try {

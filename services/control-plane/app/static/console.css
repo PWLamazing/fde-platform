@@ -2435,6 +2435,40 @@ details.dev-drawer summary {
 .fde-code-modal-body.is-diff.no-wrap .diff-line {
   white-space: pre;
 }
+.fde-bug-steps {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: #f8fafc;
+  border: 1px solid #eef0f4;
+  font-size: 11.5px;
+}
+.fde-bug-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ink-muted);
+}
+.fde-bug-step.done {
+  color: #137333;
+  font-weight: 600;
+}
+.fde-bug-step.active {
+  color: var(--lark-blue);
+  font-weight: 700;
+}
+.fde-bug-step.err {
+  color: #cf1322;
+  font-weight: 700;
+}
+.fde-bug-arrow {
+  color: #c9cdd4;
+  font-size: 10px;
+}
 
 .fde-desc-box {
   margin-top: 6px;

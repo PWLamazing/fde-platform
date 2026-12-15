@@ -69,6 +69,170 @@ function showToast(msg, isError = false) {
   setTimeout(() => { if (el.isConnected) el.remove(); }, isError ? 8500 : 3800);
 }
 
+// ---------------- Centered Custom Confirm / Prompt Dialogs ----------------
+function openFdeDialog(opts = {}) {
+  return new Promise(resolve => {
+    const mode = opts.mode || 'confirm';
+    const tone = opts.tone || (opts.danger ? 'danger' : 'info');
+    const defaultIcon = tone === 'danger' ? '⚠️' : (tone === 'warn' ? '⚡' : (tone === 'success' ? '✅' : 'ℹ️'));
+    const icon = opts.icon || defaultIcon;
+    const title = opts.title || (mode === 'prompt' ? '请填写信息' : '请确认操作');
+    const subtitle = opts.subtitle || '';
+    const message = opts.message || '';
+    const note = opts.note || '';
+    const noteTone = opts.noteTone || (tone === 'danger' ? 'danger' : (tone === 'warn' ? 'warn' : 'safe'));
+    const confirmText = opts.confirmText || '确认';
+    const cancelText = opts.cancelText || '取消';
+
+    const prevFocus = document.activeElement;
+    const backdrop = document.createElement('div');
+    backdrop.className = 'fde-dialog-backdrop';
+    backdrop.setAttribute('role', 'dialog');
+    backdrop.setAttribute('aria-modal', 'true');
+
+    const card = document.createElement('div');
+    card.className = 'fde-dialog-card';
+    const confirmCls = tone === 'danger'
+      ? 'btn btn-primary fde-dialog-btn-danger'
+      : (tone === 'success' ? 'btn btn-primary fde-dialog-btn-success' : 'btn btn-primary');
+
+    const titleId = `fde-dlg-title-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    backdrop.setAttribute('aria-labelledby', titleId);
+
+    let inputHtml = '';
+    if (mode === 'prompt') {
+      const ph = esc(opts.placeholder || '');
+      const val = esc(opts.defaultValue ?? '');
+      if (opts.multiline) {
+        inputHtml = `<div class="fde-dialog-field">
+          <textarea class="fde-dialog-input" rows="3" placeholder="${ph}">${val}</textarea>
+          ${opts.hint ? `<div class="fde-dialog-hint">${renderSafeMarkdown(opts.hint)}</div>` : ''}
+          <div class="fde-dialog-err" hidden></div>
+        </div>`;
+      } else {
+        const itype = esc(opts.inputType || 'text');
+        inputHtml = `<div class="fde-dialog-field">
+          <input class="fde-dialog-input" type="${itype}" value="${val}" placeholder="${ph}" autocomplete="off">
+          ${opts.hint ? `<div class="fde-dialog-hint">${renderSafeMarkdown(opts.hint)}</div>` : ''}
+          <div class="fde-dialog-err" hidden></div>
+        </div>`;
+      }
+    }
+
+    card.innerHTML = `
+      <div class="fde-dialog-head">
+        <span class="fde-dialog-icon ${esc(tone)}" aria-hidden="true">${esc(icon)}</span>
+        <div class="fde-dialog-title-wrap">
+          <h3 class="fde-dialog-title" id="${titleId}">${esc(title)}</h3>
+          ${subtitle ? `<div class="fde-dialog-subtitle">${esc(subtitle)}</div>` : ''}
+        </div>
+        <button type="button" class="fde-dialog-close" aria-label="关闭">✕</button>
+      </div>
+      <div class="fde-dialog-body">
+        ${message ? `<div>${renderSafeMarkdown(message)}</div>` : ''}
+        ${note ? `<div class="fde-dialog-note ${esc(noteTone)}">${renderSafeMarkdown(note)}</div>` : ''}
+        ${inputHtml}
+      </div>
+      <div class="fde-dialog-foot">
+        <button type="button" class="btn btn-outline fde-dialog-cancel">${esc(cancelText)}</button>
+        <button type="button" class="fde-dialog-ok ${confirmCls}">${esc(confirmText)}</button>
+      </div>
+    `;
+    backdrop.appendChild(card);
+    document.body.appendChild(backdrop);
+
+    const closeBtn = card.querySelector('.fde-dialog-close');
+    const cancelBtn = card.querySelector('.fde-dialog-cancel');
+    const okBtn = card.querySelector('.fde-dialog-ok');
+    const inputEl = card.querySelector('.fde-dialog-input');
+    const errEl = card.querySelector('.fde-dialog-err');
+
+    let settled = false;
+    function finish(result) {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKeyDown, true);
+      backdrop.classList.add('closing');
+      window.setTimeout(() => {
+        if (backdrop.isConnected) backdrop.remove();
+        if (prevFocus && typeof prevFocus.focus === 'function' && prevFocus.isConnected) {
+          try { prevFocus.focus(); } catch (_) {}
+        }
+      }, 110);
+      resolve(result);
+    }
+
+    function submit() {
+      if (mode === 'prompt') {
+        const val = inputEl ? inputEl.value : '';
+        if (typeof opts.validate === 'function') {
+          const errMsg = opts.validate(val);
+          if (errMsg) {
+            if (errEl) { errEl.textContent = errMsg; errEl.hidden = false; }
+            if (inputEl) inputEl.focus();
+            return;
+          }
+        }
+        finish(val);
+      } else {
+        finish(true);
+      }
+    }
+
+    function cancel() {
+      finish(mode === 'prompt' ? null : false);
+    }
+
+    function onKeyDown(ev) {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        cancel();
+      } else if (ev.key === 'Enter') {
+        if (mode === 'prompt' && opts.multiline) {
+          if (ev.ctrlKey || ev.metaKey) {
+            ev.preventDefault();
+            submit();
+          }
+        } else if (document.activeElement !== cancelBtn && document.activeElement !== closeBtn) {
+          ev.preventDefault();
+          submit();
+        }
+      }
+    }
+
+    document.addEventListener('keydown', onKeyDown, true);
+    backdrop.addEventListener('click', ev => { if (ev.target === backdrop) cancel(); });
+    closeBtn.addEventListener('click', cancel);
+    cancelBtn.addEventListener('click', cancel);
+    okBtn.addEventListener('click', submit);
+    if (inputEl && errEl) {
+      inputEl.addEventListener('input', () => { errEl.hidden = true; });
+    }
+
+    window.requestAnimationFrame(() => {
+      if (inputEl) {
+        inputEl.focus();
+        if (!opts.multiline && inputEl.type !== 'password' && inputEl.value) {
+          try { inputEl.select(); } catch (_) {}
+        }
+      } else {
+        okBtn.focus();
+      }
+    });
+  });
+}
+
+function fdeConfirm(opts) {
+  if (typeof opts === 'string') return openFdeDialog({ mode: 'confirm', message: opts });
+  return openFdeDialog({ ...opts, mode: 'confirm' });
+}
+
+function fdePrompt(opts) {
+  if (typeof opts === 'string') return openFdeDialog({ mode: 'prompt', message: opts });
+  return openFdeDialog({ ...opts, mode: 'prompt' });
+}
+
 async function copyText(text, successMsg = '已复制到剪贴板') {
   try {
     await navigator.clipboard.writeText(text);
@@ -350,7 +514,16 @@ function startGitlabOAuthFlow() {
 
 $('btn-gitlab-identity').addEventListener('click', async () => {
   if (state.gitlabOAuth.connected && state.gitlabOAuth.user) {
-    if (!window.confirm(`当前已关联 GitLab 审核身份 @${state.gitlabOAuth.user.username}，确认解除关联吗？`)) return;
+    const ok = await fdeConfirm({
+      title: '解除 GitLab 审核身份关联',
+      icon: '🔗',
+      tone: 'warn',
+      message: `当前已关联 GitLab 审核身份 @${state.gitlabOAuth.user.username}，确认解除关联吗？`,
+      note: '解除后需要重新授权才能执行合并分支或终审操作。',
+      noteTone: 'warn',
+      confirmText: '确认解除',
+    });
+    if (!ok) return;
     try {
       await apiPost('/api/product/gitlab/oauth/logout', {});
       showToast('已解除 GitLab 审核身份关联');
@@ -1091,13 +1264,25 @@ async function selectProductTask(taskId) {
         }
         if (action === 'merge') {
           const mr = d.gitlab_mr || {};
-          if (!window.confirm(`确认以 @${state.gitlabOAuth.user?.username} 身份将 MR !${mr.iid} (${mr.source_branch} → ${mr.target_branch}) 合入目标分支吗？`)) {
-            return;
-          }
+          const ok = await fdeConfirm({
+            title: `确认合入 MR !${mr.iid}`,
+            icon: '🔀',
+            tone: 'info',
+            message: `将以 @${state.gitlabOAuth.user?.username} 身份把 \`${mr.source_branch}\` 合并至目标分支 \`${mr.target_branch}\`。`,
+            confirmText: '确认合入',
+          });
+          if (!ok) return;
         }
         if (action === 'close') {
           const mr = d.gitlab_mr || {};
-          if (!window.confirm(`确认驳回并关闭 MR !${mr.iid} 吗？`)) return;
+          const ok = await fdeConfirm({
+            title: `确认驳回并关闭 MR !${mr.iid}`,
+            icon: '⛔',
+            tone: 'danger',
+            message: `驳回并关闭 MR !${mr.iid} 后，本次评审将终止。`,
+            confirmText: '确认驳回并关闭',
+          });
+          if (!ok) return;
         }
         const allBtns = detailBox.querySelectorAll('[data-review-action]');
         allBtns.forEach(b => { b.disabled = true; });
@@ -1477,7 +1662,16 @@ function renderRegisteredProjectsGrid() {
       resetDevBtn.addEventListener('click', async ev => {
         ev.stopPropagation();
         const defBr = p.default_branch || cfg.default_branch || 'main';
-        if (!window.confirm(`确认将「${p.label}」的测试联调分支 dev 重置对齐为 ${defBr} 吗？\n\n这会清除 dev 上尚未合入 ${defBr} 的历史试验提交（不会影响各需求自己的干净功能分支）。`)) return;
+        const ok = await fdeConfirm({
+          title: `重置「${p.label}」的 dev 联调分支`,
+          icon: '🧹',
+          tone: 'danger',
+          message: `确认将测试联调分支 \`dev\` 重置对齐为 \`${defBr}\` 吗？`,
+          note: `这会清除 \`dev\` 上尚未合入 \`${defBr}\` 的历史试验提交，不会影响各需求自己的干净功能分支。`,
+          noteTone: 'warn',
+          confirmText: '确认重置 dev',
+        });
+        if (!ok) return;
         resetDevBtn.disabled = true;
         resetDevBtn.textContent = '重置中...';
         try {
@@ -1946,8 +2140,18 @@ function renderStandardsSkills() {
     btn.onclick = async () => {
       const sid = btn.dataset.skillDel;
       const target = (state.standardsSkills || []).find(x => x.id === sid);
-      const tip = target?.builtin ? `确认将内置 Skill「${target.name}」恢复为平台默认内容吗？` : `确认删除自定义 Skill「${target?.name || sid}」吗？`;
-      if (!window.confirm(tip)) return;
+      const ok = await fdeConfirm({
+        title: target?.builtin ? '恢复内置 Skill 默认内容' : '删除自定义 Skill',
+        icon: target?.builtin ? '↩️' : '🗑️',
+        tone: target?.builtin ? 'warn' : 'danger',
+        message: target?.builtin
+          ? `确认将内置 Skill「**${target.name}**」恢复为平台默认内容吗？`
+          : `确认删除自定义 Skill「**${target?.name || sid}**」吗？`,
+        note: target?.builtin ? '当前对该内置 Skill 的自定义修改将被还原。' : '删除后该 Skill 将不再被 AI 编码任务引用。',
+        noteTone: target?.builtin ? 'warn' : 'danger',
+        confirmText: target?.builtin ? '恢复默认' : '确认删除',
+      });
+      if (!ok) return;
       try {
         const res = await apiDelete(`/api/product/skills/${encodeURIComponent(sid)}`);
         showToast(res.message || '操作已完成');
@@ -4195,8 +4399,17 @@ function renderRequirementDetail(detail) {
     });
   }
   if ($('btn-v2-verify-remediate')) {
-    $('btn-v2-verify-remediate').onclick = () => {
-      if (!window.confirm('确认将本次 Phase B 集成验证捕获的运行态失败证据自动回传给 AI 进行修复吗？')) return;
+    $('btn-v2-verify-remediate').onclick = async () => {
+      const ok = await fdeConfirm({
+        title: '回传验证失败证据并启动 AI 修复',
+        icon: '🩺',
+        tone: 'info',
+        message: '确认将本次 Phase B 集成验证捕获的运行态失败证据自动回传给 AI 进行修复吗？',
+        note: 'AI 将基于失败日志与断言上下文自动定位问题并在隔离沙盒复测。',
+        noteTone: 'safe',
+        confirmText: '回传并修复',
+      });
+      if (!ok) return;
       withBtnLoading($('btn-v2-verify-remediate'), '⏳ 正在回传证据并启动 AI...', async () => {
         try {
           const res = await apiPost(`/api/product/requirements/${req.id}/verify/remediate`, {});
@@ -4212,8 +4425,18 @@ function renderRequirementDetail(detail) {
     $('btn-v2-refresh-one').onclick = () => withBtnLoading($('btn-v2-refresh-one'), '刷新中...', () => selectRequirement(req.id, true));
   }
   if ($('btn-v2-cancel-req')) {
-    $('btn-v2-cancel-req').onclick = () => {
-      const reason = window.prompt(`确认取消并作废需求 ${req.code} 吗？\n\n进行中的 AI 规划/编码将立即中止，未合入的 GitLab MR 也会自动关闭。\n（可选填写取消原因，点取消按钮放弃操作）`, '需求调整或暂缓');
+    $('btn-v2-cancel-req').onclick = async () => {
+      const reason = await fdePrompt({
+        title: `取消并作废需求 ${req.code}`,
+        icon: '🛑',
+        tone: 'danger',
+        message: `确认取消并作废需求 \`${req.code}\` 吗？`,
+        note: '进行中的 AI 规划与编码将立即中止，未合入的 GitLab MR 也会自动关闭。',
+        noteTone: 'danger',
+        defaultValue: '需求调整或暂缓',
+        placeholder: '可选填写取消原因',
+        confirmText: '确认取消需求',
+      });
       if (reason === null) return;
       withBtnLoading($('btn-v2-cancel-req'), '⏳ 正在取消...', async () => {
         try {
@@ -4227,8 +4450,18 @@ function renderRequirementDetail(detail) {
     };
   }
   if ($('btn-v2-pause-ai') && activeSub) {
-    $('btn-v2-pause-ai').onclick = () => {
-      if (!window.confirm(`确认中途暂停 ${activeSub.project_label} 当前正在运行的 AI 编码并切换为人工接管吗？\n\n进行中的本轮 AI 补丁将被中止，不会推送到 GitLab。`)) return;
+    $('btn-v2-pause-ai').onclick = async () => {
+      const ok = await fdeConfirm({
+        title: '暂停 AI 并切换为人工接管',
+        subtitle: activeSub.project_label || '',
+        icon: '⏸️',
+        tone: 'warn',
+        message: `确认中途暂停「**${activeSub.project_label}**」当前正在运行的 AI 编码并切换为人工接管吗？`,
+        note: '进行中的本轮 AI 补丁将被中止，不会推送到 GitLab。',
+        noteTone: 'warn',
+        confirmText: '暂停并接管',
+      });
+      if (!ok) return;
       withBtnLoading($('btn-v2-pause-ai'), '⏳ 正在暂停 AI...', async () => {
         try {
           const res = await apiPost(`/api/product/requirements/${req.id}/subtasks/${activeSub.id}/takeover`, { comment: '中途暂停 AI 并接管' });
@@ -4313,8 +4546,23 @@ function renderRequirementDetail(detail) {
     if ($('btn-v2-sync-drift')) $('btn-v2-sync-drift').onclick = () => doSyncHuman($('btn-v2-sync-drift'));
 
     if ($('btn-v2-handback-ai')) {
-      $('btn-v2-handback-ai').onclick = () => {
-        const tip = getComment() || window.prompt('输入希望 AI 基于您当前提交继续修改的说明（可留空）：', '') || '';
+      $('btn-v2-handback-ai').onclick = async () => {
+        let tip = getComment();
+        if (!tip) {
+          const input = await fdePrompt({
+            title: '交回 AI 继续开发',
+            subtitle: activeSub.project_label || '',
+            icon: '🤖',
+            tone: 'info',
+            message: '可补充希望 AI 基于您当前人工提交继续修改的说明（留空则直接交回）：',
+            placeholder: '例如：已调整表单结构，请补充对应单测与校验逻辑',
+            multiline: true,
+            hint: '按 Ctrl+Enter 可快速提交，点击取消将放弃交回。',
+            confirmText: '确认交回 AI',
+          });
+          if (input === null) return;
+          tip = String(input || '').trim();
+        }
         withBtnLoading($('btn-v2-handback-ai'), '⏳ 正在交回 AI...', async () => {
           try {
             const res = await apiPost(`${subPrefix}/handback-ai`, { comment: tip });
@@ -4378,8 +4626,18 @@ function renderRequirementDetail(detail) {
         }, 1000);
         if (btn) btn.textContent = `⏳ AI 正在 dev 侧融合并跑单测（${sec}s）...`;
       } else {
-        $('btn-v2-resolve-dev-conflict').onclick = () => {
-          if (!window.confirm(`确认让 AI 仅在 dev 分支侧执行无污染三方融合并运行隔离沙盒单测吗？\n\n源分支 ${activeSub.branch_name} 将保持 100% 干净不动。`)) return;
+        $('btn-v2-resolve-dev-conflict').onclick = async () => {
+          const ok = await fdeConfirm({
+            title: 'AI 在 dev 侧执行无污染三方融合',
+            subtitle: activeSub.project_label || '',
+            icon: '🧬',
+            tone: 'info',
+            message: '确认让 AI 仅在共享联调分支 `dev` 侧执行三方融合，并自动运行隔离沙盒全量单测吗？',
+            note: `🛡️ 源功能分支 \`${activeSub.branch_name}\` 将保持 100% 干净不动，单测全部通过后才会写入 \`dev\`。`,
+            noteTone: 'safe',
+            confirmText: '开始无污染融合',
+          });
+          if (!ok) return;
           const btn = $('btn-v2-resolve-dev-conflict');
           withBtnLoading(btn, '⏳ 正在启动后台融合...', async () => {
             try {
@@ -4413,8 +4671,20 @@ function renderRequirementDetail(detail) {
       };
     }
     if ($('btn-v2-main-merge')) {
-      $('btn-v2-main-merge').onclick = () => {
-        if (!window.confirm(`确认以您的 Maintainer 身份将干净分支 ${activeSub.branch_name} 终审合并至 main 吗？`)) return;
+      $('btn-v2-main-merge').onclick = async () => {
+        const ok = await fdeConfirm({
+          title: '终审合并干净分支至 main',
+          subtitle: activeSub.project_label || '',
+          icon: '🚀',
+          tone: 'success',
+          message: `确认以 Maintainer 身份将干净功能分支 \`${activeSub.branch_name}\` 终审合并至 \`main\` 主干吗？`,
+          note: Boolean($('chk-v2-prod-jenkins')?.checked)
+            ? '已勾选自动触发正式环境构建，合入 `main` 后将触发对应发布任务。'
+            : '合并完成后可在上方「正式环境发布」按钮统一发布生产。',
+          noteTone: 'safe',
+          confirmText: '确认合入 main',
+        });
+        if (!ok) return;
         withBtnLoading($('btn-v2-main-merge'), '⏳ 正在终审合入 main...', async () => {
           try {
             const res = await apiPost(`${subPrefix}/maintainer-merge-main`, {
@@ -4478,8 +4748,17 @@ function renderRequirementDetail(detail) {
     });
   }
   if ($('btn-v2-deploy-prod')) {
-    $('btn-v2-deploy-prod').onclick = () => {
-      if (!window.confirm(`确认将 ${req.code} 已合入 main 主干的代码发布到正式环境吗？`)) return;
+    $('btn-v2-deploy-prod').onclick = async () => {
+      const ok = await fdeConfirm({
+        title: `发布 ${req.code} 至正式环境`,
+        icon: '🌐',
+        tone: 'warn',
+        message: `确认将需求 \`${req.code}\` 已合入 \`main\` 主干的代码触发正式环境部署吗？`,
+        note: '请确认相关仓库均已完成主干合入并核对发布窗口。',
+        noteTone: 'warn',
+        confirmText: '确认发布正式环境',
+      });
+      if (!ok) return;
       withBtnLoading($('btn-v2-deploy-prod'), '⏳ 正在触发正式环境发布...', async () => {
         try {
           const res = await apiPost(`/api/product/requirements/${req.id}/deploy-prod`, { note: '通过 FDE 需求协同看板发布正式环境' });
@@ -4491,8 +4770,19 @@ function renderRequirementDetail(detail) {
     };
   }
   if ($('btn-v2-qa-pass')) {
-    $('btn-v2-qa-pass').onclick = () => {
-      const note = window.prompt('填写整平台验收签收备注（可选）：', '整平台测试通过，申请生成干净分支合入 main 的正式发布 MR');
+    $('btn-v2-qa-pass').onclick = async () => {
+      const note = await fdePrompt({
+        title: '整平台 QA 验收签收通过',
+        subtitle: req.code || '',
+        icon: '✅',
+        tone: 'success',
+        message: '验收签收通过后，系统将为各子仓干净功能分支自动创建合入 `main` 的正式发布 MR。',
+        defaultValue: '整平台测试通过，申请生成干净分支合入 main 的正式发布 MR',
+        placeholder: '填写整平台验收签收备注（可选）',
+        multiline: true,
+        hint: '按 Ctrl+Enter 可快速提交。',
+        confirmText: '确认签收并生成 MR',
+      });
       if (note === null) return;
       withBtnLoading($('btn-v2-qa-pass'), '⏳ 正在生成 main 发布 MR...', async () => {
         try {
@@ -4570,8 +4860,15 @@ function renderRequirementDetail(detail) {
     });
   });
   panel.querySelectorAll('.btn-v2-del-defect').forEach(btn => {
-    btn.onclick = () => {
-      if (!window.confirm('确认删除这条测试 Bug 记录吗？')) return;
+    btn.onclick = async () => {
+      const ok = await fdeConfirm({
+        title: '删除测试 Bug 记录',
+        icon: '🗑️',
+        tone: 'danger',
+        message: '确认删除这条测试 Bug 记录吗？删除后无法恢复。',
+        confirmText: '确认删除',
+      });
+      if (!ok) return;
       withBtnLoading(btn, '删除中...', async () => {
         try {
           const res = await apiPost(`/api/product/requirements/${req.id}/defects/${btn.dataset.defectId}/delete`, {});
@@ -4727,12 +5024,19 @@ async function loadQaUsers() {
         </div>
       `;
       row.querySelector('.btn-qa-groups').onclick = async () => {
-        const hint = (state.appGroups || []).map(g => `${g.code}(${g.id})`).join(', ');
+        const hint = (state.appGroups || []).map(g => `\`${g.code}\` (${g.id})`).join('、');
         const curCodes = gids.map(id => gMap[id]?.code || String(id)).join(',');
-        const input = window.prompt(
-          `为 ${u.display_name} (${u.username}) 分配负责的业务项目代号或 ID（逗号分隔；留空表示全局可见）：\n可选项目：${hint || '暂无'}`,
-          curCodes
-        );
+        const input = await fdePrompt({
+          title: `为 ${u.display_name} 分配负责项目`,
+          subtitle: `@${u.username}`,
+          icon: '🗂️',
+          tone: 'info',
+          message: '请输入负责的业务项目代号或 ID（多个用逗号分隔；留空表示全局可见）：',
+          defaultValue: curCodes,
+          placeholder: '例如：FDE, JTB',
+          hint: `可选项目：${hint || '暂无'}`,
+          confirmText: '保存分配',
+        });
         if (input === null) return;
         const tokens = input.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
         const nextIds = [];
@@ -4754,7 +5058,16 @@ async function loadQaUsers() {
         } catch (err) { showToast(err.message, true); }
       };
       row.querySelector('.btn-qa-reset-pw').onclick = async () => {
-        const pw = window.prompt(`为 ${u.username} 设置新密码（至少 6 位）：`);
+        const pw = await fdePrompt({
+          title: `重置账号 ${u.username} 密码`,
+          icon: '🔑',
+          tone: 'warn',
+          message: `请为账号 \`${u.username}\` 设置新的登录密码：`,
+          inputType: 'password',
+          placeholder: '输入新密码（至少 6 位）',
+          validate: v => (!v || v.length < 6 ? '新密码长度至少为 6 位' : ''),
+          confirmText: '确认重置密码',
+        });
         if (!pw) return;
         try {
           await apiPut(`/api/product/users/${u.id}`, { password: pw });
@@ -4854,7 +5167,17 @@ function renderAppGroupsGrid() {
     `;
     card.querySelector('.btn-edit-app-group').onclick = () => openAppGroupModal(g);
     card.querySelector('.btn-del-app-group').onclick = async () => {
-      if (!window.confirm(`确认删除业务项目「${g.name} (${g.code})」吗？\n\n不会删除底层的 GitLab 仓库与历史需求单。`)) return;
+      const ok = await fdeConfirm({
+        title: `删除业务项目「${g.name}」`,
+        subtitle: g.code || '',
+        icon: '🗑️',
+        tone: 'danger',
+        message: `确认删除业务项目「**${g.name}** (\`${g.code}\`)」吗？`,
+        note: '仅移除业务项目分组配置，不会删除底层的 GitLab 仓库与历史需求单。',
+        noteTone: 'warn',
+        confirmText: '确认删除',
+      });
+      if (!ok) return;
       try {
         const res = await apiDelete(`/api/product/app-groups/${g.id}`);
         showToast(res.message || '已删除业务项目');
@@ -4970,7 +5293,16 @@ function renderPersonDirectory() {
   wrap.querySelectorAll('.btn-del-person').forEach(btn => {
     btn.onclick = async () => {
       const uid = Number(btn.dataset.uid);
-      if (!window.confirm(`确认从全局人员名录移除 UID ${uid} 吗？`)) return;
+      const hit = state.personDirMap[uid];
+      const who = hit ? `**${hit.display_name || hit.gitlab_username}** (\`@${hit.gitlab_username}\` · UID ${uid})` : `UID ${uid}`;
+      const ok = await fdeConfirm({
+        title: '移除全局人员映射',
+        icon: '👤',
+        tone: 'danger',
+        message: `确认从全局人员名录移除 ${who} 吗？`,
+        confirmText: '确认移除',
+      });
+      if (!ok) return;
       try {
         await apiDelete(`/api/product/person-directory/${uid}`);
         showToast('已从人员名录移除');

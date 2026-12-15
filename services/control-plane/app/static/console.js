@@ -248,6 +248,53 @@ async function copyText(text, successMsg = '已复制到剪贴板') {
   }
 }
 
+const _API_FIELD_LABELS = {
+  username: '登录账号',
+  display_name: '显示姓名',
+  password: '密码',
+  current_password: '当前密码',
+  new_password: '新密码',
+  role: '账号角色',
+  feishu_open_id: '飞书 Open ID',
+  app_group_ids: '负责业务项目',
+  code: '项目代号',
+  name: '名称',
+  title: '标题',
+  description: '详细说明',
+  reason: '原因',
+  comment: '备注',
+  chat_id: '飞书群 ID',
+  bot_open_id: '机器人 Open ID',
+};
+
+function formatApiError(detail, fallback = '请求失败') {
+  if (!detail) return fallback;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    const msgs = detail.map(item => {
+      if (typeof item === 'string') return item;
+      if (!item || typeof item !== 'object') return String(item);
+      const loc = Array.isArray(item.loc) ? item.loc.filter(x => x !== 'body' && x !== 'query') : [];
+      const rawField = loc.length ? String(loc[loc.length - 1]) : '';
+      const fieldLabel = _API_FIELD_LABELS[rawField] || rawField;
+      let msg = String(item.msg || '格式不正确');
+      const mMin = msg.match(/at least (\d+) character/i);
+      const mMax = msg.match(/at most (\d+) character/i);
+      if (mMin) msg = `长度至少需要 ${mMin[1]} 位`;
+      else if (mMax) msg = `长度不能超过 ${mMax[1]} 位`;
+      else if (/field required/i.test(msg)) msg = '不能为空';
+      else if (/should match pattern/i.test(msg)) msg = '格式不符合要求';
+      else if (/extra inputs are not permitted/i.test(msg)) msg = '包含不支持的字段';
+      return fieldLabel ? `「${fieldLabel}」${msg}` : msg;
+    }).filter(Boolean);
+    return msgs.length ? msgs.join('；') : fallback;
+  }
+  if (typeof detail === 'object') {
+    return detail.message || detail.error || JSON.stringify(detail);
+  }
+  return String(detail);
+}
+
 async function apiGet(path) {
   const r = await fetch(path, { credentials: 'same-origin' });
   if (r.status === 401) {
@@ -255,7 +302,7 @@ async function apiGet(path) {
     throw new Error('会话已过期，请重新登录');
   }
   const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.detail || '请求失败');
+  if (!r.ok) throw new Error(formatApiError(d.detail, '请求失败'));
   return d;
 }
 
@@ -271,7 +318,7 @@ async function apiPost(path, body) {
     throw new Error('会话已过期，请重新登录');
   }
   const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.detail || '操作失败');
+  if (!r.ok) throw new Error(formatApiError(d.detail, '操作失败'));
   return d;
 }
 
@@ -287,7 +334,7 @@ async function apiPut(path, body) {
     throw new Error('会话已过期，请重新登录');
   }
   const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.detail || '保存失败');
+  if (!r.ok) throw new Error(formatApiError(d.detail, '保存失败'));
   return d;
 }
 
@@ -298,7 +345,7 @@ async function apiDelete(path) {
     throw new Error('会话已过期，请重新登录');
   }
   const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.detail || '删除失败');
+  if (!r.ok) throw new Error(formatApiError(d.detail, '删除失败'));
   return d;
 }
 

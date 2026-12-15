@@ -10,7 +10,7 @@ from typing import Any
 from . import product_runtime
 
 PBKDF2_ITERATIONS = 200_000
-USERNAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_.-]{2,47}$")
+USERNAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_.-]{1,47}$")
 
 
 def hash_password(password: str) -> str:
@@ -138,7 +138,7 @@ def create_console_user(
 
     uname = str(username or "").strip()
     if uname.lower() == "admin" or not USERNAME_RE.fullmatch(uname):
-        raise ValueError("账号名须为 3-48 位字母/数字/下划线/点/短横线，且以字母开头、不可为 admin")
+        raise ValueError("账号名须为 2-48 位字母/数字/下划线/点/短横线，且以字母开头、不可为 admin")
     if role not in ("qa", "pm", "operator"):
         raise ValueError("独立账号角色仅支持 qa / pm / operator")
     dname = str(display_name or uname).strip()[:120]

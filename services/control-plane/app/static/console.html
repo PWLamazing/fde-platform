@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Feishu-Driven Engineering · 全网页化产品总控台</title>
-  <link rel="stylesheet" href="/static/console.css?v=20261215k">
-  <script src="/static/console.js?v=20261215k" defer></script>
+  <link rel="stylesheet" href="/static/console.css?v=20261215l">
+  <script src="/static/console.js?v=20261215l" defer></script>
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -1043,8 +1043,8 @@
                 <form id="form-create-qa-user" class="form-section">
                   <h4 class="form-section-title">新增独立 QA 测试账号</h4>
                   <div class="form-row-2">
-                    <label class="field-label">登录账号
-                      <input type="text" name="username" required pattern="^[a-zA-Z][a-zA-Z0-9_.-]{2,47}$" placeholder="例如 qa_tester">
+                    <label class="field-label">登录账号（2-48 位，字母开头）
+                      <input type="text" name="username" required minlength="2" maxlength="48" pattern="^[a-zA-Z][a-zA-Z0-9_.-]{1,47}$" title="2-48 位字母、数字、下划线、点或短横线，且以字母开头" placeholder="例如 qa 或 qa_tester">
                     </label>
                     <label class="field-label">显示姓名
                       <input type="text" name="display_name" required placeholder="例如 测试-王芳">

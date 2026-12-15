@@ -2762,6 +2762,59 @@ function splitSpecToPoints(rawSpec) {
   return merged.length ? merged : [txt];
 }
 
+function stripNestedParens(text) {
+  let s = String(text || '');
+  for (let i = 0; i < 6; i += 1) {
+    const next = s.replace(/（[^（）]*）/g, '').replace(/\([^()]*\)/g, '');
+    if (next === s) break;
+    s = next;
+  }
+  return s.replace(/\s*·\s*/g, ' · ').replace(/\s{2,}/g, ' ').trim();
+}
+
+function renderFriendlyFeedback(rawText) {
+  let txt = String(rawText || '').trim();
+  if (!txt) return '';
+  // Replace leaked internal prompt jargon with plain Chinese
+  txt = txt
+    .replace(/\bpeer_repos_implemented_snapshot\b/g, '上游已落地的后端真实代码快照')
+    .replace(/\bapi_contract\b/g, '锁定接口契约')
+    .replace(/\[blocker\]/gi, '【阻塞】')
+    .replace(/\[high\]/gi, '【高优】')
+    .replace(/\[normal\]/gi, '【一般】')
+    .replace(/\[low\]/gi, '【低优】');
+
+  // Split markdown headings & inline sections cleanly into structured lines
+  const normalized = txt
+    .replace(/\r\n/g, '\n')
+    .replace(/\s*#{1,6}\s+/g, '\n▸ ')
+    .replace(/\s*(现象与复现|归因说明|修改建议|复现步骤|期望结果)[：:]\s*/g, '\n$1：')
+    .replace(/\*\*([^*]+)\*\*/g, '$1');
+
+  const lines = normalized.split('\n').map(l => l.trim()).filter(Boolean);
+  if (!lines.length) return '';
+
+  const renderLine = l => {
+    if (l.startsWith('▸ ')) {
+      return `<div style="font-weight:600;color:var(--ink-primary);margin-top:3px;">${formatFriendlyInline(l.slice(2))}</div>`;
+    }
+    const mKey = l.match(/^(现象与复现|归因说明|修改建议|复现步骤|期望结果)：([\s\S]*)$/);
+    if (mKey) {
+      return `<div style="margin-top:2px;"><span style="color:var(--ink-muted);font-weight:600;">${esc(mKey[1])}：</span>${formatFriendlyInline(mKey[2])}</div>`;
+    }
+    return `<div>${formatFriendlyInline(l)}</div>`;
+  };
+
+  const headLines = lines.slice(0, 2);
+  const moreLines = lines.slice(2);
+  const headHtml = headLines.map(renderLine).join('');
+  const extraHtml = moreLines.length ? moreLines.map(renderLine).join('') : '';
+  return `<div class="card-sub" style="margin:3px 0 0;line-height:1.6;">
+    <strong style="color:var(--ink-secondary);">本轮意见：</strong>
+    ${renderCollapsibleTail(headHtml, extraHtml, `展开完整本轮意见（其余 ${moreLines.length} 段）`, '收起本轮意见')}
+  </div>`;
+}
+
 function renderCollapsibleTail(headHtml, extraHtml, closedLabel, openLabel) {
   if (!extraHtml) return headHtml;
   return `
@@ -3369,9 +3422,7 @@ function renderRequirementDetail(detail) {
           const sandboxPill = parsed.isNetworklessSandbox
             ? '<span class="pill pill-info pill-nodot">🛡️ 无网容器沙盒</span>'
             : '';
-          const shortAsset = parsed.fr001Asset
-            ? parsed.fr001Asset.replace(/（[^）]*）/g, '').replace(/\([^)]*\)/g, '').replace(/\s{2,}/g, ' ').trim()
-            : '';
+          const shortAsset = parsed.fr001Asset ? stripNestedParens(parsed.fr001Asset) : '';
           const assetPill = parsed.fr001Asset
             ? `<span class="pill pill-nodot" title="${esc(parsed.fr001Asset)}">📦 ${esc(shortAsset || parsed.fr001Asset)}</span>`
             : '';
@@ -3388,7 +3439,7 @@ function renderRequirementDetail(detail) {
               </div>
             </div>
             ${(testPill || sandboxPill || assetPill) ? `<div class="fde-iter-pills">${testPill}${sandboxPill}${assetPill}</div>` : ''}
-            ${it.feedback_text ? `<div class="card-sub" style="margin:2px 0 0;line-height:1.55;"><strong>本轮意见：</strong>${esc(it.feedback_text.length > 140 ? it.feedback_text.slice(0, 140) + '…' : it.feedback_text)}</div>` : ''}
+            ${it.feedback_text ? renderFriendlyFeedback(it.feedback_text) : ''}
             ${failSummaryLine}
             ${it.sandbox_summary ? `<details class="fde-raw-details"><summary><span class="lbl-closed">▸ 查看原始沙盒终端输出 (${esc(String(it.head_sha || '').slice(0, 8))})</span><span class="lbl-open">▾ 收起原始沙盒终端输出</span></summary><pre class="code-box" style="margin-top:6px;max-height:180px;overflow:auto;font-size:11.5px;">${esc(it.sandbox_summary)}</pre></details>` : ''}
           </div>`;

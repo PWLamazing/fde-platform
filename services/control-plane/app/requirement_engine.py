@@ -407,22 +407,70 @@ def _gitlab_raw_file(gpid: int, file_path: str, ref: str, *, token: str | None =
         return None
 
 
+_SKIP_REPO_DIRS = (
+    "node_modules/",
+    ".git/",
+    "dist/",
+    "build/",
+    "__pycache__/",
+    ".venv/",
+    "venv/",
+    ".next/",
+    "coverage/",
+    ".pytest_cache/",
+)
+
+_SKIP_BINARY_EXTS = (
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp",
+    ".woff", ".woff2", ".ttf", ".eot", ".otf",
+    ".pdf", ".zip", ".tar", ".gz", ".7z", ".rar",
+    ".mp4", ".mp3", ".wav", ".avi", ".mov",
+    ".exe", ".dll", ".so", ".dylib", ".pyc", ".pyo", ".class", ".jar",
+    ".db", ".sqlite", ".sqlite3", ".xlsx", ".xls", ".docx", ".pptx",
+)
+
+
+def _should_skip_repo_blob(fpath: str) -> bool:
+    norm = fpath.replace("\\", "/").lstrip("/")
+    low = norm.lower()
+    if any(low.startswith(d) or f"/{d}" in low for d in _SKIP_REPO_DIRS):
+        return True
+    if any(low.endswith(ext) for ext in _SKIP_BINARY_EXTS):
+        return True
+    return False
+
+
+def _gitlab_repo_tree(gpid: int, ref: str, *, token: str | None = None, max_pages: int = 20) -> list[dict[str, Any]]:
+    """Fetch full recursive repository tree across GitLab pagination (supporting >100-file repos)."""
+    enc_ref = urllib.parse.quote(ref, safe="")
+    items: list[dict[str, Any]] = []
+    for page in range(1, max_pages + 1):
+        status, chunk = _gitlab_api(
+            "GET",
+            f"/api/v4/projects/{gpid}/repository/tree?ref={enc_ref}&recursive=true&per_page=100&page={page}",
+            token=token,
+        )
+        if status != 200 or not isinstance(chunk, list):
+            break
+        items.extend(x for x in chunk if isinstance(x, dict))
+        if len(chunk) < 100:
+            break
+    return items
+
+
 def _gitlab_repo_files(gpid: int, ref: str, *, allowed_paths: list[str] | None = None, token: str | None = None) -> dict[str, str]:
-    """Fetch text files from GitLab repository at a specific ref/SHA."""
+    """Fetch text files from GitLab repository at a specific ref/SHA (paginated, skipping vendor/binary blobs)."""
     from .project_catalog import model_path_allowed
 
-    enc_ref = urllib.parse.quote(ref, safe="")
-    status, tree = _gitlab_api(
-        "GET", f"/api/v4/projects/{gpid}/repository/tree?ref={enc_ref}&recursive=true&per_page=100", token=token
-    )
-    if status != 200 or not isinstance(tree, list):
+    tree = _gitlab_repo_tree(gpid, ref, token=token)
+    if not tree:
         return {}
     files: dict[str, str] = {}
     for item in tree:
-        if not isinstance(item, dict) or item.get("type") != "blob":
+        if item.get("type") != "blob":
             continue
         fpath = str(item.get("path") or "")
-        if not fpath:
+        if not fpath or _should_skip_repo_blob(fpath):
             continue
         if allowed_paths and not model_path_allowed(fpath, allowed_paths):
             continue
@@ -2158,16 +2206,12 @@ def run_subtask_ai_round(
             # 2. Read ALL files from live_head_sha (preserving any previous AI or human commits!)
             all_files = _gitlab_repo_files(gpid, live_head_sha, allowed_paths=None, token=pub_token)
             editable_files = _gitlab_repo_files(gpid, live_head_sha, allowed_paths=allowed_paths, token=pub_token)
-            # Identify original baseline tests on main (those remain strictly immutable!)
-            st_mt, main_tree = _gitlab_api(
-                "GET",
-                f"/api/v4/projects/{gpid}/repository/tree?ref={urllib.parse.quote(base_main_sha, safe='')}&recursive=true&per_page=100",
-                token=pub_token,
-            )
+            # Identify original baseline tests on main (paginated, strictly immutable!)
+            main_tree = _gitlab_repo_tree(gpid, base_main_sha, token=pub_token)
             main_test_paths = {
                 str(it.get("path") or "")
-                for it in (main_tree if st_mt == 200 and isinstance(main_tree, list) else [])
-                if isinstance(it, dict) and str(it.get("path") or "").startswith("tests/")
+                for it in main_tree
+                if str(it.get("path") or "").startswith("tests/")
             }
             # Slim prompt: keep core source + base main tests; summarize branch auto-tests via AST skeleton!
             auto_test_paths = sorted(p for p in editable_files if p.startswith("tests/test_auto_"))
@@ -2359,17 +2403,18 @@ def run_subtask_ai_round(
                     )
                     continue
 
-                # Syntax guard on modified/created Python files before launching sandbox unittest
+                # Syntax, semantic duplicate-key (Python & JS/Vue), and AST test regression guard before sandbox unittest
                 syntax_errors: list[str] = []
                 for f_entry in mat_obj["files"]:
                     fp = f_entry["path"]
-                    if fp.endswith(".py"):
-                        try:
-                            ast.parse(f_entry["content"], filename=fp)
-                        except SyntaxError as syn_exc:
-                            syntax_errors.append(f"{fp}:{syn_exc.lineno}: SyntaxError: {syn_exc.msg}")
+                    new_content = f_entry["content"]
+                    sem_errs = _detect_semantic_merge_duplications(fp, new_content)
+                    if sem_errs:
+                        syntax_errors.extend(sem_errs)
+                    if fp.endswith(".py") and fp in all_files and (fp.startswith("tests/") or "/tests/" in fp or fp.rsplit("/", 1)[-1].startswith("test_")):
+                        syntax_errors.extend(_check_test_regression_guard(fp, all_files[fp], new_content))
                 if syntax_errors:
-                    last_edit_error = "局部补丁应用后触发 Python 语法错误，请修正补丁：\n" + "\n".join(syntax_errors)
+                    last_edit_error = "补丁校验未通过（语法/语义重复定义/测试守卫拦截），请修正补丁：\n" + "\n".join(syntax_errors)
                     _record_step_timing(
                         _req_id_str, step_key="subtask_llm_gen",
                         label=f"AI 编码与补丁生成（第 {attempt + 1} 次）",
@@ -3067,6 +3112,90 @@ _JS_TOP_FUNC_RE = re.compile(
 )
 
 
+def _check_test_regression_guard(path: str, before_text: str, after_text: str) -> list[str]:
+    """AST guard preventing AI from deleting tests, adding skips, or stripping assertions to fake green builds."""
+    if not path.lower().endswith(".py") or not before_text or not after_text or before_text == after_text:
+        return []
+    import ast as _ast
+
+    try:
+        t_before = _ast.parse(before_text, filename=path)
+        t_after = _ast.parse(after_text, filename=path)
+    except SyntaxError:
+        return []  # SyntaxError is already reported by _detect_semantic_merge_duplications
+
+    def _inspect(tree: _ast.AST) -> tuple[dict[str, int], int, int]:
+        tests: dict[str, int] = {}
+        skips = 0
+        total_asserts = 0
+
+        def _is_skip_dec(dec: _ast.AST) -> bool:
+            if isinstance(dec, _ast.Call):
+                dec = dec.func
+            if isinstance(dec, _ast.Name):
+                return dec.id.lower().startswith("skip")
+            if isinstance(dec, _ast.Attribute):
+                return dec.attr.lower().startswith("skip")
+            return False
+
+        def _count_asserts(fn_node: _ast.AST) -> tuple[int, int]:
+            a_cnt = 0
+            s_cnt = 0
+            for sub in _ast.walk(fn_node):
+                if isinstance(sub, _ast.Assert):
+                    a_cnt += 1
+                elif isinstance(sub, _ast.Call):
+                    fn = sub.func
+                    if isinstance(fn, _ast.Attribute):
+                        if fn.attr.startswith("assert"):
+                            # Reject trivial assertTrue(True) / assertEqual(1, 1) no-op cheating
+                            if fn.attr == "assertTrue" and len(sub.args) == 1 and isinstance(sub.args[0], _ast.Constant) and sub.args[0].value is True:
+                                continue
+                            a_cnt += 1
+                        elif fn.attr == "skipTest":
+                            s_cnt += 1
+            return a_cnt, s_cnt
+
+        for node in getattr(tree, "body", []):
+            if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                if any(_is_skip_dec(d) for d in node.decorator_list):
+                    skips += 1
+                ac, sc = _count_asserts(node)
+                tests[node.name] = ac
+                total_asserts += ac
+                skips += sc
+            elif isinstance(node, _ast.ClassDef):
+                if any(_is_skip_dec(d) for d in node.decorator_list):
+                    skips += 1
+                for sub in node.body:
+                    if isinstance(sub, (_ast.FunctionDef, _ast.AsyncFunctionDef)) and sub.name.startswith("test_"):
+                        if any(_is_skip_dec(d) for d in sub.decorator_list):
+                            skips += 1
+                        ac, sc = _count_asserts(sub)
+                        tests[f"{node.name}.{sub.name}"] = ac
+                        total_asserts += ac
+                        skips += sc
+        return tests, skips, total_asserts
+
+    b_tests, b_skips, b_asserts = _inspect(t_before)
+    a_tests, a_skips, a_asserts = _inspect(t_after)
+    if not b_tests:
+        return []
+    issues: list[str] = []
+    if a_skips > b_skips:
+        issues.append(f"{path} 严禁新增 skip / skipTest 跳过测试用例（原跳过 {b_skips} 处，现 {a_skips} 处）")
+    missing = sorted(set(b_tests) - set(a_tests))
+    if len(a_tests) < len(b_tests):
+        preview = ", ".join(missing[:4]) + (" 等" if len(missing) > 4 else "")
+        issues.append(f"{path} 严禁删除或减少测试用例（原 {len(b_tests)} 个，现 {len(a_tests)} 个；缺失：{preview}）")
+    emptied = [name for name, b_cnt in b_tests.items() if b_cnt > 0 and name in a_tests and a_tests[name] == 0]
+    if emptied:
+        issues.append(f"{path} 严禁清空测试用例内的断言：{', '.join(emptied[:4])}")
+    if b_asserts > 0 and a_asserts < b_asserts:
+        issues.append(f"{path} 严禁减少测试文件内的断言总数（原 {b_asserts} 条，现 {a_asserts} 条），允许兼容改写但不可删减校验")
+    return issues
+
+
 def _detect_semantic_merge_duplications(path: str, text: str) -> list[str]:
     """Catch silent semantic merge bugs that pass `git merge-file` and syntax checks.
 
@@ -3463,17 +3592,29 @@ def ai_resolve_dev_conflict_cleanly(
 
     working_files = dict(base_merged)
 
-    def _is_same_origin_added_test(path: str, dev_txt: str, br_txt: str) -> bool:
-        """Detect a requirement's own newly added test file being re-merged into dev (Round 2+ bugfix)."""
+    def _pick_same_origin_added_test(path: str, dev_txt: str, br_txt: str) -> str | None:
+        """For a newly added test file (not in main) present on both dev & branch from the same requirement:
+        - If branch added new test symbols not on dev, prefer branch latest (avoids 7KB full-file conflict).
+        - If dev already holds the exact same test symbols AND has parallel-compat adjustments (e.g. regex alternation
+          `(?:old|new)` or longer adapted assertions), preserve dev's already-adapted copy instead of overwriting it!
+        """
         if not _is_test_file_path(path) or path in main_files or not dev_txt or not br_txt:
-            return False
+            return None
         sym_pat = re.compile(r"(?:^|\n)\s*(?:class\s+([A-Za-z_]\w*)|def\s+(test_[A-Za-z0-9_]+)|(?:test|it|describe)\s*\(\s*['\"]([^'\"]+))")
         dev_syms = {m.group(1) or m.group(2) or m.group(3) for m in sym_pat.finditer(dev_txt)}
         br_syms = {m.group(1) or m.group(2) or m.group(3) for m in sym_pat.finditer(br_txt)}
         if not dev_syms or not br_syms:
-            return False
+            return None
         overlap_ratio = len(dev_syms & br_syms) / max(1, min(len(dev_syms), len(br_syms)))
-        return overlap_ratio >= 0.5
+        if overlap_ratio < 0.5:
+            return None
+        new_in_br = br_syms - dev_syms
+        if new_in_br:
+            return "branch"
+        if dev_syms >= br_syms and len(dev_txt) > len(br_txt):
+            # Branch did not add new test cases while dev is longer (typically prior Stage-2 compat adaptation).
+            return "dev"
+        return None
 
     # Fast-path: run deterministic `git merge-file` on each overlapping file first (~5ms per file)
     auto_merged_files: list[str] = []
@@ -3485,7 +3626,12 @@ def ai_resolve_dev_conflict_cleanly(
             for idx, p in enumerate(overlapping):
                 dev_txt = dev_files.get(p, "")
                 br_txt = branch_files.get(p, "")
-                if _is_same_origin_added_test(p, dev_txt, br_txt) and not _detect_semantic_merge_duplications(p, br_txt):
+                test_pick = _pick_same_origin_added_test(p, dev_txt, br_txt)
+                if test_pick == "dev" and not _detect_semantic_merge_duplications(p, dev_txt):
+                    working_files[p] = dev_txt
+                    auto_merged_files.append(p)
+                    continue
+                if test_pick == "branch" and not _detect_semantic_merge_duplications(p, br_txt):
                     working_files[p] = br_txt
                     auto_merged_files.append(p)
                     continue
@@ -3541,14 +3687,23 @@ def ai_resolve_dev_conflict_cleanly(
             '{"summary": "一句话说明如何融合两端改动", "patches": [{"path": "index.html", "old": "dev原文唯一片段", "new": "融合后片段"}], "merged_files": []}'
         )
         conflict_payload = []
+        max_diff_chars = 32000
         for p in still_conflicting:
             base_lines = main_files.get(p, "").splitlines(keepends=True)
             inc_lines = branch_files.get(p, "").splitlines(keepends=True)
             udiff = "".join(_difflib.unified_diff(base_lines, inc_lines, fromfile=f"main/{p}", tofile=f"feature/{p}", n=3))
+            raw_incoming = udiff if udiff else branch_files.get(p, "")
+            if len(raw_incoming) > max_diff_chars:
+                err_msg = (
+                    f"冲突文件 {p} 的改动 Diff 体积达 {len(raw_incoming)} 字符（超过安全融合上限 {max_diff_chars}），"
+                    "为防止截断丢失代码已中止自动融合，请拆分提交或由负责人手动处理"
+                )
+                _persist_dev_merge_error(err_msg)
+                raise RuntimeError(err_msg)
             item_payload: dict[str, Any] = {
                 "path": p,
                 "dev_current": dev_files.get(p, ""),
-                "incoming_diff": udiff[:6000] if udiff else branch_files.get(p, "")[:6000],
+                "incoming_diff": raw_incoming,
             }
             if p in semantic_warnings:
                 item_payload["semantic_merge_warnings"] = semantic_warnings[p]
@@ -3652,6 +3807,8 @@ def ai_resolve_dev_conflict_cleanly(
 
     if not passed:
         from .resident_policy import _apply_one_search_replace as _apply_sr_fix
+        pre_stage2_files = dict(working_files)
+        repair_attempt_history: list[dict[str, Any]] = []
         for _fix_round in range(3):
             compact_err = _compact_test_error(last_test_err)
             failing_tests = _extract_failing_test_files(last_test_err, working_files)
@@ -3689,11 +3846,15 @@ def ai_resolve_dev_conflict_cleanly(
                 "严格要求：\n"
                 "1. 你只能修改 `editable_files` 列表中的文件（冲突代码文件 + 报错的测试文件），严禁修改列表外的任何文件。\n"
                 "2. **必须同时保留 `dev` 上已有并行需求与本需求的全部功能、字段与校验**，严禁丢弃任何一方功能。\n"
-                "3. 若报错来自测试文件因并行需求（例如新增表单输入项、函数签名新增可选参数）导致的旧假设冲突：\n"
+                "3. **严禁来回翻转业务代码（禁止乒乓循环）**：\n"
+                "   - 若报错是因为 `dev` 上的并行需求已经把某段模板/实现重构为等价的新写法（例如将内联模板 `共 {{ table.row_count }} 行 · {{ table.column_count }} 列` 重构为计算属性 `{{ tableStatsText }}`），而基于旧 `main` 编写的源码正则测试仍在死匹配旧写法：\n"
+                "   - **必须保留 `dev` 上已重构的新写法**（绝不可回退 `index.html`/`app.js` 导致另一并行需求的测试挂掉！），而是仅在 `dev` 侧将报错的旧正则测试改为**同时兼容新旧两种等价写法**（例如使用正则分支 `(?:旧模板写法|新计算属性写法)` 并可附带验证新计算属性实现正确）；\n"
+                "   - 若 `previous_repair_attempts` 显示上一轮改动业务代码导致其他原本通过的测试报错，绝对禁止重复反向回退，必须改为让测试兼容双方等价实现。\n"
+                "4. 若报错来自测试文件因并行需求（例如新增表单输入项、函数签名新增可选参数）导致的旧假设冲突：\n"
                 "   - 允许在 `dev` 侧调整该测试的定位方式或兼容断言（如按 `name=\"name\"` 精准定位 `<input>` 而非取最后一个 `<input>`、兼容多参数签名）；\n"
-                "   - **严禁删除测试用例、严禁放宽或跳过核心业务断言**。\n"
-                "4. **必须使用局部精确替换格式 `patches`**（不要重写整个大文件！），每条补丁的 `old` 必须是目标文件中**逐字完全一致、唯一出现**的原始片段，`new` 是替换后的片段。\n"
-                "5. 严格返回合法 JSON（注意：代码中的双引号必须转义为 `\\\"`，换行符写为 `\\n`，禁止输出未转义引号或额外解释文字）：\n"
+                "   - **严禁删除测试用例、严禁新增 skip/skipTest、严禁减少断言总数或放宽核心业务校验**（系统会运行 AST 硬门禁自动拦截）。\n"
+                "5. **必须使用局部精确替换格式 `patches`**（不要重写整个大文件！），每条补丁的 `old` 必须是目标文件中**逐字完全一致、唯一出现**的原始片段，`new` 是替换后的片段。\n"
+                "6. 严格返回合法 JSON（注意：代码中的双引号必须转义为 `\\\"`，换行符写为 `\\n`，禁止输出未转义引号或额外解释文字）：\n"
                 '{"summary": "一句话说明修复内容", "patches": [{"path": "tests/xxx.py", "old": "原文片段", "new": "替换片段"}]}'
             )
             fix_usr_obj: dict[str, Any] = {
@@ -3706,6 +3867,7 @@ def ai_resolve_dev_conflict_cleanly(
                     for p in editable_paths
                 ],
                 "readonly_dev_context_files": dev_context_files,
+                "previous_repair_attempts": repair_attempt_history,
                 "sandbox_test_error": compact_err,
             }
             # Adaptive "fast first, deep fallback": Round 1 disables long thinking for 10-20s quick fix;
@@ -3776,14 +3938,25 @@ def ai_resolve_dev_conflict_cleanly(
                     last_test_err = f"{last_test_err}\n[上一轮局部补丁未命中，请核对原文后重试]: {'; '.join(patch_errs[:3])}"
                     continue
                 break
+            sem_post2 = _check_semantic_integrity(cand2, sorted(set(overlapping) | set(changed_in_fix)))
+            test_guard_errs: list[str] = []
+            for fp in changed_in_fix:
+                if _is_test_file_path(fp) and fp in pre_stage2_files:
+                    test_guard_errs.extend(_check_test_regression_guard(fp, pre_stage2_files[fp], cand2.get(fp, "")))
+            if sem_post2 or test_guard_errs:
+                guard_msg = "\n".join(sem_post2 + test_guard_errs)
+                repair_attempt_history.append({
+                    "round": _fix_round + 1,
+                    "summary": str(res2.get("summary") or ""),
+                    "changed_files": changed_in_fix,
+                    "rejected_by_guard": guard_msg[:600],
+                })
+                last_test_err = "修复补丁被安全门禁拦截（未写入候选版本，请按要求修正）：\n" + guard_msg
+                continue
             working_files = cand2
             for fp in changed_in_fix:
                 if fp in failing_tests and fp not in adapted_test_files:
                     adapted_test_files.append(fp)
-            sem_post2 = _check_semantic_integrity(working_files, sorted(set(overlapping) | set(changed_in_fix)))
-            if sem_post2:
-                last_test_err = "语义合并检查未通过（存在重复代码块/键或语法错误，必须合并去重）：\n" + "\n".join(sem_post2)
-                continue
             ok2, test_out2 = _run_isolated_tests(working_files, test_command)
             if ok2:
                 merged_dev_files = working_files
@@ -3792,6 +3965,13 @@ def ai_resolve_dev_conflict_cleanly(
                     merge_summary = f"{merge_summary}；{fix_sum}" if merge_summary else fix_sum
                 passed = True
                 break
+            repair_attempt_history.append({
+                "round": _fix_round + 1,
+                "summary": str(res2.get("summary") or ""),
+                "changed_files": changed_in_fix,
+                "failed_tests_after": _extract_failing_test_files(test_out2, working_files),
+                "error_excerpt": _compact_test_error(test_out2, max_len=900),
+            })
             last_test_err = test_out2
 
     if not passed:

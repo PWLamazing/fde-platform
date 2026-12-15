@@ -1574,23 +1574,24 @@ details.dev-drawer summary {
   justify-content: center;
   margin-top: 2px;
 }
-.fde-more-details {
+.fde-more-toggle {
   margin-top: 8px;
-}
-.fde-more-details > summary {
-  cursor: pointer;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  font: inherit;
   font-size: 12px;
   font-weight: 600;
   color: var(--lark-blue);
-  user-select: none;
-  list-style: none;
+  cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  user-select: none;
 }
-.fde-more-details > summary::-webkit-details-marker { display: none; }
-.fde-more-details > summary::before { content: "▸"; font-size: 11px; transition: transform 0.15s; }
-.fde-more-details[open] > summary::before { content: "▾"; }
+.fde-more-toggle:hover { text-decoration: underline; }
+.fde-collapsible-extra { margin-top: 6px; }
+.fde-collapsible-extra[hidden] { display: none !important; }
 .fde-friendly-err {
   margin-top: 8px;
   padding: 10px 12px;
@@ -1632,7 +1633,14 @@ details.dev-drawer summary {
   color: #6b7280;
   font-weight: 500;
   user-select: none;
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
+.fde-raw-details > summary::-webkit-details-marker { display: none; }
+.fde-raw-details[open] > summary .lbl-closed,
+.fde-raw-details:not([open]) > summary .lbl-open { display: none; }
 .fde-iter-pills {
   display: flex;
   flex-wrap: wrap;

@@ -2762,6 +2762,16 @@ function splitSpecToPoints(rawSpec) {
   return merged.length ? merged : [txt];
 }
 
+function renderCollapsibleTail(headHtml, extraHtml, closedLabel, openLabel) {
+  if (!extraHtml) return headHtml;
+  return `
+    <div class="fde-collapsible">
+      <div class="fde-collapsible-head">${headHtml}</div>
+      <div class="fde-collapsible-extra" hidden>${extraHtml}</div>
+      <button type="button" class="fde-more-toggle" data-open="0" data-label-closed="${esc(closedLabel)}" data-label-open="${esc(openLabel)}">▾ ${esc(closedLabel)}</button>
+    </div>`;
+}
+
 function renderFriendlySpecCard(rawSpec) {
   const points = splitSpecToPoints(rawSpec);
   if (!points.length) return '';
@@ -2779,12 +2789,12 @@ function renderFriendlySpecCard(rawSpec) {
         <strong>📋 子仓改造要点</strong>
         <span class="pill pill-info pill-nodot">共 ${points.length} 条</span>
       </div>
-      ${renderItems(headPts, 0)}
-      ${morePts.length ? `
-        <details class="fde-more-details">
-          <summary>展开其余 ${morePts.length} 条开发与测试细则</summary>
-          <div style="margin-top:8px;">${renderItems(morePts, visibleCount)}</div>
-        </details>` : ''}
+      ${renderCollapsibleTail(
+        renderItems(headPts, 0),
+        morePts.length ? renderItems(morePts, visibleCount) : '',
+        `展开其余 ${morePts.length} 条开发与测试细则`,
+        `收起其余 ${morePts.length} 条`,
+      )}
     </div>`;
 }
 
@@ -2894,7 +2904,7 @@ function renderFriendlyErrorBox(rawError, kind, branchName = '') {
       ${bullets.length ? `<ul class="fde-friendly-err-list">${bullets.map(b => `<li>${b}</li>`).join('')}</ul>` : ''}
       <div class="fde-friendly-err-tip">💡 ${esc(tip)}</div>
       <details class="fde-raw-details">
-        <summary>展开原始技术堆栈（Traceback / 报错详情）</summary>
+        <summary><span class="lbl-closed">▸ 展开原始技术堆栈（Traceback / 报错详情）</span><span class="lbl-open">▾ 收起原始技术堆栈</span></summary>
         <pre class="code-box" style="margin-top:6px;max-height:220px;overflow:auto;font-size:11.5px;">${esc(raw)}</pre>
       </details>
     </div>`;
@@ -2909,12 +2919,10 @@ function renderFriendlyReqDescription(desc) {
   }
   const preview = txt.slice(0, 140).replace(/\s+$/, '') + '…';
   return `
-    <div class="fde-desc-box">
-      <div>${formatFriendlyInline(preview)}</div>
-      <details class="fde-more-details">
-        <summary>展开完整需求描述（共 ${txt.length} 字）</summary>
-        <div style="margin-top:6px;white-space:pre-wrap;padding:8px 10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;">${formatFriendlyInline(txt)}</div>
-      </details>
+    <div class="fde-desc-box fde-collapsible">
+      <div class="fde-collapsible-head" data-hide-when-open="1">${formatFriendlyInline(preview)}</div>
+      <div class="fde-collapsible-extra" hidden style="margin-top:0;white-space:pre-wrap;">${formatFriendlyInline(txt)}</div>
+      <button type="button" class="fde-more-toggle" data-open="0" data-label-closed="展开完整需求描述（共 ${txt.length} 字）" data-label-open="收起需求描述">▾ 展开完整需求描述（共 ${txt.length} 字）</button>
     </div>`;
 }
 
@@ -2962,13 +2970,21 @@ function renderRequirementDetail(detail) {
     const assumpLimit = 3;
     const acBlock = acList.length ? `<div>
       <strong style="display:block;margin-bottom:8px;font-size:13px;">📋 业务验收条件清单（共 ${esc(acList.length)} 项）</strong>
-      ${acList.slice(0, acLimit).map(renderAcItem).join('')}
-      ${acList.length > acLimit ? `<details class="fde-more-details"><summary>展开其余 ${acList.length - acLimit} 项验收条件</summary><div style="margin-top:6px;">${acList.slice(acLimit).map(renderAcItem).join('')}</div></details>` : ''}
+      ${renderCollapsibleTail(
+        acList.slice(0, acLimit).map(renderAcItem).join(''),
+        acList.length > acLimit ? acList.slice(acLimit).map(renderAcItem).join('') : '',
+        `展开其余 ${acList.length - acLimit} 项验收条件`,
+        `收起其余 ${acList.length - acLimit} 项`,
+      )}
     </div>` : '';
     const assumpBlock = assumpList.length ? `<div>
       <strong style="display:block;margin-bottom:8px;font-size:13px;">💡 AI 自动拍板的默认假设（初审请顺手核对）</strong>
-      ${assumpList.slice(0, assumpLimit).map(renderAssumpItem).join('')}
-      ${assumpList.length > assumpLimit ? `<details class="fde-more-details"><summary>展开其余 ${assumpList.length - assumpLimit} 项默认假设</summary><div style="margin-top:6px;">${assumpList.slice(assumpLimit).map(renderAssumpItem).join('')}</div></details>` : ''}
+      ${renderCollapsibleTail(
+        assumpList.slice(0, assumpLimit).map(renderAssumpItem).join(''),
+        assumpList.length > assumpLimit ? assumpList.slice(assumpLimit).map(renderAssumpItem).join('') : '',
+        `展开其余 ${assumpList.length - assumpLimit} 项默认假设`,
+        `收起其余 ${assumpList.length - assumpLimit} 项`,
+      )}
     </div>` : '';
     const collapseWholeCard = ['qa_passed', 'release_pending', 'released', 'cancelled'].includes(req.status);
     const innerGrid = `<div class="${acList.length && assumpList.length ? 'panel-grid-2' : ''}" style="gap:14px;">${acBlock}${assumpBlock}</div>`;
@@ -3328,7 +3344,7 @@ function renderRequirementDetail(detail) {
             ${(testPill || sandboxPill || assetPill) ? `<div class="fde-iter-pills">${testPill}${sandboxPill}${assetPill}</div>` : ''}
             ${it.feedback_text ? `<div class="card-sub" style="margin:2px 0 0;line-height:1.55;"><strong>本轮意见：</strong>${esc(it.feedback_text.length > 140 ? it.feedback_text.slice(0, 140) + '…' : it.feedback_text)}</div>` : ''}
             ${failSummaryLine}
-            ${it.sandbox_summary ? `<details class="fde-raw-details"><summary>查看原始沙盒终端输出 (${esc(String(it.head_sha || '').slice(0, 8))})</summary><pre class="code-box" style="margin-top:6px;max-height:180px;overflow:auto;font-size:11.5px;">${esc(it.sandbox_summary)}</pre></details>` : ''}
+            ${it.sandbox_summary ? `<details class="fde-raw-details"><summary><span class="lbl-closed">▸ 查看原始沙盒终端输出 (${esc(String(it.head_sha || '').slice(0, 8))})</span><span class="lbl-open">▾ 收起原始沙盒终端输出</span></summary><pre class="code-box" style="margin-top:6px;max-height:180px;overflow:auto;font-size:11.5px;">${esc(it.sandbox_summary)}</pre></details>` : ''}
           </div>`;
         }).join('')
       : '<div class="card-sub">暂无迭代记录</div>';
@@ -3767,6 +3783,24 @@ function renderRequirementDetail(detail) {
 
   panel.dataset.renderedReqId = req.id;
   panel.dataset.renderedSubId = activeSub ? activeSub.id : '';
+
+  // Bind seamless expand/collapse toggles (button stays at bottom and flips label cleanly)
+  panel.querySelectorAll('.fde-more-toggle').forEach(btn => {
+    btn.onclick = () => {
+      const box = btn.closest('.fde-collapsible');
+      if (!box) return;
+      const extra = box.querySelector('.fde-collapsible-extra');
+      const head = box.querySelector('.fde-collapsible-head');
+      const isOpen = btn.dataset.open === '1';
+      const nextOpen = !isOpen;
+      btn.dataset.open = nextOpen ? '1' : '0';
+      if (extra) extra.hidden = !nextOpen;
+      if (head && head.dataset.hideWhenOpen === '1') head.hidden = nextOpen;
+      btn.textContent = nextOpen
+        ? `▴ ${btn.dataset.labelOpen || '收起'}`
+        : `▾ ${btn.dataset.labelClosed || '展开更多'}`;
+    };
+  });
   if (prevReqId === req.id && prevSubId === (activeSub ? activeSub.id : '')) {
     if (prevCommentDraft && $('v2-subtask-comment')) {
       $('v2-subtask-comment').value = prevCommentDraft;

@@ -4030,8 +4030,13 @@ def deploy_prod_environment(
         ).fetchall()
 
     merged_subs = [s for s in subs if s["status"] == "merged_to_main"]
-    if not merged_subs:
+    if not subs or not merged_subs:
         raise RuntimeError("尚无已合入 main 的子仓，须完成终审合入 main 后才可发布正式环境")
+    if len(merged_subs) < len(subs):
+        pending_labels = "、".join(str(s["project_label"]) for s in subs if s["status"] != "merged_to_main")
+        raise RuntimeError(
+            f"尚有 {len(subs) - len(merged_subs)} 个协同仓未终审合入 main（当前 {len(merged_subs)}/{len(subs)}，待合入：{pending_labels}），须全部仓库合入 main 后才可发布正式环境"
+        )
 
     if actor_role != "admin":
         if not gl_user or not gl_token:
@@ -4236,8 +4241,10 @@ def submit_qa_defect(
         req = conn.execute("SELECT * FROM requirements WHERE id = %s", (req_id,)).fetchone()
         if not req:
             raise ValueError("需求单不存在")
-        if req["status"] not in ("testing", "ready_for_test_deploy", "in_dev"):
-            raise RuntimeError(f"当前状态 ({req['status']}) 不支持提交测试 Bug")
+        if req["status"] != "testing":
+            raise RuntimeError(
+                f"当前状态 ({req['status']}) 不可登记测试 Bug：须先完成合入 dev 并部署测试环境进入测试阶段；初审阶段请直接使用「驳回给 AI 自动重改」"
+            )
         # 30-second idempotency guard against accidental double clicks
         dup = conn.execute(
             """
@@ -4345,8 +4352,11 @@ def qa_pass_and_open_main_mrs(req_id: str, *, actor_name: str, actor_role: str, 
         req = conn.execute("SELECT * FROM requirements WHERE id = %s", (req_id,)).fetchone()
         if not req:
             raise ValueError("需求单不存在")
-        if req["status"] not in ("testing", "ready_for_test_deploy"):
-            raise RuntimeError(f"当前状态为 {req['status']}，须完成测试环境部署与验证后才可签收申请合入 main")
+        if req["status"] != "testing":
+            raise RuntimeError(f"当前状态为 {req['status']}，须先点击「部署测试环境 (dev)」完成部署验证后才可签收申请合入 main")
+        deploy_info = req.get("test_deploy_info") or {}
+        if not deploy_info.get("deployed_at"):
+            raise RuntimeError("尚未触发测试环境部署，请先点击「部署测试环境 (dev)」并在测试环境完成验证后再签收")
         open_bugs = conn.execute(
             "SELECT title, status FROM requirement_defects WHERE requirement_id = %s AND status IN ('open', 'fixing')",
             (req_id,),

@@ -2869,7 +2869,17 @@ function renderRequirementDetail(detail) {
     const autoReworkNote = audit.auto_reworked
       ? `<div class="card-sub" style="margin-top:6px;color:#137333;font-weight:600;">🤖 已自动打回「${esc((audit.reworked_repos || []).join('、'))}」触发 AI 对齐修复（第 ${esc(audit.auto_rework_count || 1)}/2 次自动对齐）</div>`
       : '';
-    const canFixBtn = !state.isQa && aStatus === 'mismatch' && !audit.auto_reworked;
+    const allSubsHaveCode = !['planning', 'contract_review', 'cancelled'].includes(req.status)
+      && subs.length > 0
+      && !subs.some(s => ['pending', 'waiting_upstream', 'ai_working'].includes(s.status));
+    const isTerminalReq = ['released', 'cancelled'].includes(req.status);
+    const canRunCrossAudit = allSubsHaveCode && !isTerminalReq && aStatus !== 'running';
+    const crossAuditRunTip = aStatus === 'running'
+      ? '交叉对账正在执行中'
+      : (isTerminalReq
+          ? '需求已结束，无需重新对账'
+          : (!allSubsHaveCode ? '等待全部仓库完成本轮 AI 出码后才可执行交叉对账' : '对比前后端 Diff 与锁定接口契约'));
+    const canFixBtn = !state.isQa && !isTerminalReq && allSubsHaveCode && aStatus === 'mismatch' && !audit.auto_reworked;
     crossAuditHtml = `
       <div class="v2-panel" style="border-color:${aStatus === 'mismatch' ? '#ffa39e' : (aStatus === 'passed' ? '#b7eb8f' : '#d6e4ff')};background:${aStatus === 'mismatch' ? '#fff9f9' : (aStatus === 'passed' ? '#f6ffed' : '#f8faff')};">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
@@ -2880,7 +2890,7 @@ function renderRequirementDetail(detail) {
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             ${canFixBtn ? `<button id="btn-v2-cross-audit-fix" type="button" class="btn btn-primary btn-sm">🤖 按对账建议一键自动对齐</button>` : ''}
-            <button id="btn-v2-cross-audit-run" type="button" class="btn btn-outline btn-sm" ${aStatus === 'running' ? 'disabled' : ''}>${aStatus ? '🔍 重新对账' : '🔍 立即执行交叉对账'}</button>
+            ${!isTerminalReq ? `<button id="btn-v2-cross-audit-run" type="button" class="btn btn-outline btn-sm" ${canRunCrossAudit ? '' : 'disabled'} title="${esc(crossAuditRunTip)}">${aStatus ? '🔍 重新对账' : '🔍 立即执行交叉对账'}</button>` : ''}
           </div>
         </div>
         ${audit.summary ? `<div class="card-sub" style="margin-top:6px;">${esc(audit.summary)}</div>` : ''}
@@ -2960,6 +2970,7 @@ function renderRequirementDetail(detail) {
       <div style="margin-top:6px;padding:8px 10px;border-radius:6px;background:#fff5f5;border:1px solid #fecaca;color:#991b1b;font-size:12px;white-space:pre-wrap;word-break:break-word;">
         <strong>上次 dev 融合失败原因：</strong>${esc(activeSub.last_error)}
       </div>` : '';
+    const hasDrift = Boolean(activeSub.human_drift);
     const devConflictHtml = (devConf && !state.isQa) ? `
       <div class="v2-alert-banner err" style="align-items:flex-start;flex-direction:column;gap:8px;">
         <div>
@@ -2975,7 +2986,7 @@ function renderRequirementDetail(detail) {
         </div>
         ${(perms.can_owner_review || !state.gitlabOAuth?.connected) ? `
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-            <button id="btn-v2-resolve-dev-conflict" type="button" class="btn btn-primary btn-sm">🤖 AI 在 dev 侧无污染融合（保持源分支干净）</button>
+            <button id="btn-v2-resolve-dev-conflict" type="button" class="btn btn-primary btn-sm" ${hasDrift ? 'disabled title="检测到人工新提交未复测，请先点击「同步提交并重跑沙盒测试」"' : ''}>🤖 AI 在 dev 侧无污染融合（保持源分支干净）</button>
           </div>` : ''}
       </div>` : '';
 
@@ -3002,18 +3013,26 @@ function renderRequirementDetail(detail) {
       const canDevActions = ['owner_review', 'manual_takeover', 'failed'].includes(activeSub.status);
       const canMainActions = activeSub.status === 'main_mr_open';
       if (canDevActions && (perms.can_owner_review || !state.gitlabOAuth?.connected)) {
+        const approveBlockedByConflict = Boolean(devConf);
+        const approveDisabled = approveBlockedByConflict || hasDrift;
+        const approveTip = hasDrift
+          ? '检测到人工新提交未复测，请先点击上方「同步提交并重跑沙盒测试」'
+          : (approveBlockedByConflict ? '与 dev 存在代码冲突，请点击上方红框中的「🤖 AI 在 dev 侧无污染融合」' : '初审通过并合入 dev 联调，保留源分支干净');
         actionBarHtml = `
           <div class="v2-panel" style="background:#fafbff;">
             <div style="font-weight:600;margin-bottom:8px;">👨‍💻 代码负责人初审与人机接力操作（合入 dev 联调，保留干净分支）</div>
             ${needGlTip}
             <textarea id="v2-subtask-comment" rows="2" placeholder="填写审核意见（驳回给 AI 重改或交回 AI 时必填修改建议）" style="margin-bottom:10px;"></textarea>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              ${activeSub.status === 'owner_review' ? `<button id="btn-v2-owner-approve" type="button" class="btn btn-primary btn-sm">✓ 初审通过并合入 dev (保留分支)</button>` : ''}
-              <button id="btn-v2-owner-reject" type="button" class="btn btn-outline btn-sm">↩ 驳回给 AI 自动重改</button>
+              ${activeSub.status === 'owner_review' ? `<button id="btn-v2-owner-approve" type="button" class="btn ${approveDisabled ? 'btn-outline' : 'btn-primary'} btn-sm" ${approveDisabled ? 'disabled' : ''} title="${esc(approveTip)}">${approveBlockedByConflict ? '⚠️ 存在 dev 冲突（请用上方无污染融合）' : '✓ 初审通过并合入 dev (保留分支)'}</button>` : ''}
+              <button id="btn-v2-owner-reject" type="button" class="btn btn-outline btn-sm">${activeSub.status === 'failed' ? '↩ 附带修改意见重跑 AI' : '↩ 驳回给 AI 自动重改'}</button>
               ${activeSub.execution_owner !== 'human' ? `<button id="btn-v2-takeover" type="button" class="btn btn-secondary btn-sm">🧑‍💻 我来接管修改</button>` : ''}
             </div>
           </div>`;
       } else if (canMainActions && (perms.can_maintainer_merge || !state.gitlabOAuth?.connected)) {
+        const mainMergeTip = hasDrift
+          ? '检测到人工新提交未复测，请先点击上方「同步提交并重跑沙盒测试」'
+          : '终审通过并将干净功能分支合入 main';
         actionBarHtml = `
           <div class="v2-panel" style="background:#f6ffed;border-color:#b7eb8f;">
             <div style="font-weight:600;margin-bottom:8px;">🏁 Maintainer 终审发布操作（干净分支 ${esc(activeSub.branch_name)} → main）</div>
@@ -3024,7 +3043,7 @@ function renderRequirementDetail(detail) {
               <span>合入 main 后顺带触发该项目已配置的生产 Jenkins 构建（若已配置）</span>
             </label>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button id="btn-v2-main-merge" type="button" class="btn btn-primary btn-sm">🏁 终审批准并合入 main</button>
+              <button id="btn-v2-main-merge" type="button" class="btn btn-primary btn-sm" ${hasDrift ? 'disabled' : ''} title="${esc(mainMergeTip)}">🏁 终审批准并合入 main</button>
               <button id="btn-v2-main-reject" type="button" class="btn btn-outline btn-sm">↩ 终审驳回打回 AI 重改</button>
             </div>
           </div>`;
@@ -3108,12 +3127,31 @@ function renderRequirementDetail(detail) {
     `;
   }
 
-  // Whole-platform Testing & Defect Panel
-  const canDeployTest = ['ready_for_test_deploy', 'testing'].includes(req.status);
-  const canQaPass = ['testing', 'ready_for_test_deploy'].includes(req.status);
-  const canLogBugs = ['testing', 'ready_for_test_deploy', 'in_dev'].includes(req.status);
-  const openDefectsCount = defects.filter(d => d.status === 'open').length;
+  // Whole-platform Testing & Defect Panel (strict stage-ordered button gating)
   const deployInfo = req.test_deploy_info || {};
+  const hasTestDeployed = Boolean(deployInfo.deployed_at);
+  const activeCandNo = activeCand ? Number(activeCand.candidate_no || 0) : 0;
+  const deployedCandNo = Number(deployInfo.candidate_no || 0);
+  const needRedeployCand = Boolean(activeCandNo && deployedCandNo && activeCandNo > deployedCandNo);
+  const openDefectsCount = defects.filter(d => d.status === 'open').length;
+  const unresolvedDefectsCount = defects.filter(d => ['open', 'fixing'].includes(d.status)).length;
+  const canDeployTest = ['ready_for_test_deploy', 'testing'].includes(req.status);
+  const testReadyForQa = req.status === 'testing' && hasTestDeployed && !needRedeployCand;
+  const canQaPass = testReadyForQa && unresolvedDefectsCount === 0;
+  const canLogBugs = testReadyForQa;
+  const deployTestPrimary = req.status === 'ready_for_test_deploy' || (req.status === 'testing' && (!hasTestDeployed || needRedeployCand));
+  const deployTestTip = canDeployTest
+    ? (needRedeployCand ? `代码已更新为候选版本 C${activeCandNo}，请重新部署测试环境` : '触发全部相关仓库的测试环境部署 (dev)')
+    : (['qa_passed', 'release_pending', 'released', 'cancelled'].includes(req.status) ? '当前需求已退出测试阶段' : '须等待全部仓库初审合入 dev 后才可部署测试环境');
+  const qaPassTip = canQaPass
+    ? '测试环境验证通过且无遗留 Bug，生成全部仓库的 main 发布 MR'
+    : (!['ready_for_test_deploy', 'testing'].includes(req.status)
+        ? '当前阶段不可执行 QA 签收'
+        : (!hasTestDeployed || req.status === 'ready_for_test_deploy'
+            ? '请先点击「🚀 部署测试环境 (dev)」完成部署验证'
+            : (needRedeployCand
+                ? `代码已更新为候选版本 C${activeCandNo}，请先重新部署测试环境后再签收`
+                : `尚有 ${unresolvedDefectsCount} 个未修复/未关闭的测试 Bug，请全部关闭后再申请合入 main`)));
   const deployJobs = Array.isArray(deployInfo.jobs) ? deployInfo.jobs : [];
   const previewUrls = [];
   for (const j of deployJobs) {
@@ -3159,7 +3197,7 @@ function renderRequirementDetail(detail) {
     ? `<div class="v2-alert-banner ok"><div>✅ <strong>整平台测试已签收通过</strong>：${esc(req.qa_signoff.actor_name)} (<span class="mono">${esc(fmtBjTime(req.qa_signoff.signed_at))}</span>) · ${esc(req.qa_signoff.comment || '无遗留 Bug')}</div></div>`
     : '';
 
-  const batchDispatchBanner = openDefectsCount > 0 ? `
+  const batchDispatchBanner = (openDefectsCount > 0 && req.status === 'testing') ? `
     <div class="v2-alert-banner">
       <div><strong>📦 已有 ${esc(openDefectsCount)} 个待修复 Bug 已暂存</strong> — 您可以继续登记更多 Bug，测完本轮后一键打包交由 AI 一次性修复（只占 1 轮迭代）。</div>
       <button id="btn-v2-dispatch-defects" type="button" class="btn btn-primary btn-sm">🤖 打包全部 ${esc(openDefectsCount)} 个 Bug 一次性修复</button>
@@ -3168,7 +3206,8 @@ function renderRequirementDetail(detail) {
   const defectsHtml = defects.length
     ? defects.map(d => {
         const stCls = d.status === 'closed' ? 'pill-ok' : (d.status === 'resolved' ? 'pill-info' : (d.status === 'open' ? 'pill-warn' : 'pill-err'));
-        const stTxt = { open: '待打包修复', fixing: 'AI 修复中', resolved: '已修复待复测', closed: '已关闭' }[d.status] || d.status;
+        const stTxt = { open: '待打包修复', fixing: 'AI 修复中 / 待重部署复测', resolved: '已修复待复测', closed: '已关闭' }[d.status] || d.status;
+        const closeTip = d.status === 'fixing' ? 'AI 修复尚未完成重部署验收；仅在确认无需再修或已验证通过时关闭' : '确认该缺陷已解决并关闭';
         return `<div class="v2-defect-item">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
             <div>
@@ -3177,7 +3216,7 @@ function renderRequirementDetail(detail) {
               <span class="card-sub" style="margin-left:6px;">[${esc(d.severity)}] by ${esc(d.reporter_name)}${d.created_at ? ` · <span class="mono">${esc(fmtBjTime(d.created_at))}</span>` : ''}</span>
             </div>
             <div style="display:flex;gap:6px;">
-              ${d.status !== 'closed' ? `<button type="button" class="btn btn-outline btn-sm btn-v2-close-defect" data-defect-id="${esc(d.id)}">确认关闭</button>` : ''}
+              ${d.status !== 'closed' ? `<button type="button" class="btn btn-outline btn-sm btn-v2-close-defect" data-defect-id="${esc(d.id)}" title="${esc(closeTip)}">确认关闭</button>` : ''}
               <button type="button" class="btn btn-ghost btn-sm btn-v2-del-defect" data-defect-id="${esc(d.id)}" style="color:var(--ink-muted);">删除</button>
             </div>
           </div>
@@ -3186,6 +3225,16 @@ function renderRequirementDetail(detail) {
         </div>`;
       }).join('')
     : '<div class="card-sub">当前暂无测试 Bug 记录。</div>';
+
+  const bugGateHint = (!canLogBugs && ['in_dev', 'ready_for_test_deploy', 'testing'].includes(req.status))
+    ? `<div class="card-sub" style="margin-bottom:10px;padding:7px 10px;border-radius:6px;background:#f8fafc;border:1px dashed #cbd5e1;">💡 ${
+        req.status === 'in_dev'
+          ? '当前处于开发/初审阶段：如发现代码问题请使用上方「驳回给 AI 自动重改」；全部仓库合入 <code>dev</code> 并部署测试环境后，此处将自动开放测试 Bug 登记与 QA 签收。'
+          : (needRedeployCand
+              ? `代码已更新为候选版本 <strong>C${esc(activeCandNo)}</strong>，请先点击右上角「🚀 重新部署测试环境 (dev)」后再继续验证与登记 Bug。`
+              : '全部仓库已合入 <code>dev</code>，请先点击右上角「🚀 部署测试环境 (dev)」，部署完成后自动开放 Bug 登记、独立验证与 QA 签收。')
+      }</div>`
+    : '';
 
   const testPanelHtml = `
     <div class="v2-panel" style="background:#fcfcfd;">
@@ -3196,12 +3245,13 @@ function renderRequirementDetail(detail) {
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           ${previewBtnsHtml}
-          <button id="btn-v2-deploy-test" type="button" class="btn btn-secondary btn-sm" ${canDeployTest ? '' : 'disabled'}>🚀 部署测试环境 (dev)</button>
-          <button id="btn-v2-qa-pass" type="button" class="btn btn-primary btn-sm" ${canQaPass ? '' : 'disabled'}>✅ 整平台测试通过，申请合入 main</button>
+          <button id="btn-v2-deploy-test" type="button" class="btn ${deployTestPrimary ? 'btn-primary' : 'btn-secondary'} btn-sm" ${canDeployTest ? '' : 'disabled'} title="${esc(deployTestTip)}">🚀 ${hasTestDeployed ? '重新部署测试环境 (dev)' : '部署测试环境 (dev)'}</button>
+          <button id="btn-v2-qa-pass" type="button" class="btn ${canQaPass ? 'btn-primary' : 'btn-outline'} btn-sm" ${canQaPass ? '' : 'disabled'} title="${esc(qaPassTip)}">✅ 整平台测试通过，申请合入 main</button>
         </div>
       </div>
       ${deploySummary}
       ${qaSignoffSummary}
+      ${bugGateHint}
       ${canLogBugs ? `
         <details style="margin-bottom:10px;" ${openDefectsCount > 0 ? 'open' : ''}>
           <summary class="btn btn-outline btn-sm" style="display:inline-flex;cursor:pointer;">🐞 登记测试 Bug（支持连续添加多条，再一键打包交由 AI 统一修复）</summary>
@@ -3270,18 +3320,26 @@ function renderRequirementDetail(detail) {
         </div>`;
       }).join('')}</div>`
     : '';
+  const totalSubCount = Number((detail.hidden_subtask_summary || {}).total || subs.length || 0);
+  const allMergedMain = totalSubCount > 0 && (req.status === 'released' || mergedMainSubs.length >= totalSubCount);
   const hasProdJob = mergedMainSubs.some(s => Boolean(String(s.prod_jenkins_job || '').trim()));
-  const canDeployProd = mergedMainSubs.length > 0 && hasProdJob && !state.isQa && (state.isAdmin || mergedMainSubs.some(s => s.user_permissions?.can_maintainer_merge));
+  const canDeployProd = allMergedMain && hasProdJob && !state.isQa && (state.isAdmin || mergedMainSubs.some(s => s.user_permissions?.can_maintainer_merge));
+  const prodDeployTip = !allMergedMain
+    ? `尚有协同仓未终审合入 main（当前 ${mergedMainSubs.length}/${totalSubCount}），须全部仓库合入 main 后才可发布正式环境`
+    : (hasProdJob ? '触发全部仓库的正式环境 Jenkins Job 部署 main 主干代码' : '请先在项目管理中配置生产环境 Jenkins Job');
+  const prodDeployBtnLabel = !allMergedMain
+    ? `⏳ 等待全部仓库合入 main (${mergedMainSubs.length}/${totalSubCount})`
+    : (prodDeployInfo.deployed_at ? '🚀 重新发布正式环境 (main)' : '🚀 一键发布到正式环境 (main)');
   const prodPanelHtml = mergedMainSubs.length > 0 ? `
     <div class="v2-panel" style="background:#f3faf5;border-color:#b2f2bb;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
         <div>
           <strong>🚀 正式环境发布与交付回执（<code>main</code> 主干）</strong>
-          <span class="pill pill-ok pill-nodot" style="margin-left:6px;">已合入 main ${mergedMainSubs.length}/${subs.length}</span>
+          <span class="pill ${allMergedMain ? 'pill-ok' : 'pill-warn'} pill-nodot" style="margin-left:6px;">已合入 main ${mergedMainSubs.length}/${totalSubCount}</span>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           ${prodPreviewBtnsHtml}
-          ${!state.isQa ? `<button id="btn-v2-deploy-prod" type="button" class="btn btn-primary btn-sm" ${canDeployProd ? '' : 'disabled'} title="${hasProdJob ? '触发正式环境 Jenkins Job 部署 main 主干代码' : '请先在项目管理中配置生产环境 Jenkins Job'}">🚀 ${prodDeployInfo.deployed_at ? '重新发布正式环境 (main)' : '一键发布到正式环境 (main)'}</button>` : ''}
+          ${!state.isQa ? `<button id="btn-v2-deploy-prod" type="button" class="btn ${canDeployProd ? 'btn-primary' : 'btn-outline'} btn-sm" ${canDeployProd ? '' : 'disabled'} title="${esc(prodDeployTip)}">${esc(prodDeployBtnLabel)}</button>` : ''}
         </div>
       </div>
       ${prodDeployInfo.deployed_at
@@ -3289,7 +3347,7 @@ function renderRequirementDetail(detail) {
              <div class="card-sub" style="margin:0;">最近正式环境发布：<strong>${esc(prodDeployInfo.deployed_by)}</strong> (${esc(prodDeployInfo.deployed_role || 'maintainer')}) · <span class="mono">${esc(fmtBjTime(prodDeployInfo.deployed_at))}</span></div>
              ${prodJobsHtml}
            </div>`
-        : `<div class="card-sub" style="margin:0;">代码已合入 <code>main</code>，尚未触发正式环境发布。${hasProdJob ? '可点击右上角按钮立即触发 Jenkins 部署至正式环境。' : '请先在「项目管理 → 编辑配置」中绑定生产环境 Jenkins Job。'}</div>`}
+        : `<div class="card-sub" style="margin:0;">${!allMergedMain ? `已有 ${mergedMainSubs.length}/${totalSubCount} 个仓库合入 <code>main</code>，待全部协同仓完成终审合入后自动解锁正式环境发布。` : `全部仓库已合入 <code>main</code>，尚未触发正式环境发布。${hasProdJob ? '可点击右上角按钮立即触发 Jenkins 部署至正式环境。' : '请先在「项目管理 → 编辑配置」中绑定生产环境 Jenkins Job。'}`}</div>`}
     </div>
   ` : '';
 
@@ -3342,6 +3400,14 @@ function renderRequirementDetail(detail) {
     `;
   }
   const showVerifyPanel = ['ready_for_test_deploy', 'testing', 'qa_passed', 'release_pending', 'released'].includes(req.status) || verifyRuns.length > 0;
+  const verifyArchived = ['qa_passed', 'release_pending', 'released', 'cancelled'].includes(req.status);
+  const canRunVerify = testReadyForQa && (!latestVRun || latestVRun.status !== 'running');
+  const canRemediateVerify = !state.isQa && testReadyForQa && latestVRun && latestVRun.status === 'failed';
+  const runVerifyTip = (latestVRun && latestVRun.status === 'running')
+    ? '独立集成验证正在排队/执行中'
+    : (!testReadyForQa
+        ? (needRedeployCand ? `代码已更新为候选版本 C${activeCandNo}，请先重新部署测试环境后再运行验证` : '请先点击上方「🚀 部署测试环境 (dev)」后再运行独立集成验证')
+        : '执行 Phase B 服务就绪探针、接口联调与 AC 覆盖率核验');
   const verifyPanelHtml = showVerifyPanel ? `
     <div class="v2-panel" style="background:#f5f9ff;border-color:#c5dcff;margin-top:12px;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
@@ -3349,10 +3415,10 @@ function renderRequirementDetail(detail) {
           <strong>🧪 Phase B 独立集成与接口验证 Runner（FR-003）</strong>
           ${latestVRun ? `<span style="margin-left:6px;">${vStatusBadge(latestVRun.status)}</span>` : ''}
         </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          ${(!state.isQa && latestVRun && latestVRun.status === 'failed') ? `<button id="btn-v2-verify-remediate" type="button" class="btn btn-outline btn-sm" style="color:#c92a2a;border-color:#ffa8a8;">🤖 带运行态证据打回 AI 自愈</button>` : ''}
-          <button id="btn-v2-run-verify" type="button" class="btn btn-primary btn-sm">▶ 运行独立集成验证</button>
-        </div>
+        ${!verifyArchived ? `<div style="display:flex;gap:8px;flex-wrap:wrap;">
+          ${canRemediateVerify ? `<button id="btn-v2-verify-remediate" type="button" class="btn btn-outline btn-sm" style="color:#c92a2a;border-color:#ffa8a8;">🤖 带运行态证据打回 AI 自愈</button>` : ''}
+          <button id="btn-v2-run-verify" type="button" class="btn ${canRunVerify ? 'btn-primary' : 'btn-outline'} btn-sm" ${canRunVerify ? '' : 'disabled'} title="${esc(runVerifyTip)}">▶ 运行独立集成验证</button>
+        </div>` : '<span class="card-sub" style="margin:0;">已归档历史验证回执</span>'}
       </div>
       ${verifyBodyHtml}
     </div>

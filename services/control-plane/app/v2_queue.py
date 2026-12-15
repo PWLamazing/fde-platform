@@ -89,6 +89,143 @@ def enqueue_job(
     return job_id
 
 
+def get_active_job(
+    job_type: str,
+    *,
+    requirement_id: str | None = None,
+    subtask_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Return active (`pending` or `running`) durable job info for a requirement/subtask, if any."""
+    if not durable_queue_enabled():
+        return None
+    if not requirement_id and not subtask_id:
+        return None
+    try:
+        with _db("console") as conn:
+            if subtask_id:
+                row = conn.execute(
+                    """
+                    SELECT id, status, payload, created_at, started_at,
+                           EXTRACT(EPOCH FROM (now() - COALESCE(started_at, created_at))) AS elapsed_sec
+                    FROM v2_worker_jobs
+                    WHERE job_type = %s
+                      AND subtask_id = %s
+                      AND status IN ('pending', 'running')
+                      AND created_at > now() - interval '20 minutes'
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (str(job_type)[:48], str(subtask_id)),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT id, status, payload, created_at, started_at,
+                           EXTRACT(EPOCH FROM (now() - COALESCE(started_at, created_at))) AS elapsed_sec
+                    FROM v2_worker_jobs
+                    WHERE job_type = %s
+                      AND requirement_id = %s
+                      AND status IN ('pending', 'running')
+                      AND created_at > now() - interval '20 minutes'
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (str(job_type)[:48], str(requirement_id)),
+                ).fetchone()
+        if not row:
+            return None
+        pl = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        actor = str(pl.get("actor_name") or (pl.get("gl_user") or {}).get("username") or "")
+        started_ts = row.get("started_at") or row.get("created_at")
+        return {
+            "active": True,
+            "job_id": str(row["id"]),
+            "status": str(row["status"]),
+            "started_at": started_ts.isoformat() if hasattr(started_ts, "isoformat") else str(started_ts or ""),
+            "elapsed_sec": max(0, int(float(row.get("elapsed_sec") or 0))),
+            "actor_name": actor,
+        }
+    except Exception:
+        return None
+
+
+def enqueue_unique_job(
+    job_type: str,
+    payload: dict[str, Any],
+    *,
+    requirement_id: str | None = None,
+    subtask_id: str | None = None,
+    max_attempts: int = 1,
+) -> tuple[str, dict[str, Any] | None]:
+    """Atomically enqueue a job only if no pending/running job of the same type+target exists.
+
+    Returns `(job_id, None)` on success, or `("", active_info)` if already in flight.
+    """
+    jt = str(job_type)[:48]
+    lock_key = f"v2_unique_job:{jt}:{subtask_id or requirement_id or ''}"
+    job_id = str(uuid4())
+    with _db("control") as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
+        if subtask_id:
+            existing = conn.execute(
+                """
+                SELECT id, status, payload, created_at, started_at,
+                       EXTRACT(EPOCH FROM (now() - COALESCE(started_at, created_at))) AS elapsed_sec
+                FROM v2_worker_jobs
+                WHERE job_type = %s
+                  AND subtask_id = %s
+                  AND status IN ('pending', 'running')
+                  AND created_at > now() - interval '20 minutes'
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (jt, str(subtask_id)),
+            ).fetchone()
+        else:
+            existing = conn.execute(
+                """
+                SELECT id, status, payload, created_at, started_at,
+                       EXTRACT(EPOCH FROM (now() - COALESCE(started_at, created_at))) AS elapsed_sec
+                FROM v2_worker_jobs
+                WHERE job_type = %s
+                  AND requirement_id = %s
+                  AND status IN ('pending', 'running')
+                  AND created_at > now() - interval '20 minutes'
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (jt, str(requirement_id)),
+            ).fetchone()
+        if existing:
+            pl = existing.get("payload") if isinstance(existing.get("payload"), dict) else {}
+            actor = str(pl.get("actor_name") or (pl.get("gl_user") or {}).get("username") or "")
+            started_ts = existing.get("started_at") or existing.get("created_at")
+            return "", {
+                "active": True,
+                "job_id": str(existing["id"]),
+                "status": str(existing["status"]),
+                "started_at": started_ts.isoformat() if hasattr(started_ts, "isoformat") else str(started_ts or ""),
+                "elapsed_sec": max(0, int(float(existing.get("elapsed_sec") or 0))),
+                "actor_name": actor,
+            }
+        conn.execute(
+            """
+            INSERT INTO v2_worker_jobs
+                (id, job_type, requirement_id, subtask_id, payload, status, attempts, max_attempts)
+            VALUES (%s, %s, %s, %s, %s, 'pending', 0, %s)
+            """,
+            (
+                job_id,
+                jt,
+                requirement_id or None,
+                subtask_id or None,
+                Jsonb(payload or {}),
+                max(1, min(5, int(max_attempts))),
+            ),
+        )
+    return job_id, None
+
+
 def recover_expired_leases() -> int:
     """Requeue or fail jobs whose worker lease expired (crash/restart recovery)."""
     with _db("control") as conn:

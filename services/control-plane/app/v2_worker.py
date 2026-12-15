@@ -100,6 +100,26 @@ def _execute_one(job: dict[str, Any], worker_id: str) -> None:
                 str(p.get("req_code") or ""),
                 str(p.get("actor_name") or "system"),
             )
+        elif jtype == "dev_conflict_resolve":
+            requirement_engine.ai_resolve_dev_conflict_cleanly(
+                str(p["subtask_id"]),
+                gl_token="",
+                gl_user=dict(p.get("gl_user") or {}),
+                comment=str(p.get("comment") or ""),
+                skip_permission_recheck=True,
+            )
+        elif jtype == "replan_requirement":
+            requirement_engine.replan_requirement(
+                str(p["req_id"]),
+                actor_name=str(p.get("actor_name") or "admin"),
+                auto_start=bool(p.get("auto_start", False)),
+            )
+        elif jtype == "sync_human_commits":
+            requirement_engine.sync_human_commits(
+                str(p["subtask_id"]),
+                actor_name=str(p.get("actor_name") or "developer"),
+                note=str(p.get("note") or ""),
+            )
         else:
             raise ValueError(f"Unknown v2 job_type: {jtype}")
         v2_queue.complete_job(jid, worker_id)

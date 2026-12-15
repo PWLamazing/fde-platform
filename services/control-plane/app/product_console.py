@@ -2735,13 +2735,25 @@ def v2_replan_requirement(req_id: UUID, body: ReplanRequest, request: Request):
         raise HTTPException(403, "测试人员账号不可重新规划研发接口契约")
     actor = getattr(request.state, "console_user", None) or "admin"
     try:
-        requirement_engine.replan_requirement(str(req_id), actor_name=str(actor), auto_start=body.auto_start)
+        res = requirement_engine.start_replan_requirement_async(
+            str(req_id), actor_name=str(actor), auto_start=body.auto_start
+        )
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from None
     except RuntimeError as exc:
-        raise HTTPException(502, str(exc)) from None
-    msg = "已重新生成跨仓强契约并按后端先行顺序启动 AI 开发" if body.auto_start else "已重新生成跨仓强契约、验收条件与默认假设，请核对后开工"
-    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": msg}
+        raise HTTPException(409, str(exc)) from None
+    msg = (
+        "已启动后台重新生成跨仓强契约并准备自动开工（刷新页面进度不丢失）"
+        if body.auto_start
+        else "已启动后台重新生成跨仓强契约、验收条件与默认假设（刷新页面进度不丢失）"
+    )
+    return {
+        "ok": True,
+        "async": True,
+        "started_at": res.get("started_at") or "",
+        "detail": _scoped_detail(str(req_id), request),
+        "message": msg,
+    }
 
 
 @router.post("/requirements/{req_id}/approve-contract")
@@ -2849,10 +2861,18 @@ def v2_subtask_sync_human(req_id: UUID, subtask_id: UUID, body: SubtaskCommentRe
         raise HTTPException(403, "测试人员账号不可同步代码分支")
     actor = getattr(request.state, "console_user", None) or "developer"
     try:
-        requirement_engine.sync_human_commits(str(subtask_id), actor_name=str(actor), note=body.comment)
+        res = requirement_engine.start_sync_human_commits_async(
+            str(subtask_id), actor_name=str(actor), note=body.comment
+        )
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
-    return {"ok": True, "detail": _scoped_detail(str(req_id), request), "message": "已拉取人工最新提交并完成沙盒单测复验"}
+    return {
+        "ok": True,
+        "async": True,
+        "started_at": res.get("started_at") or "",
+        "detail": _scoped_detail(str(req_id), request),
+        "message": "已启动后台拉取人工最新提交并运行隔离沙盒单测（刷新页面进度不丢失）",
+    }
 
 
 @router.post("/requirements/{req_id}/subtasks/{subtask_id}/handback-ai")

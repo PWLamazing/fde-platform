@@ -2859,9 +2859,10 @@ async function loadRequirements(skipAutoSelect = false) {
 
 function detailHasWorking(detail) {
   if (!detail) return false;
-  return (detail.subtasks || []).some(s => s.status === 'ai_working' || s.status === 'waiting_upstream' || Boolean(s.dev_merge_running?.active))
+  return (detail.subtasks || []).some(s => s.status === 'ai_working' || s.status === 'waiting_upstream' || Boolean(s.dev_merge_running?.active) || Boolean(s.sync_human_running?.active))
     || (detail.defects || []).some(d => d.status === 'fixing' && String(d.triage_reason || '').includes('正在后台'))
     || (detail.requirement?.cross_repo_audit?.status === 'running')
+    || Boolean(detail.requirement?.replan_running?.active)
     || ((detail.verification_runs || [])[0]?.status === 'running')
     || (detail.requirement?.status === 'planning');
 }
@@ -3478,11 +3479,16 @@ function renderRequirementDetail(detail) {
         </div>
         <p class="card-sub" style="margin-bottom:8px;">${planFailed ? '跨仓强契约生成暂时超时，系统已自动暂停避免两端拿着空契约各写各的。点击下方「重新生成强契约并开工」即可按后端先行模式自动执行。' : '请核对或微调下方 JSON 接口契约，确认后系统将按「后端先行 → 前端对齐」顺序启动 AI 开发。'}</p>
         <textarea id="v2-contract-editor" rows="10" style="font-family:monospace;font-size:12px;">${esc(contractJson)}</textarea>
-        ${canApproveContract ? `
+        ${canApproveContract ? (() => {
+          const rpRun = req.replan_running && req.replan_running.active ? req.replan_running : null;
+          const rpDis = rpRun ? 'disabled' : '';
+          const rpLabel = rpRun ? `⏳ AI 正在后台生成强契约（${Number(rpRun.elapsed_sec || 0)}s）...` : '🔁 重新生成强契约';
+          return `
           <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:10px;">
-            <button id="btn-v2-replan-only" type="button" class="btn btn-outline btn-sm">🔁 重新生成强契约</button>
-            ${planFailed ? `<button id="btn-v2-replan-start" type="button" class="btn btn-primary btn-sm">🚀 重新生成强契约并开工</button>` : `<button id="btn-v2-approve-contract" type="button" class="btn btn-primary btn-sm">✓ 锁定接口契约并启动 AI 开发</button>`}
-          </div>` : `<div class="card-sub" style="margin-top:8px;">请由研发负责人或管理员确认接口契约。</div>`}
+            <button id="btn-v2-replan-only" type="button" class="btn btn-outline btn-sm" ${rpDis}>${rpLabel}</button>
+            ${planFailed ? `<button id="btn-v2-replan-start" type="button" class="btn btn-primary btn-sm" ${rpDis}>${rpRun ? rpLabel : '🚀 重新生成强契约并开工'}</button>` : `<button id="btn-v2-approve-contract" type="button" class="btn btn-primary btn-sm" ${rpDis}>✓ 锁定接口契约并启动 AI 开发</button>`}
+          </div>`;
+        })() : `<div class="card-sub" style="margin-top:8px;">请由研发负责人或管理员确认接口契约。</div>`}
       </div>`;
   } else {
     contractHtml = `
@@ -3625,7 +3631,11 @@ function renderRequirementDetail(detail) {
           分支 <code class="mono">${esc(activeSub.branch_name)}</code> 上存在 <strong>${esc(activeSub.human_drift.author_name)}</strong> 推送的新提交
           <code class="mono">${esc(activeSub.human_drift.live_sha.slice(0, 8))}</code>：「${esc(activeSub.human_drift.commit_title)}」
         </div>
-        ${!state.isQa ? `<button id="btn-v2-sync-drift" type="button" class="btn btn-primary btn-sm">🔄 同步提交并重跑沙盒测试</button>` : ''}
+        ${!state.isQa ? (() => {
+          const shRun = activeSub.sync_human_running && activeSub.sync_human_running.active ? activeSub.sync_human_running : null;
+          const shLbl = shRun ? `⏳ 后台同步并跑沙盒单测中（${Number(shRun.elapsed_sec || 0)}s）...` : '🔄 同步提交并重跑沙盒测试';
+          return `<button id="btn-v2-sync-drift" type="button" class="btn btn-primary btn-sm" ${shRun ? 'disabled' : ''}>${shLbl}</button>`;
+        })() : ''}
       </div>` : '';
 
     const devConf = activeSub.dev_conflict && activeSub.dev_conflict.has_conflicts ? activeSub.dev_conflict : null;
@@ -3707,7 +3717,11 @@ function renderRequirementDetail(detail) {
         </div>
         <pre id="v2-takeover-cli" class="code-box" style="margin:0 0 10px;">${esc(activeSub.takeover_commands)}</pre>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button id="btn-v2-sync-human" type="button" class="btn btn-primary btn-sm">🔄 同步我的最新提交并重跑沙盒测试</button>
+          ${(() => {
+            const shRun = activeSub.sync_human_running && activeSub.sync_human_running.active ? activeSub.sync_human_running : null;
+            const shLbl = shRun ? `⏳ 后台同步并跑沙盒单测中（${Number(shRun.elapsed_sec || 0)}s）...` : '🔄 同步我的最新提交并重跑沙盒测试';
+            return `<button id="btn-v2-sync-human" type="button" class="btn btn-primary btn-sm" ${shRun ? 'disabled' : ''}>${shLbl}</button>`;
+          })()}
           <button id="btn-v2-handback-ai" type="button" class="btn btn-outline btn-sm">🤖 交回 AI 基于我的提交继续修</button>
         </div>
       </div>` : '';
@@ -4489,18 +4503,39 @@ function renderRequirementDetail(detail) {
     };
   });
 
-  if ($('btn-v2-replan-only')) {
-    $('btn-v2-replan-only').onclick = () => withBtnLoading($('btn-v2-replan-only'), '⏳ 正在重新规划强契约...', async () => {
+  if (state.replanTimer) {
+    window.clearInterval(state.replanTimer);
+    state.replanTimer = null;
+  }
+  const rpInfo = req.replan_running && req.replan_running.active ? req.replan_running : null;
+  if (rpInfo) {
+    let rpSec = Number(rpInfo.elapsed_sec || 0);
+    state.replanTimer = window.setInterval(() => {
+      rpSec += 1;
+      const b1 = $('btn-v2-replan-only');
+      const b2 = $('btn-v2-replan-start');
+      if ((!b1 || !b1.disabled) && (!b2 || !b2.disabled)) {
+        if (state.replanTimer) { window.clearInterval(state.replanTimer); state.replanTimer = null; }
+        return;
+      }
+      const txt = `⏳ AI 正在后台生成强契约（${rpSec}s）...`;
+      if (b1 && b1.disabled) b1.textContent = txt;
+      if (b2 && b2.disabled) b2.textContent = txt;
+    }, 1000);
+  }
+  if ($('btn-v2-replan-only') && !rpInfo) {
+    $('btn-v2-replan-only').onclick = () => withBtnLoading($('btn-v2-replan-only'), '⏳ 正在启动后台规划...', async () => {
       try {
         const res = await apiPost(`/api/product/requirements/${req.id}/replan`, { auto_start: false });
         showToast(res.message);
         renderRequirementDetail(res.detail);
+        syncPollingFromDetail(res.detail);
         loadRequirements(true);
       } catch (err) { showToast(err.message, true); }
     });
   }
-  if ($('btn-v2-replan-start')) {
-    $('btn-v2-replan-start').onclick = () => withBtnLoading($('btn-v2-replan-start'), '⏳ 正在规划强契约并开工...', async () => {
+  if ($('btn-v2-replan-start') && !rpInfo) {
+    $('btn-v2-replan-start').onclick = () => withBtnLoading($('btn-v2-replan-start'), '⏳ 正在启动后台规划...', async () => {
       try {
         const res = await apiPost(`/api/product/requirements/${req.id}/replan`, { auto_start: true });
         showToast(res.message);
@@ -4542,17 +4577,37 @@ function renderRequirementDetail(detail) {
         } catch (err) { showToast(err.message, true); }
       });
     }
-    const doSyncHuman = btn => withBtnLoading(btn, '⏳ 同步并复测中...', async () => {
+    if (state.syncHumanTimer) {
+      window.clearInterval(state.syncHumanTimer);
+      state.syncHumanTimer = null;
+    }
+    const shInfo = activeSub.sync_human_running && activeSub.sync_human_running.active ? activeSub.sync_human_running : null;
+    if (shInfo) {
+      let shSec = Number(shInfo.elapsed_sec || 0);
+      state.syncHumanTimer = window.setInterval(() => {
+        shSec += 1;
+        const b1 = $('btn-v2-sync-human');
+        const b2 = $('btn-v2-sync-drift');
+        if ((!b1 || !b1.disabled) && (!b2 || !b2.disabled)) {
+          if (state.syncHumanTimer) { window.clearInterval(state.syncHumanTimer); state.syncHumanTimer = null; }
+          return;
+        }
+        const txt = `⏳ 后台同步并跑沙盒单测中（${shSec}s）...`;
+        if (b1 && b1.disabled) b1.textContent = txt;
+        if (b2 && b2.disabled) b2.textContent = txt;
+      }, 1000);
+    }
+    const doSyncHuman = btn => withBtnLoading(btn, '⏳ 正在启动后台同步...', async () => {
       try {
-        showToast('正在拉取分支最新提交并执行沙盒单测...');
         const res = await apiPost(`${subPrefix}/sync-human`, { comment: getComment() });
         showToast(res.message);
         renderRequirementDetail(res.detail);
+        syncPollingFromDetail(res.detail);
         loadRequirements(true);
       } catch (err) { showToast(err.message, true); }
     });
-    if ($('btn-v2-sync-human')) $('btn-v2-sync-human').onclick = () => doSyncHuman($('btn-v2-sync-human'));
-    if ($('btn-v2-sync-drift')) $('btn-v2-sync-drift').onclick = () => doSyncHuman($('btn-v2-sync-drift'));
+    if ($('btn-v2-sync-human') && !shInfo) $('btn-v2-sync-human').onclick = () => doSyncHuman($('btn-v2-sync-human'));
+    if ($('btn-v2-sync-drift') && !shInfo) $('btn-v2-sync-drift').onclick = () => doSyncHuman($('btn-v2-sync-drift'));
 
     if ($('btn-v2-handback-ai')) {
       $('btn-v2-handback-ai').onclick = async () => {

@@ -1789,7 +1789,19 @@ def replan_requirement(req_id: str, *, actor_name: str, auto_start: bool = False
         started_at=_rp_started,
     )
     if plan.get("planning_failed"):
-        raise RuntimeError(f"重新生成跨仓强契约失败：{plan['api_contract'].get('planning_error') or '模型暂时超时'}，请稍后重试")
+        err_detail = str(plan["api_contract"].get("planning_error") or "模型暂时超时")
+        try:
+            with _db("control") as conn:
+                cur_contract = dict(req.get("api_contract") or {})
+                cur_contract["planning_failed"] = True
+                cur_contract["planning_error"] = err_detail[:300]
+                conn.execute(
+                    "UPDATE requirements SET api_contract = %s, updated_at = now() WHERE id = %s",
+                    (Jsonb(cur_contract), req_id),
+                )
+        except Exception:
+            pass
+        raise RuntimeError(f"重新生成跨仓强契约失败：{err_detail}，请稍后重试")
     next_ver = int(req.get("contract_version") or 1) + 1
     with _db("control") as conn:
         conn.execute(
@@ -1823,6 +1835,73 @@ def replan_requirement(req_id: str, *, actor_name: str, auto_start: bool = False
             )
         _start_initial_subtasks_dag(req_id, actor_name)
     return {"id": req_id}
+
+
+_REPLAN_LOCK = threading.Lock()
+_REPLAN_INFLIGHT: dict[str, dict[str, Any]] = {}
+
+
+def get_replan_inflight(req_id: str) -> dict[str, Any] | None:
+    """Return active async replan info (backed by durable `v2_worker_jobs` with in-process fallback)."""
+    rid = str(req_id)
+    q_info = v2_queue.get_active_job("replan_requirement", requirement_id=rid)
+    if q_info:
+        return q_info
+    now_m = time.monotonic()
+    with _REPLAN_LOCK:
+        info = _REPLAN_INFLIGHT.get(rid)
+        if not info:
+            return None
+        elapsed = max(0, int(now_m - float(info.get("started_mono") or now_m)))
+        if elapsed > 600:
+            _REPLAN_INFLIGHT.pop(rid, None)
+            return None
+        return {
+            "active": True,
+            "started_at": str(info.get("started_at") or ""),
+            "elapsed_sec": elapsed,
+            "actor_name": str(info.get("actor_name") or ""),
+        }
+
+
+def start_replan_requirement_async(req_id: str, *, actor_name: str, auto_start: bool = False) -> dict[str, Any]:
+    """Validate requirement and enqueue durable async replan job (or fallback daemon thread)."""
+    rid = str(req_id)
+    with _db("console") as conn:
+        req = conn.execute("SELECT id, status FROM requirements WHERE id = %s", (rid,)).fetchone()
+    if not req:
+        raise ValueError("需求单不存在")
+    started_iso = _iso_now()
+    if v2_queue.durable_queue_enabled():
+        jid, existing = v2_queue.enqueue_unique_job(
+            "replan_requirement",
+            {"req_id": rid, "actor_name": actor_name, "auto_start": bool(auto_start)},
+            requirement_id=rid,
+            max_attempts=1,
+        )
+        if existing:
+            raise RuntimeError(f"后台正在重新生成跨仓强契约（操作人 {existing.get('actor_name') or '研发'}，已运行 {existing.get('elapsed_sec', 0)}s），请稍候")
+        return {"started": True, "job_id": jid, "started_at": started_iso, "durable": True}
+
+    now_m = time.monotonic()
+    with _REPLAN_LOCK:
+        existing = _REPLAN_INFLIGHT.get(rid)
+        if existing and (now_m - float(existing.get("started_mono") or now_m)) <= 600:
+            el = max(0, int(now_m - float(existing.get("started_mono") or now_m)))
+            raise RuntimeError(f"后台正在重新生成跨仓强契约（操作人 {existing.get('actor_name') or '研发'}，已运行 {el}s），请稍候")
+        _REPLAN_INFLIGHT[rid] = {"started_mono": now_m, "started_at": started_iso, "actor_name": actor_name}
+
+    def _runner() -> None:
+        try:
+            replan_requirement(rid, actor_name=actor_name, auto_start=auto_start)
+        except Exception:
+            pass
+        finally:
+            with _REPLAN_LOCK:
+                _REPLAN_INFLIGHT.pop(rid, None)
+
+    threading.Thread(target=_runner, name=f"fde-replan-{rid[:8]}", daemon=True).start()
+    return {"started": True, "started_at": started_iso, "durable": False}
 
 
 def extend_subtask_iterations(
@@ -2855,6 +2934,82 @@ def sync_human_commits(subtask_id: str, *, actor_name: str, note: str = "") -> d
     return {"id": str(row["requirement_id"])}
 
 
+_SYNC_HUMAN_LOCK = threading.Lock()
+_SYNC_HUMAN_INFLIGHT: dict[str, dict[str, Any]] = {}
+
+
+def get_sync_human_inflight(subtask_id: str) -> dict[str, Any] | None:
+    """Return active async human-commit sync info (backed by durable `v2_worker_jobs` with in-process fallback)."""
+    sid = str(subtask_id)
+    q_info = v2_queue.get_active_job("sync_human_commits", subtask_id=sid)
+    if q_info:
+        return q_info
+    now_m = time.monotonic()
+    with _SYNC_HUMAN_LOCK:
+        info = _SYNC_HUMAN_INFLIGHT.get(sid)
+        if not info:
+            return None
+        elapsed = max(0, int(now_m - float(info.get("started_mono") or now_m)))
+        if elapsed > 300:
+            _SYNC_HUMAN_INFLIGHT.pop(sid, None)
+            return None
+        return {
+            "active": True,
+            "started_at": str(info.get("started_at") or ""),
+            "elapsed_sec": elapsed,
+            "actor_name": str(info.get("actor_name") or ""),
+        }
+
+
+def start_sync_human_commits_async(subtask_id: str, *, actor_name: str, note: str = "") -> dict[str, Any]:
+    """Validate subtask and enqueue durable async human-commit sync + sandbox verification job."""
+    sid = str(subtask_id)
+    with _db("console") as conn:
+        row = conn.execute("SELECT id, requirement_id FROM requirement_subtasks WHERE id = %s", (sid,)).fetchone()
+    if not row:
+        raise ValueError("子任务不存在")
+    rid = str(row["requirement_id"])
+    started_iso = _iso_now()
+    if v2_queue.durable_queue_enabled():
+        jid, existing = v2_queue.enqueue_unique_job(
+            "sync_human_commits",
+            {"subtask_id": sid, "actor_name": actor_name, "note": note},
+            requirement_id=rid,
+            subtask_id=sid,
+            max_attempts=1,
+        )
+        if existing:
+            raise RuntimeError(f"后台正在同步该仓人工提交并执行沙盒单测（操作人 {existing.get('actor_name') or '研发'}，已运行 {existing.get('elapsed_sec', 0)}s），请稍候")
+        return {"started": True, "job_id": jid, "started_at": started_iso, "durable": True}
+
+    now_m = time.monotonic()
+    with _SYNC_HUMAN_LOCK:
+        existing = _SYNC_HUMAN_INFLIGHT.get(sid)
+        if existing and (now_m - float(existing.get("started_mono") or now_m)) <= 300:
+            el = max(0, int(now_m - float(existing.get("started_mono") or now_m)))
+            raise RuntimeError(f"后台正在同步该仓人工提交并执行沙盒单测（操作人 {existing.get('actor_name') or '研发'}，已运行 {el}s），请稍候")
+        _SYNC_HUMAN_INFLIGHT[sid] = {"started_mono": now_m, "started_at": started_iso, "actor_name": actor_name}
+
+    def _runner() -> None:
+        try:
+            sync_human_commits(sid, actor_name=actor_name, note=note)
+        except Exception as exc:
+            try:
+                with _db("control") as conn:
+                    conn.execute(
+                        "UPDATE requirement_subtasks SET last_error = %s, updated_at = now() WHERE id = %s",
+                        (f"同步人工提交失败：{exc}"[:2000], sid),
+                    )
+            except Exception:
+                pass
+        finally:
+            with _SYNC_HUMAN_LOCK:
+                _SYNC_HUMAN_INFLIGHT.pop(sid, None)
+
+    threading.Thread(target=_runner, name=f"fde-sync-human-{sid[:8]}", daemon=True).start()
+    return {"started": True, "started_at": started_iso, "durable": False}
+
+
 def handback_to_ai(subtask_id: str, *, actor_name: str, feedback_text: str) -> dict[str, Any]:
     with _db("control") as conn:
         sub = conn.execute("SELECT * FROM requirement_subtasks WHERE id = %s", (subtask_id,)).fetchone()
@@ -3417,15 +3572,19 @@ _DEV_MERGE_INFLIGHT: dict[str, dict[str, Any]] = {}
 
 
 def get_dev_merge_inflight(subtask_id: str) -> dict[str, Any] | None:
-    """Return active dev-side 3-way merge runtime info for a subtask, if running."""
+    """Return active dev-side 3-way merge runtime info (durable `v2_worker_jobs` first, in-memory fallback)."""
+    sid = str(subtask_id)
+    q_info = v2_queue.get_active_job("dev_conflict_resolve", subtask_id=sid)
+    if q_info:
+        return q_info
     now_m = time.monotonic()
     with _DEV_MERGE_LOCK:
-        info = _DEV_MERGE_INFLIGHT.get(str(subtask_id))
+        info = _DEV_MERGE_INFLIGHT.get(sid)
         if not info:
             return None
         elapsed = max(0, int(now_m - float(info.get("started_mono") or now_m)))
         if elapsed > 600:
-            _DEV_MERGE_INFLIGHT.pop(str(subtask_id), None)
+            _DEV_MERGE_INFLIGHT.pop(sid, None)
             return None
         return {
             "active": True,
@@ -3442,9 +3601,9 @@ def start_dev_conflict_resolve_async(
     gl_user: dict[str, Any],
     comment: str = "",
 ) -> dict[str, Any]:
-    """Validate permissions synchronously, acquire an exclusive per-subtask lock, and run dev 3-way merge in background.
+    """Validate permissions synchronously, acquire an exclusive durable lock, and dispatch dev 3-way merge to `fde-v2-worker`.
 
-    This guarantees refreshing the browser never loses progress or allows concurrent duplicate merges.
+    Never persists raw user OAuth tokens in PostgreSQL; worker uses project publication token with verified actor attribution.
     """
     sid = str(subtask_id)
     with _db("console") as conn:
@@ -3473,9 +3632,47 @@ def start_dev_conflict_resolve_async(
         if live_sha and row.get("last_verified_sha") and live_sha != row["last_verified_sha"]:
             raise RuntimeError("检测到源分支有尚未复测的新提交，请先点击「同步提交并重跑沙盒测试」后再融合")
 
-    now_m = time.monotonic()
     started_iso = _iso_now()
     actor_name = str(gl_user.get("username") or gl_user.get("name") or "owner")
+    safe_user = {
+        "id": int(gl_user.get("id") or 0),
+        "username": str(gl_user.get("username") or "owner"),
+        "name": str(gl_user.get("name") or gl_user.get("username") or "owner"),
+        "email": str(gl_user.get("email") or ""),
+        "is_admin": bool(gl_user.get("is_admin", False)),
+    }
+
+    if v2_queue.durable_queue_enabled():
+        jid, existing = v2_queue.enqueue_unique_job(
+            "dev_conflict_resolve",
+            {"subtask_id": sid, "gl_user": safe_user, "actor_name": actor_name, "comment": comment},
+            requirement_id=str(row["requirement_id"]),
+            subtask_id=sid,
+            max_attempts=1,
+        )
+        if existing:
+            raise RuntimeError(
+                f"AI 正在后台执行该仓 dev 侧无污染融合（操作人 {existing.get('actor_name') or '研发'}，已运行 {existing.get('elapsed_sec', 0)}s），请等待本轮完成"
+            )
+        try:
+            with _db("control") as conn:
+                conn.execute(
+                    "UPDATE requirement_subtasks SET last_failure_kind = CASE WHEN last_failure_kind = 'dev_merge' THEN '' ELSE last_failure_kind END, "
+                    "last_error = CASE WHEN last_failure_kind = 'dev_merge' THEN '' ELSE last_error END, updated_at = now() WHERE id = %s",
+                    (sid,),
+                )
+        except Exception:
+            pass
+        return {
+            "started": True,
+            "job_id": jid,
+            "subtask_id": sid,
+            "started_at": started_iso,
+            "actor_name": actor_name,
+            "durable": True,
+        }
+
+    now_m = time.monotonic()
     with _DEV_MERGE_LOCK:
         existing = _DEV_MERGE_INFLIGHT.get(sid)
         if existing and (now_m - float(existing.get("started_mono") or now_m)) <= 600:
@@ -3522,6 +3719,7 @@ def start_dev_conflict_resolve_async(
         "subtask_id": sid,
         "started_at": started_iso,
         "actor_name": actor_name,
+        "durable": False,
     }
 
 
@@ -3531,6 +3729,7 @@ def ai_resolve_dev_conflict_cleanly(
     gl_token: str,
     gl_user: dict[str, Any],
     comment: str = "",
+    skip_permission_recheck: bool = False,
 ) -> dict[str, Any]:
     """Perform a clean forward-only 3-way AI merge onto `dev` WITHOUT ever modifying the clean `fde/req-*` source branch."""
     with _db("console") as conn:
@@ -3556,23 +3755,25 @@ def ai_resolve_dev_conflict_cleanly(
     branch_name = str(row["branch_name"])
     test_command = list(cfg.get("command") or cfg.get("test_command") or [])
 
-    if not gl_user.get("is_admin"):
+    if not skip_permission_recheck and not gl_user.get("is_admin"):
         m_st, member = _gitlab_api("GET", f"/api/v4/projects/{gpid}/members/all/{gl_user['id']}", token=gl_token, use_bearer=True)
         if m_st != 200 or int((member or {}).get("access_level") or 0) < 30:
             raise PermissionError(f"您的 GitLab 账号 ({gl_user['username']}) 在该项目缺少 Developer (30+) 权限")
 
     _dm_t0 = time.monotonic()
     _dm_started = _iso_now()
+    pub_token = str((_load_broker_tokens().get(gpid) or {}).get("publication_token") or "")
+    read_tok = pub_token or None
+    api_tok = gl_token or pub_token
+    api_bearer = bool(gl_token)
     # Verify source branch head matches verified SHA
     enc_b = urllib.parse.quote(branch_name, safe="")
-    st_b, b_data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/{enc_b}", token=gl_token, use_bearer=True)
+    st_b, b_data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/{enc_b}", token=api_tok or None, use_bearer=api_bearer)
     if st_b == 200 and isinstance(b_data, dict):
         live_sha = str((b_data.get("commit") or {}).get("id") or "")
         if live_sha and row.get("last_verified_sha") and live_sha != row["last_verified_sha"]:
             raise RuntimeError("检测到源分支有尚未复测的新提交，请先点击「同步提交并重跑沙盒测试」后再融合")
 
-    pub_token = str((_load_broker_tokens().get(gpid) or {}).get("publication_token") or "")
-    read_tok = pub_token or None
     main_files = _gitlab_repo_files(gpid, default_branch, token=read_tok)
     dev_files = _gitlab_repo_files(gpid, "dev", token=read_tok)
     branch_files = _gitlab_repo_files(gpid, branch_name, token=read_tok)
@@ -4053,14 +4254,20 @@ def ai_resolve_dev_conflict_cleanly(
             "author_email": str(gl_user.get("email") or f"{gl_user.get('username') or 'fde'}@fde.local"),
             "actions": actions,
         }
-        c_st, c_resp = _gitlab_api(
-            "POST", f"/api/v4/projects/{gpid}/repository/commits",
-            token=gl_token, use_bearer=True, payload=c_payload,
-        )
-        if c_st not in (200, 201) and pub_token:
+        if gl_token:
             c_st, c_resp = _gitlab_api(
                 "POST", f"/api/v4/projects/{gpid}/repository/commits",
-                token=pub_token, use_bearer=False, payload=c_payload,
+                token=gl_token, use_bearer=True, payload=c_payload,
+            )
+            if c_st not in (200, 201) and pub_token:
+                c_st, c_resp = _gitlab_api(
+                    "POST", f"/api/v4/projects/{gpid}/repository/commits",
+                    token=pub_token, use_bearer=False, payload=c_payload,
+                )
+        else:
+            c_st, c_resp = _gitlab_api(
+                "POST", f"/api/v4/projects/{gpid}/repository/commits",
+                token=pub_token or None, use_bearer=False, payload=c_payload,
             )
         if c_st not in (200, 201) or not isinstance(c_resp, dict):
             msg = c_resp.get("message") if isinstance(c_resp, dict) else str(c_resp)
@@ -4083,8 +4290,8 @@ def ai_resolve_dev_conflict_cleanly(
         )
         if comment.strip():
             note += f"\n- 审批备注：{comment.strip()}"
-        _gitlab_api("POST", f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}/notes", token=gl_token, use_bearer=True, payload={"body": note})
-        _gitlab_api("PUT", f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}", token=gl_token, use_bearer=True, payload={"state_event": "close"})
+        _gitlab_api("POST", f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}/notes", token=api_tok or None, use_bearer=api_bearer, payload={"body": note})
+        _gitlab_api("PUT", f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}", token=api_tok or None, use_bearer=api_bearer, payload={"state_event": "close"})
 
     req_id = str(row["requirement_id"])
     approval_obj = {
@@ -5461,6 +5668,7 @@ def get_requirement_detail(
                 dev_conflict = None
         s["dev_conflict"] = dev_conflict
         s["dev_merge_running"] = get_dev_merge_inflight(str(s["id"]))
+        s["sync_human_running"] = get_sync_human_inflight(str(s["id"]))
         return s
 
     if subs:
@@ -5482,6 +5690,7 @@ def get_requirement_detail(
 
     req_out = dict(req)
     req_out["prod_deploy_info"] = (req_out.get("test_deploy_info") or {}).get("prod_deploy") or {}
+    req_out["replan_running"] = get_replan_inflight(req_id)
     return {
         "requirement": req_out,
         "subtasks": enriched_subs,
@@ -5532,6 +5741,8 @@ def get_requirement_light_status(req_id: str) -> dict[str, Any]:
     audit = req.get("cross_repo_audit") if isinstance(req.get("cross_repo_audit"), dict) else {}
     v_status = str((latest_v or {}).get("status") or "")
     dev_merge_active = [str(s["id"]) for s in subs if get_dev_merge_inflight(str(s["id"]))]
+    sync_human_active = [str(s["id"]) for s in subs if get_sync_human_inflight(str(s["id"]))]
+    replan_active = bool(get_replan_inflight(req_id))
     fp_obj = {
         "req_status": req["status"],
         "req_updated": str(req["updated_at"]),
@@ -5543,6 +5754,8 @@ def get_requirement_light_status(req_id: str) -> dict[str, Any]:
         "verify_run_id": str((latest_v or {}).get("run_id") or ""),
         "verify_status": v_status,
         "dev_merge_active": dev_merge_active,
+        "sync_human_active": sync_human_active,
+        "replan_active": replan_active,
         "subs": [
             (str(s["id"]), s["status"], s["current_head_sha"], s["iteration_count"], s["max_iterations"], s["dev_mr_iid"], s["main_mr_iid"], s["last_failure_kind"], s["last_error"])
             for s in subs
@@ -5553,6 +5766,8 @@ def get_requirement_light_status(req_id: str) -> dict[str, Any]:
     has_working = (
         any(s["status"] in ("ai_working", "waiting_upstream") for s in subs)
         or bool(dev_merge_active)
+        or bool(sync_human_active)
+        or replan_active
         or any(d["status"] == "fixing" and "正在后台" in str(d.get("triage_reason") or "") for d in defects)
         or (audit.get("status") == "running")
         or (v_status == "running")

@@ -535,7 +535,10 @@ def _call_llm_json_once(
             {"role": "user", "content": user_prompt},
         ],
     }
-    if effort in ("none", "low", "medium", "high", "xhigh"):
+    is_deepseek = ("deepseek" in base_url.lower()) or ("deepseek" in model_name.lower())
+    if effort == "none" and is_deepseek:
+        body["thinking"] = {"type": "disabled"}
+    elif effort in ("none", "low", "medium", "high", "xhigh"):
         body["reasoning_effort"] = effort
     if stream:
         body["stream"] = True
@@ -553,8 +556,9 @@ def _call_llm_json_once(
     try:
         resp_cm = opener.open(req, timeout=per_read_timeout)
     except urllib.error.HTTPError as exc:
-        if exc.code == 400 and "reasoning_effort" in body:
+        if exc.code == 400 and ("reasoning_effort" in body or "thinking" in body):
             body.pop("reasoning_effort", None)
+            body.pop("thinking", None)
             req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
             resp_cm = opener.open(req, timeout=per_read_timeout)
         else:
@@ -3459,6 +3463,18 @@ def ai_resolve_dev_conflict_cleanly(
 
     working_files = dict(base_merged)
 
+    def _is_same_origin_added_test(path: str, dev_txt: str, br_txt: str) -> bool:
+        """Detect a requirement's own newly added test file being re-merged into dev (Round 2+ bugfix)."""
+        if not _is_test_file_path(path) or path in main_files or not dev_txt or not br_txt:
+            return False
+        sym_pat = re.compile(r"(?:^|\n)\s*(?:class\s+([A-Za-z_]\w*)|def\s+(test_[A-Za-z0-9_]+)|(?:test|it|describe)\s*\(\s*['\"]([^'\"]+))")
+        dev_syms = {m.group(1) or m.group(2) or m.group(3) for m in sym_pat.finditer(dev_txt)}
+        br_syms = {m.group(1) or m.group(2) or m.group(3) for m in sym_pat.finditer(br_txt)}
+        if not dev_syms or not br_syms:
+            return False
+        overlap_ratio = len(dev_syms & br_syms) / max(1, min(len(dev_syms), len(br_syms)))
+        return overlap_ratio >= 0.5
+
     # Fast-path: run deterministic `git merge-file` on each overlapping file first (~5ms per file)
     auto_merged_files: list[str] = []
     still_conflicting: list[str] = []
@@ -3467,12 +3483,18 @@ def ai_resolve_dev_conflict_cleanly(
         with tempfile.TemporaryDirectory(prefix="fde-3way-") as tmp3:
             troot = Path(tmp3)
             for idx, p in enumerate(overlapping):
+                dev_txt = dev_files.get(p, "")
+                br_txt = branch_files.get(p, "")
+                if _is_same_origin_added_test(p, dev_txt, br_txt) and not _detect_semantic_merge_duplications(p, br_txt):
+                    working_files[p] = br_txt
+                    auto_merged_files.append(p)
+                    continue
                 f_dev = troot / f"dev_{idx}"
                 f_base = troot / f"base_{idx}"
                 f_inc = troot / f"inc_{idx}"
-                f_dev.write_text(dev_files.get(p, ""), encoding="utf-8")
+                f_dev.write_text(dev_txt, encoding="utf-8")
                 f_base.write_text(main_files.get(p, ""), encoding="utf-8")
-                f_inc.write_text(branch_files.get(p, ""), encoding="utf-8")
+                f_inc.write_text(br_txt, encoding="utf-8")
                 proc = subprocess.run(
                     ["git", "merge-file", "-p", str(f_dev), str(f_base), str(f_inc)],
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
@@ -3542,7 +3564,7 @@ def ai_resolve_dev_conflict_cleanly(
             res = _call_llm_json(
                 sys_prompt_merge,
                 json.dumps(usr_obj, ensure_ascii=False),
-                timeout=150.0,
+                timeout=180.0,
                 stream=True,
                 reasoning_effort="low",
             )
@@ -3686,13 +3708,17 @@ def ai_resolve_dev_conflict_cleanly(
                 "readonly_dev_context_files": dev_context_files,
                 "sandbox_test_error": compact_err,
             }
+            # Adaptive "fast first, deep fallback": Round 1 disables long thinking for 10-20s quick fix;
+            # Rounds 2-3 re-enable full reasoning with 180s headroom so complex multi-feature conflicts never lose accuracy.
+            round_effort = "none" if _fix_round == 0 else "low"
+            round_timeout = 120.0 if _fix_round == 0 else 180.0
             try:
                 res2 = _call_llm_json(
                     sys_prompt_fix,
                     json.dumps(fix_usr_obj, ensure_ascii=False),
-                    timeout=90.0,
+                    timeout=round_timeout,
                     stream=True,
-                    reasoning_effort="low",
+                    reasoning_effort=round_effort,
                 )
             except TimeoutError:
                 err_msg = "AI 在 dev 侧测试兼容修复阶段超时（模型响应过慢），已中止写入 dev，源分支保持干净未动，请稍后重试"

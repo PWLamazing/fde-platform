@@ -3059,7 +3059,7 @@ function renderRequirementDetail(detail) {
       </details>`;
   }
 
-  // Cross-Repo Diff Reconciliation Audit Card (for multi-repo requirements)
+  // Cross-Repo Diff Reconciliation Audit Card (clean severity-layered view)
   const totalReposCount = Number((detail.hidden_subtask_summary || {}).total || subs.length || 0);
   const audit = req.cross_repo_audit && typeof req.cross_repo_audit === 'object' ? req.cross_repo_audit : {};
   let crossAuditHtml = '';
@@ -3072,19 +3072,59 @@ function renderRequirementDetail(detail) {
       mismatch: { cls: 'err', pillCls: 'pill-err', label: '🚨 发现严重不一致（需对齐）' },
       running: { cls: '', pillCls: 'pill-info', label: '⏳ AI 正在交叉对账前后端 Diff...' },
     };
+    const catLabelMap = {
+      route_path: '接口路径',
+      endpoint: '接口路径',
+      field_name: '字段定义',
+      schema: '数据结构',
+      field_order: '顺序约定',
+      data_type: '数据类型',
+      value_range: '边界校验',
+      validation: '校验规则',
+      error_code: '错误码',
+      status_code: '状态码',
+      auth: '鉴权口径',
+      other: '交互口径',
+      check: '口径检查',
+    };
     const sm = statusMap[aStatus] || { cls: '', pillCls: 'pill-info', label: '🔍 尚未执行交叉对账' };
-    const issueRows = aIssues.map(iss => {
+    const blockerCount = aIssues.filter(i => i.severity === 'blocker').length;
+    const warnCount = aIssues.length - blockerCount;
+    // Sort blockers first so critical items always stay on top
+    const sortedIssues = [...aIssues].sort((a, b) => (a.severity === 'blocker' ? 0 : 1) - (b.severity === 'blocker' ? 0 : 1));
+    const renderAuditIssue = iss => {
       const isB = iss.severity === 'blocker';
-      return `<div class="v2-defect-item" style="margin-top:8px;border-color:${isB ? '#ffa39e' : '#ffe58f'};background:${isB ? '#fff7f6' : '#fffdf5'};">
-        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-          <span class="pill ${isB ? 'pill-err' : 'pill-warn'} pill-nodot">${isB ? '严重不一致 (blocker)' : '口径提醒 (warning)'}</span>
-          <code class="mono" style="font-size:11.5px;background:#f2f3f5;padding:1px 6px;border-radius:4px;">${esc(iss.category || 'check')}</code>
-          <strong>${esc(iss.title)}</strong>
+      const catZh = catLabelMap[String(iss.category || '').toLowerCase()] || (iss.category || '口径检查');
+      return `<details class="fde-audit-item ${isB ? 'is-blocker' : ''}" ${isB ? 'open' : ''}>
+        <summary>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;">
+            <span class="pill ${isB ? 'pill-err' : 'pill-warn'} pill-nodot">${isB ? '🚨 阻塞项' : '⚠️ 口径提醒'}</span>
+            <span class="pill pill-nodot">${esc(catZh)}</span>
+            <strong style="color:var(--ink-primary);word-break:break-word;">${esc(iss.title)}</strong>
+          </div>
+          <span style="flex-shrink:0;font-size:11.5px;color:var(--lark-blue);font-weight:500;">
+            <span class="lbl-closed">▸ 查看详情</span>
+            <span class="lbl-open">▾ 收起</span>
+          </span>
+        </summary>
+        <div class="fde-audit-body">
+          ${iss.detail ? `<div style="color:var(--ink-secondary);"><strong>差异说明：</strong>${formatFriendlyInline(iss.detail)}</div>` : ''}
+          ${iss.suggested_fix ? `<div class="fde-audit-fix"><strong>💡 统一对齐建议：</strong>${formatFriendlyInline(iss.suggested_fix)}</div>` : ''}
         </div>
-        <div class="card-sub" style="margin-top:5px;">${esc(iss.detail)}</div>
-        ${iss.suggested_fix ? `<div class="card-sub" style="margin-top:4px;color:var(--lark-blue);"><strong>统一对齐建议：</strong>${esc(iss.suggested_fix)}</div>` : ''}
-      </div>`;
-    }).join('');
+      </details>`;
+    };
+    const auditLimit = Math.max(3, blockerCount);
+    const issueRows = sortedIssues.length
+      ? renderCollapsibleTail(
+          sortedIssues.slice(0, auditLimit).map(renderAuditIssue).join(''),
+          sortedIssues.length > auditLimit ? sortedIssues.slice(auditLimit).map(renderAuditIssue).join('') : '',
+          `展开其余 ${sortedIssues.length - auditLimit} 条口径提醒`,
+          `收起其余 ${sortedIssues.length - auditLimit} 条`,
+        )
+      : '';
+    const countPills = aIssues.length
+      ? `${blockerCount ? `<span class="pill pill-err pill-nodot">阻塞 ${blockerCount}</span>` : ''}${warnCount ? `<span class="pill pill-warn pill-nodot">提醒 ${warnCount} 项（点击单条查看详情）</span>` : ''}`
+      : '';
     const autoReworkNote = audit.auto_reworked
       ? `<div class="card-sub" style="margin-top:6px;color:#137333;font-weight:600;">🤖 已自动打回「${esc((audit.reworked_repos || []).join('、'))}」触发 AI 对齐修复（第 ${esc(audit.auto_rework_count || 1)}/2 次自动对齐）</div>`
       : '';
@@ -3105,6 +3145,7 @@ function renderRequirementDetail(detail) {
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <strong>🔗 前后端 Diff 自动交叉对账</strong>
             <span class="pill ${sm.pillCls} pill-nodot">${esc(sm.label)}</span>
+            ${countPills}
             ${audit.checked_at ? `<span class="card-sub mono">${esc(fmtBjTime(audit.checked_at))}</span>` : ''}
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -3112,7 +3153,7 @@ function renderRequirementDetail(detail) {
             ${!isTerminalReq ? `<button id="btn-v2-cross-audit-run" type="button" class="btn btn-outline btn-sm" ${canRunCrossAudit ? '' : 'disabled'} title="${esc(crossAuditRunTip)}">${aStatus ? '🔍 重新对账' : '🔍 立即执行交叉对账'}</button>` : ''}
           </div>
         </div>
-        ${audit.summary ? `<div class="card-sub" style="margin-top:6px;">${esc(audit.summary)}</div>` : ''}
+        ${audit.summary ? `<div class="card-sub" style="margin-top:6px;line-height:1.6;">${formatFriendlyInline(audit.summary)}</div>` : ''}
         ${autoReworkNote}
         ${issueRows}
       </div>`;
@@ -3289,19 +3330,21 @@ function renderRequirementDetail(detail) {
       }
     }
 
-    // Commits timeline (AI vs Human badges)
+    // Commits timeline (clean two-line cards; never squished by sibling column)
     const commitsHtml = (activeSub.commits || []).length
       ? activeSub.commits.map(c => `
-          <div class="v2-commit-row">
-            <div>
-              <span class="pill ${c.is_ai ? 'pill-info' : 'pill-ok'} pill-nodot">${c.is_ai ? '🤖 AI' : '👤 人工'}</span>
-              <strong style="margin-left:6px;">${esc(c.author_name)}</strong>
-              <span style="margin-left:6px;">${esc(c.title)}</span>
+          <div class="fde-commit-card">
+            <div class="fde-commit-meta">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span class="pill ${c.is_ai ? 'pill-info' : 'pill-ok'} pill-nodot">${c.is_ai ? '🤖 AI' : '👤 人工'}</span>
+                <strong>${esc(c.author_name)}</strong>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                ${c.committed_date ? `<span class="mono" style="font-size:11.5px;color:var(--ink-muted);">${esc(fmtBjTime(c.committed_date, true))}</span>` : ''}
+                <code class="fde-inline-code">${esc(c.short_id)}</code>
+              </div>
             </div>
-            <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-              ${c.committed_date ? `<span class="mono" style="font-size:11.5px;color:var(--ink-muted);">${esc(fmtBjTime(c.committed_date, true))}</span>` : ''}
-              <span class="mono" style="color:var(--ink-muted);">${esc(c.short_id)}</span>
-            </div>
+            <div class="fde-commit-title">${esc(c.title)}</div>
           </div>`).join('')
       : '<div class="card-sub">尚未产生分支提交</div>';
 
@@ -3326,8 +3369,11 @@ function renderRequirementDetail(detail) {
           const sandboxPill = parsed.isNetworklessSandbox
             ? '<span class="pill pill-info pill-nodot">🛡️ 无网容器沙盒</span>'
             : '';
+          const shortAsset = parsed.fr001Asset
+            ? parsed.fr001Asset.replace(/（[^）]*）/g, '').replace(/\([^)]*\)/g, '').replace(/\s{2,}/g, ' ').trim()
+            : '';
           const assetPill = parsed.fr001Asset
-            ? `<span class="pill pill-nodot" title="${esc(parsed.fr001Asset)}">📦 ${esc(parsed.fr001Asset)}</span>`
+            ? `<span class="pill pill-nodot" title="${esc(parsed.fr001Asset)}">📦 ${esc(shortAsset || parsed.fr001Asset)}</span>`
             : '';
           const failSummaryLine = (!it.sandbox_passed && parsed.failedItems.length)
             ? `<div class="card-sub" style="margin:4px 0 0;color:#b91c1c;">失败项：${parsed.failedItems.map(fi => `<code>${esc(fi.fileLabel)}</code> ${esc(fi.reason)}`).join('；')}</div>`

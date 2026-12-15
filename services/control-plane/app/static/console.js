@@ -2729,6 +2729,195 @@ async function selectRequirement(reqId, silent = false) {
   }
 }
 
+function formatFriendlyInline(text) {
+  let out = esc(String(text || ''));
+  // Highlight inline backticks first
+  out = out.replace(/`([^`]{1,80})`/g, (_, code) => `<code class="fde-inline-code">${code}</code>`);
+  // Highlight common file paths & API paths outside existing HTML tags
+  out = out.replace(/(<[^>]+>)|(\b(?:tests\/)?[a-zA-Z0-9_.-]+\.(?:js|ts|vue|py|html|css|json|yaml|yml)\b|\/api\/[a-zA-Z0-9_/-]+)/g, (m, tag, tok) => {
+    if (tag) return tag;
+    return `<code class="fde-inline-code">${tok}</code>`;
+  });
+  return out;
+}
+
+function splitSpecToPoints(rawSpec) {
+  const txt = String(rawSpec || '').trim();
+  if (!txt) return [];
+  // Normalize newlines & numbered separators like "1)" / "2)" / "1、" / "；"
+  const rawParts = txt
+    .replace(/\r\n/g, '\n')
+    .replace(/(?:^|\s)[（(]?(\d{1,2})[)）\.、]\s+/g, '\n')
+    .split(/\n|；|。(?=\s*(?:新增|修改|保留|支持|覆盖|严禁|不修改|状态|进入|点击|提交|成功|失败|取消|编辑|渲染|前端|后端|测试))/)
+    .map(s => s.replace(/^[•·\-–—\s]+/, '').replace(/[；;。\s]+$/, '').trim())
+    .filter(Boolean);
+  const merged = [];
+  for (const part of rawParts) {
+    if (merged.length && part.length < 14) {
+      merged[merged.length - 1] += '；' + part;
+    } else {
+      merged.push(part);
+    }
+  }
+  return merged.length ? merged : [txt];
+}
+
+function renderFriendlySpecCard(rawSpec) {
+  const points = splitSpecToPoints(rawSpec);
+  if (!points.length) return '';
+  const visibleCount = 3;
+  const headPts = points.slice(0, visibleCount);
+  const morePts = points.slice(visibleCount);
+  const renderItems = (arr, offset) => `<ul class="fde-spec-list">${arr.map((pt, i) => `
+    <li class="fde-spec-item">
+      <span class="fde-spec-num">${offset + i + 1}</span>
+      <span>${formatFriendlyInline(pt)}</span>
+    </li>`).join('')}</ul>`;
+  return `
+    <div class="fde-spec-card">
+      <div class="fde-spec-head">
+        <strong>📋 子仓改造要点</strong>
+        <span class="pill pill-info pill-nodot">共 ${points.length} 条</span>
+      </div>
+      ${renderItems(headPts, 0)}
+      ${morePts.length ? `
+        <details class="fde-more-details">
+          <summary>展开其余 ${morePts.length} 条开发与测试细则</summary>
+          <div style="margin-top:8px;">${renderItems(morePts, visibleCount)}</div>
+        </details>` : ''}
+    </div>`;
+}
+
+function parseSandboxReceipt(rawText, passedHint = null) {
+  const raw = String(rawText || '');
+  const info = {
+    isNetworklessSandbox: /supervisor_networkless_container|无网只读容器沙盒/.test(raw),
+    fr001Asset: '',
+    totalTests: null,
+    durationSec: '',
+    failures: 0,
+    errors: 0,
+    passedTests: null,
+    failedItems: [],
+    hasRaw: Boolean(raw.trim()),
+  };
+  const mAsset = raw.match(/\[FR-001\s*生效资产[：:]\s*([^\]]+)\]/);
+  if (mAsset) info.fr001Asset = mAsset[1].trim();
+  const mRan = raw.match(/Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)s/i);
+  if (mRan) {
+    info.totalTests = Number(mRan[1]);
+    info.durationSec = mRan[2];
+  }
+  const mFail = raw.match(/failures=(\d+)/i);
+  const mErr = raw.match(/errors=(\d+)/i);
+  if (mFail) info.failures = Number(mFail[1]);
+  if (mErr) info.errors = Number(mErr[1]);
+  if (info.totalTests !== null) {
+    const bad = info.failures + info.errors;
+    info.passedTests = Math.max(0, info.totalTests - bad);
+  }
+  // Extract per-failure human-friendly items from unittest blocks
+  const blockRe = /(FAIL|ERROR):\s+([a-zA-Z0-9_]+)\s*\(([^)]+)\)([\s\S]*?)(?=\n={10,}|\n-{10,}\nRan\s+\d+|$)/g;
+  let m;
+  while ((m = blockRe.exec(raw)) !== null && info.failedItems.length < 6) {
+    const testFn = m[2];
+    const testPath = m[3];
+    const body = m[4] || '';
+    const mFile = body.match(/File\s+"[^"]*?([^/\\"]+\.py)",\s+line\s+(\d+)/);
+    const fileLabel = mFile ? `${mFile[1]} 第 ${mFile[2]} 行` : testPath.split('.')[0];
+    let reason = '断言结果与预期不符';
+    if (/Regex didn't match/i.test(body)) {
+      reason = '页面/代码结构正则校验未命中（通常是并行需求改动了同一区域的 HTML 或代码写法，触发旧单测冲突）';
+    } else if (/not found in/i.test(body)) {
+      const mLit = body.match(/AssertionError:\s*(['"][^'"]{1,50}['"])\s+not found/i);
+      reason = mLit ? `代码中未找到预期片段 ${mLit[1]}（可能被新改动替换或重命名）` : '预期文案或代码片段未命中';
+    } else if (/SyntaxError/i.test(body)) {
+      reason = '代码存在语法错误';
+    } else if (/ModuleNotFoundError|ImportError/i.test(body)) {
+      reason = '缺少依赖模块或导入路径错误';
+    } else if (/AttributeError|KeyError|TypeError|NameError/i.test(body)) {
+      const mEx = body.match(/((?:Attribute|Key|Type|Name)Error[^\n]{0,90})/);
+      reason = mEx ? `运行时对象/字段错误：${mEx[1]}` : '运行时对象或字段不匹配';
+    } else if (/AssertionError:/i.test(body)) {
+      const mAe = body.match(/AssertionError:\s*([^\n]{1,100})/);
+      if (mAe) reason = `断言未通过：${mAe[1].replace(/\.\.\.\[truncated\].*/, '...')}`;
+    }
+    info.failedItems.push({ testFn, fileLabel, reason });
+  }
+  return info;
+}
+
+function renderFriendlyErrorBox(rawError, kind, branchName = '') {
+  const raw = String(rawError || '').trim();
+  if (!raw) return '';
+  const parsed = parseSandboxReceipt(raw, false);
+  let headline = '本轮执行未通过';
+  let tip = '可展开下方原始日志核对细节，或重试 / 人工接管处理。';
+  const bullets = [];
+
+  if (/HTTP\s*402|余额或配额不足|Payment Required/i.test(raw)) {
+    headline = '外部大模型接口额度或余额不足（HTTP 402）';
+    tip = '请前往「系统与集成设置 → 4. AI 大模型接口」检查余额或切换可用模型后重试。';
+  } else if (/HTTP\s*429|限流|Too Many Requests/i.test(raw)) {
+    headline = '大模型接口触发频控限流（HTTP 429）';
+    tip = '稍等片刻后点击重试，或在模型设置中切换更高配额的模型。';
+  } else if (/超时|TimeoutError/i.test(raw)) {
+    headline = '大模型响应或沙盒执行超时（未扣减迭代额度）';
+    tip = '已自动中止写入以保护分支干净，可直接点击重试。';
+  } else if (/语义合并检查未通过|存在重复的/.test(raw)) {
+    headline = '语义安全护栏拦截了重复代码块（防止静默覆盖功能）';
+    raw.split('\n').filter(l => l.includes('重复')).slice(0, 4).forEach(l => bullets.push(l.trim()));
+    tip = '可再次点击「AI 在 dev 侧无污染融合」重试，或点「我来接管修改」人工合并重复块。';
+  } else if (parsed.totalTests !== null && (parsed.failures + parsed.errors) > 0) {
+    const bad = parsed.failures + parsed.errors;
+    const scopeNote = kind === 'dev_merge'
+      ? `（已拦截写入 dev，源分支 ${branchName || '功能分支'} 保持干净未动）`
+      : '（本轮未通过沙盒单测门禁）';
+    headline = `沙盒单测 ${parsed.passedTests}/${parsed.totalTests} 通过，${bad} 项未通过${scopeNote}`;
+    for (const fi of parsed.failedItems) {
+      bullets.push(`<code>${esc(fi.fileLabel)}</code>（<code>${esc(fi.testFn)}</code>）：${esc(fi.reason)}`);
+    }
+    tip = kind === 'dev_merge'
+      ? '建议：可再次点击「AI 在 dev 侧无污染融合」重试；若 dev 上积压了多个已验完但未合入 main 的前置需求，建议先将前置需求终审合入 main 清理基线，或点「我来接管修改」人工定夺。'
+      : '建议：可点「重试 AI 执行」，或填写具体修改建议后点「附带修改意见重跑 AI」。';
+  } else {
+    const firstLine = raw.split('\n')[0].slice(0, 160);
+    headline = firstLine || '本轮执行出现异常';
+    if (kind === 'dev_merge') {
+      tip = '已中止写入 dev，源分支保持干净未动。可展开原始日志确认原因后重试。';
+    }
+  }
+
+  return `
+    <div class="fde-friendly-err">
+      <div class="fde-friendly-err-title">⚠️ ${esc(headline)}</div>
+      ${bullets.length ? `<ul class="fde-friendly-err-list">${bullets.map(b => `<li>${b}</li>`).join('')}</ul>` : ''}
+      <div class="fde-friendly-err-tip">💡 ${esc(tip)}</div>
+      <details class="fde-raw-details">
+        <summary>展开原始技术堆栈（Traceback / 报错详情）</summary>
+        <pre class="code-box" style="margin-top:6px;max-height:220px;overflow:auto;font-size:11.5px;">${esc(raw)}</pre>
+      </details>
+    </div>`;
+}
+
+function renderFriendlyReqDescription(desc) {
+  const txt = String(desc || '').trim();
+  if (!txt) return '';
+  const lines = txt.split('\n');
+  if (txt.length <= 150 && lines.length <= 3) {
+    return `<div class="fde-desc-box" style="white-space:pre-wrap;">${formatFriendlyInline(txt)}</div>`;
+  }
+  const preview = txt.slice(0, 140).replace(/\s+$/, '') + '…';
+  return `
+    <div class="fde-desc-box">
+      <div>${formatFriendlyInline(preview)}</div>
+      <details class="fde-more-details">
+        <summary>展开完整需求描述（共 ${txt.length} 字）</summary>
+        <div style="margin-top:6px;white-space:pre-wrap;padding:8px 10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;">${formatFriendlyInline(txt)}</div>
+      </details>
+    </div>`;
+}
+
 function renderRequirementDetail(detail) {
   const req = detail.requirement;
   const subs = detail.subtasks || [];
@@ -2753,29 +2942,42 @@ function renderRequirementDetail(detail) {
     return `<div class="v2-step ${cls}">${esc(s)}</div>`;
   }).join('')}</div>`;
 
-  // Acceptance Criteria & AI Default Assumptions Card
+  // Acceptance Criteria & AI Default Assumptions Card (compact progressive disclosure)
   const acList = Array.isArray(req.acceptance_criteria) ? req.acceptance_criteria : [];
   const assumpList = Array.isArray(req.assumptions) ? req.assumptions : [];
   let criteriaAssumpHtml = '';
   if (acList.length || assumpList.length) {
-    const acRows = acList.map(ac => `
-      <div style="display:flex;align-items:flex-start;gap:6px;font-size:12.5px;margin-bottom:5px;">
-        <span class="pill pill-info pill-nodot" style="flex-shrink:0;">${esc(ac.id || 'AC')}</span>
-        <span>${esc(ac.text || '')}</span>
-      </div>`).join('');
-    const assumpRows = assumpList.map(a => `
-      <div style="padding:6px 10px;border-radius:6px;background:#fffbe6;border:1px solid #ffe58f;font-size:12.5px;margin-bottom:6px;">
-        <strong>${esc(a.topic || '默认约定')}：</strong>
-        <span style="color:#ad4e00;font-weight:600;">${esc(a.choice || '')}</span>
-        ${a.reason ? `<span class="card-sub" style="margin-left:6px;">（${esc(a.reason)}）</span>` : ''}
-      </div>`).join('');
-    criteriaAssumpHtml = `
-      <div class="v2-panel" style="background:#fcfdff;border-color:#d6e4ff;">
-        <div class="${acList.length && assumpList.length ? 'panel-grid-2' : ''}" style="gap:14px;">
-          ${acList.length ? `<div><strong style="display:block;margin-bottom:8px;font-size:13px;">📋 业务验收条件清单（共 ${esc(acList.length)} 项）</strong>${acRows}</div>` : ''}
-          ${assumpList.length ? `<div><strong style="display:block;margin-bottom:8px;font-size:13px;">💡 AI 自动拍板的默认假设（初审请顺手核对）</strong>${assumpRows}</div>` : ''}
-        </div>
+    const renderAcItem = ac => `
+      <div style="display:flex;align-items:flex-start;gap:7px;font-size:12.5px;line-height:1.6;margin-bottom:6px;">
+        <span class="pill pill-info pill-nodot" style="flex-shrink:0;margin-top:1px;">${esc(ac.id || 'AC')}</span>
+        <span>${formatFriendlyInline(ac.text || '')}</span>
       </div>`;
+    const renderAssumpItem = a => `
+      <div style="padding:7px 10px;border-radius:6px;background:#fffbe6;border:1px solid #ffe58f;font-size:12.5px;line-height:1.55;margin-bottom:6px;">
+        <strong>${esc(a.topic || '默认约定')}：</strong>
+        <span style="color:#ad4e00;font-weight:600;">${formatFriendlyInline(a.choice || '')}</span>
+        ${a.reason ? `<div class="card-sub" style="margin:3px 0 0;font-size:11.5px;">依据：${esc(a.reason)}</div>` : ''}
+      </div>`;
+    const acLimit = 3;
+    const assumpLimit = 3;
+    const acBlock = acList.length ? `<div>
+      <strong style="display:block;margin-bottom:8px;font-size:13px;">📋 业务验收条件清单（共 ${esc(acList.length)} 项）</strong>
+      ${acList.slice(0, acLimit).map(renderAcItem).join('')}
+      ${acList.length > acLimit ? `<details class="fde-more-details"><summary>展开其余 ${acList.length - acLimit} 项验收条件</summary><div style="margin-top:6px;">${acList.slice(acLimit).map(renderAcItem).join('')}</div></details>` : ''}
+    </div>` : '';
+    const assumpBlock = assumpList.length ? `<div>
+      <strong style="display:block;margin-bottom:8px;font-size:13px;">💡 AI 自动拍板的默认假设（初审请顺手核对）</strong>
+      ${assumpList.slice(0, assumpLimit).map(renderAssumpItem).join('')}
+      ${assumpList.length > assumpLimit ? `<details class="fde-more-details"><summary>展开其余 ${assumpList.length - assumpLimit} 项默认假设</summary><div style="margin-top:6px;">${assumpList.slice(assumpLimit).map(renderAssumpItem).join('')}</div></details>` : ''}
+    </div>` : '';
+    const collapseWholeCard = ['qa_passed', 'release_pending', 'released', 'cancelled'].includes(req.status);
+    const innerGrid = `<div class="${acList.length && assumpList.length ? 'panel-grid-2' : ''}" style="gap:14px;">${acBlock}${assumpBlock}</div>`;
+    criteriaAssumpHtml = collapseWholeCard
+      ? `<details class="v2-panel" style="padding:10px 14px;background:#fcfdff;border-color:#d6e4ff;">
+           <summary style="cursor:pointer;font-weight:600;font-size:13px;">📋 业务验收条件（${esc(acList.length)} 项）· 💡 AI 默认假设（${esc(assumpList.length)} 项）<span class="card-sub" style="margin-left:8px;font-weight:400;">点击展开核对</span></summary>
+           <div style="margin-top:10px;">${innerGrid}</div>
+         </details>`
+      : `<div class="v2-panel" style="background:#fcfdff;border-color:#d6e4ff;">${innerGrid}</div>`;
   }
 
   // Immutable Integration Candidate (C1 / C2...) Locking Strip
@@ -2944,11 +3146,14 @@ function renderRequirementDetail(detail) {
     };
     const failBadge = failBadgeMap[activeSub.last_failure_kind] || '';
     const errHtml = (activeSub.last_error && !(isDevMergeErr && devConf && !state.isQa)) ? `
-      <div class="v2-alert-banner ${activeSub.last_failure_kind === 'limit' ? '' : 'err'}">
-        <div style="white-space:pre-wrap;">${failBadge}<strong>最近一次执行提示：</strong>${esc(activeSub.last_error)}</div>
-        ${(!state.isQa && !isDevMergeErr) ? `<div style="display:flex;gap:6px;flex-wrap:wrap;">
-          ${isAtLimit ? `<button id="btn-v2-extend-iters" type="button" class="btn btn-primary btn-sm">➕ 追加 3 轮额度并继续</button>` : `<button id="btn-v2-retry-ai" type="button" class="btn btn-outline btn-sm">🔁 重试 AI 执行</button>`}
-        </div>` : ''}
+      <div class="v2-alert-banner ${activeSub.last_failure_kind === 'limit' ? '' : 'err'}" style="flex-direction:column;align-items:stretch;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <div>${failBadge}<strong>最近一次执行未通过</strong></div>
+          ${(!state.isQa && !isDevMergeErr) ? `<div style="display:flex;gap:6px;flex-wrap:wrap;">
+            ${isAtLimit ? `<button id="btn-v2-extend-iters" type="button" class="btn btn-primary btn-sm">➕ 追加 3 轮额度并继续</button>` : `<button id="btn-v2-retry-ai" type="button" class="btn btn-outline btn-sm">🔁 重试 AI 执行</button>`}
+          </div>` : ''}
+        </div>
+        ${renderFriendlyErrorBox(activeSub.last_error, activeSub.last_failure_kind || 'code', activeSub.branch_name)}
       </div>` : '';
 
     const waitingUpHtml = activeSub.status === 'waiting_upstream' ? `
@@ -2967,10 +3172,9 @@ function renderRequirementDetail(detail) {
         <div><strong>⚠️ 本轮改动了前期自动测试断言</strong> — AI 在本轮修改了分支内已有的 <code>tests/</code> 自动测试文件，请代码负责人重点核对下方测试 Diff，确认是合理更新业务断言而非放宽测试标准。</div>
       </div>` : '';
 
-    const devMergeErrBox = (isDevMergeErr && activeSub.last_error) ? `
-      <div style="margin-top:6px;padding:8px 10px;border-radius:6px;background:#fff5f5;border:1px solid #fecaca;color:#991b1b;font-size:12px;white-space:pre-wrap;word-break:break-word;">
-        <strong>上次 dev 融合失败原因：</strong>${esc(activeSub.last_error)}
-      </div>` : '';
+    const devMergeErrBox = (isDevMergeErr && activeSub.last_error)
+      ? renderFriendlyErrorBox(activeSub.last_error, 'dev_merge', activeSub.branch_name)
+      : '';
     const hasDrift = Boolean(activeSub.human_drift);
     const devMergeRunning = activeSub.dev_merge_running && activeSub.dev_merge_running.active ? activeSub.dev_merge_running : null;
     const devMergeDisabled = hasDrift || Boolean(devMergeRunning);
@@ -3085,20 +3289,48 @@ function renderRequirementDetail(detail) {
           </div>`).join('')
       : '<div class="card-sub">尚未产生分支提交</div>';
 
-    // Iteration history receipts (with Beijing Time)
+    // Iteration history receipts (structured pills + collapsible raw output)
+    const triggerLabelMap = {
+      initial: '首次出码',
+      qa_bug: 'QA 缺陷修复',
+      owner_reject: '初审驳回重改',
+      main_reject: '终审驳回重改',
+      cross_audit: '跨仓对账对齐',
+      human_sync: '人工提交复测',
+      handback: '交回 AI 继续修',
+      verify_remediate: '集成验证自愈',
+    };
     const itersHtml = (activeSub.iterations || []).length
-      ? activeSub.iterations.map(it => `
-          <div class="v2-commit-row" style="flex-direction:column;align-items:stretch;gap:4px;">
+      ? activeSub.iterations.map(it => {
+          const parsed = parseSandboxReceipt(it.sandbox_summary || '', it.sandbox_passed);
+          const trigLabel = triggerLabelMap[it.trigger_type] || it.trigger_type || '迭代';
+          const testPill = parsed.totalTests !== null
+            ? `<span class="pill ${it.sandbox_passed ? 'pill-ok' : 'pill-err'} pill-nodot">🧪 ${parsed.passedTests}/${parsed.totalTests} 通过${parsed.durationSec ? ` (${parsed.durationSec}s)` : ''}</span>`
+            : '';
+          const sandboxPill = parsed.isNetworklessSandbox
+            ? '<span class="pill pill-info pill-nodot">🛡️ 无网容器沙盒</span>'
+            : '';
+          const assetPill = parsed.fr001Asset
+            ? `<span class="pill pill-nodot" title="${esc(parsed.fr001Asset)}">📦 ${esc(parsed.fr001Asset)}</span>`
+            : '';
+          const failSummaryLine = (!it.sandbox_passed && parsed.failedItems.length)
+            ? `<div class="card-sub" style="margin:4px 0 0;color:#b91c1c;">失败项：${parsed.failedItems.map(fi => `<code>${esc(fi.fileLabel)}</code> ${esc(fi.reason)}`).join('；')}</div>`
+            : '';
+          return `
+          <div class="v2-commit-row" style="flex-direction:column;align-items:stretch;gap:5px;padding:9px 11px;">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-              <span><strong>Round ${esc(it.round_no)}</strong> · <code class="mono">${esc(it.trigger_type)}</code> · ${esc(it.actor_name)}</span>
+              <span><strong>第 ${esc(it.round_no)} 轮</strong> · <span class="pill pill-nodot">${esc(trigLabel)}</span> · ${esc(it.actor_name)}</span>
               <div style="display:flex;align-items:center;gap:8px;">
                 ${it.created_at ? `<span class="mono" style="font-size:11.5px;color:var(--ink-muted);">${esc(fmtBjTime(it.created_at))}</span>` : ''}
-                <span class="pill ${it.sandbox_passed ? 'pill-ok' : 'pill-err'} pill-nodot">${it.sandbox_passed ? '✅ 沙盒单测通过' : '❌ 沙盒单测失败'}</span>
+                <span class="pill ${it.sandbox_passed ? 'pill-ok' : 'pill-err'} pill-nodot">${it.sandbox_passed ? '✅ 沙盒通过' : '❌ 沙盒未通过'}</span>
               </div>
             </div>
-            ${it.feedback_text ? `<div class="card-sub">意见：${esc(it.feedback_text)}</div>` : ''}
-            ${it.sandbox_summary ? `<details><summary class="card-sub" style="cursor:pointer;">查看沙盒回执 (${esc(String(it.head_sha || '').slice(0, 8))})</summary><pre class="code-box" style="margin-top:6px;max-height:160px;overflow:auto;">${esc(it.sandbox_summary)}</pre></details>` : ''}
-          </div>`).join('')
+            ${(testPill || sandboxPill || assetPill) ? `<div class="fde-iter-pills">${testPill}${sandboxPill}${assetPill}</div>` : ''}
+            ${it.feedback_text ? `<div class="card-sub" style="margin:2px 0 0;line-height:1.55;"><strong>本轮意见：</strong>${esc(it.feedback_text.length > 140 ? it.feedback_text.slice(0, 140) + '…' : it.feedback_text)}</div>` : ''}
+            ${failSummaryLine}
+            ${it.sandbox_summary ? `<details class="fde-raw-details"><summary>查看原始沙盒终端输出 (${esc(String(it.head_sha || '').slice(0, 8))})</summary><pre class="code-box" style="margin-top:6px;max-height:180px;overflow:auto;font-size:11.5px;">${esc(it.sandbox_summary)}</pre></details>` : ''}
+          </div>`;
+        }).join('')
       : '<div class="card-sub">暂无迭代记录</div>';
 
     const mrLinks = [
@@ -3115,7 +3347,7 @@ function renderRequirementDetail(detail) {
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">${mrLinks}</div>
       </div>
-      <div class="card-sub" style="margin-bottom:10px;"><strong>子仓任务要点：</strong>${esc(activeSub.subtask_spec)}</div>
+      ${renderFriendlySpecCard(activeSub.subtask_spec)}
       ${waitingUpHtml}
       ${workingHtml}
       ${testModHtml}
@@ -3513,7 +3745,7 @@ function renderRequirementDetail(detail) {
           <span class="card-sub">提单人：${esc(req.reporter_name || 'admin')}</span>
         </div>
         <h3 style="margin:0;">${esc(req.title)}</h3>
-        ${req.description ? `<p class="card-sub" style="margin-top:6px;white-space:pre-wrap;">${esc(req.description)}</p>` : ''}
+        ${renderFriendlyReqDescription(req.description)}
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
         ${(!state.isQa && req.status !== 'released' && req.status !== 'cancelled') ? `<button id="btn-v2-cancel-req" type="button" class="btn btn-outline btn-sm" style="color:#c92a2a;border-color:#ffa8a8;">🛑 取消需求</button>` : ''}

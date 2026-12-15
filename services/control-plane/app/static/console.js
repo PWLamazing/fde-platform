@@ -761,7 +761,7 @@ function statePill(st) {
 
 function renderColoredDiff(diffs) {
   if (!diffs || !diffs.length) return '';
-  let html = '<div style="margin-top:16px;"><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;"><h4 style="margin:0;font-size:14px;">在线代码变更对比 (Git Diff · ' + diffs.length + ' 个文件)</h4><button type="button" id="btn-copy-all-diff" class="btn btn-outline btn-sm">复制完整 Diff</button></div>';
+  let html = '<div class="fde-diff-group" style="margin-top:16px;"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;"><h4 style="margin:0;font-size:14px;">在线代码变更对比 (Git Diff · ' + diffs.length + ' 个文件)</h4><div style="display:flex;gap:6px;flex-wrap:wrap;"><button type="button" class="diff-zoom-btn btn-diff-zoom-all">⛶ 全屏查看全部 Diff</button><button type="button" id="btn-copy-all-diff" class="btn btn-outline btn-sm">复制完整 Diff</button></div></div>';
   for (const f of diffs) {
     const lines = String(f.diff || '').split('\n');
     let addCnt = 0;
@@ -780,11 +780,15 @@ function renderColoredDiff(diffs) {
         rows.push(`<div class="diff-line ctx"><span class="diff-gutter"> </span><span>${esc(line.startsWith(' ') ? line.slice(1) : line)}</span></div>`);
       }
     }
+    const fpath = String(f.new_path || f.old_path || 'diff');
     html += `
-      <div class="diff-file">
+      <div class="diff-file" data-diff-path="${esc(fpath)}">
         <div class="diff-file-head">
-          <span class="diff-file-path mono">${esc(f.new_path || f.old_path)}</span>
-          <span class="diff-stats mono"><span class="diff-add-stat">+${addCnt}</span><span class="diff-del-stat">-${delCnt}</span></span>
+          <span class="diff-file-path mono">${esc(fpath)}</span>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="diff-stats mono"><span class="diff-add-stat">+${addCnt}</span><span class="diff-del-stat">-${delCnt}</span></span>
+            <button type="button" class="diff-zoom-btn btn-diff-zoom-one" title="全屏查看该文件 Diff">⛶ 全屏</button>
+          </div>
         </div>
         <div class="diff-body">${rows.join('')}</div>
       </div>
@@ -2728,6 +2732,181 @@ async function selectRequirement(reqId, silent = false) {
     panel.innerHTML = `<div class="empty-state"><h4>加载失败</h4><p>${esc(e.message)}</p></div>`;
   }
 }
+
+/* ---------------- Universal Fullscreen Code & Diff Viewer ---------------- */
+let _fsModalState = { fontSize: 13, wrap: true, rawText: '' };
+
+function _ensureCodeFullscreenModal() {
+  let backdrop = document.getElementById('fde-code-modal-backdrop');
+  if (backdrop) return backdrop;
+  backdrop = document.createElement('div');
+  backdrop.id = 'fde-code-modal-backdrop';
+  backdrop.className = 'fde-code-modal-backdrop';
+  backdrop.hidden = true;
+  backdrop.innerHTML = `
+    <div class="fde-code-modal" role="dialog" aria-modal="true" aria-label="代码全屏查看器">
+      <div class="fde-code-modal-head">
+        <div id="fde-fs-title" class="fde-code-modal-title">代码块查看</div>
+        <div class="fde-code-modal-tools">
+          <button type="button" id="btn-fs-font-dec" class="btn btn-outline btn-sm" title="缩小字号">A-</button>
+          <button type="button" id="btn-fs-font-inc" class="btn btn-outline btn-sm" title="放大字号">A+</button>
+          <button type="button" id="btn-fs-wrap" class="btn btn-outline btn-sm" title="切换自动折行">自动折行：开</button>
+          <button type="button" id="btn-fs-copy" class="btn btn-secondary btn-sm">📋 复制全部</button>
+          <button type="button" id="btn-fs-close" class="btn btn-primary btn-sm">✕ 关闭 (ESC)</button>
+        </div>
+      </div>
+      <div id="fde-fs-body" class="fde-code-modal-body"></div>
+    </div>
+  `;
+  document.body.appendChild(backdrop);
+
+  const closeModal = () => {
+    backdrop.hidden = true;
+    document.body.style.overflow = '';
+  };
+  backdrop.addEventListener('click', e => {
+    if (e.target === backdrop) closeModal();
+  });
+  backdrop.querySelector('#btn-fs-close').onclick = closeModal;
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !backdrop.hidden) closeModal();
+  });
+  const applyViewPrefs = () => {
+    const body = backdrop.querySelector('#fde-fs-body');
+    body.style.setProperty('--fs-code-size', `${_fsModalState.fontSize}px`);
+    body.classList.toggle('no-wrap', !_fsModalState.wrap);
+    backdrop.querySelector('#btn-fs-wrap').textContent = `自动折行：${_fsModalState.wrap ? '开' : '关'}`;
+  };
+  backdrop.querySelector('#btn-fs-font-dec').onclick = () => {
+    _fsModalState.fontSize = Math.max(10, _fsModalState.fontSize - 1);
+    applyViewPrefs();
+  };
+  backdrop.querySelector('#btn-fs-font-inc').onclick = () => {
+    _fsModalState.fontSize = Math.min(22, _fsModalState.fontSize + 1);
+    applyViewPrefs();
+  };
+  backdrop.querySelector('#btn-fs-wrap').onclick = () => {
+    _fsModalState.wrap = !_fsModalState.wrap;
+    applyViewPrefs();
+  };
+  backdrop.querySelector('#btn-fs-copy').onclick = () => {
+    copyText(_fsModalState.rawText || '', '代码内容已复制到剪贴板');
+  };
+  return backdrop;
+}
+
+function openCodeFullscreenModal({ title = '代码块全屏查看', rawText = '', htmlContent = '', isDiff = false }) {
+  const backdrop = _ensureCodeFullscreenModal();
+  const titleEl = backdrop.querySelector('#fde-fs-title');
+  const bodyEl = backdrop.querySelector('#fde-fs-body');
+  titleEl.textContent = title;
+  _fsModalState.rawText = rawText;
+  bodyEl.classList.toggle('is-diff', Boolean(isDiff));
+  bodyEl.classList.toggle('no-wrap', !_fsModalState.wrap);
+  bodyEl.style.setProperty('--fs-code-size', `${_fsModalState.fontSize}px`);
+  if (isDiff && htmlContent) {
+    bodyEl.innerHTML = htmlContent;
+  } else {
+    bodyEl.innerHTML = `<pre class="fde-fs-pre">${esc(rawText)}</pre>`;
+  }
+  backdrop.hidden = false;
+  document.body.style.overflow = 'hidden';
+}
+
+function enhanceCodeBlocks(rootEl) {
+  if (!rootEl) return;
+  rootEl.querySelectorAll('pre.code-box').forEach(pre => {
+    if (pre.dataset.zoomEnhanced === '1') return;
+    pre.dataset.zoomEnhanced = '1';
+    pre.title = '双击或点击右上角「全屏」放大查看';
+    const wrap = document.createElement('div');
+    wrap.className = 'code-box-wrap';
+    pre.parentNode.insertBefore(wrap, pre);
+    wrap.appendChild(pre);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'code-zoom-btn';
+    btn.textContent = '⛶ 全屏';
+    const resolveTitle = () => {
+      const det = wrap.closest('details');
+      if (det) {
+        const sum = det.querySelector('summary');
+        const txt = (sum?.textContent || '').replace(/[▸▾]/g, '').trim();
+        if (txt) return txt.slice(0, 60);
+      }
+      const panel = wrap.closest('.v2-panel, .card');
+      const strong = panel?.querySelector('strong, h4, h3');
+      return (strong?.textContent || '代码块全屏查看').trim().slice(0, 60);
+    };
+    const openThis = () => openCodeFullscreenModal({ title: resolveTitle(), rawText: pre.textContent || '' });
+    btn.onclick = e => { e.stopPropagation(); openThis(); };
+    pre.addEventListener('dblclick', openThis);
+    wrap.appendChild(btn);
+  });
+
+  // Wire single-file Diff fullscreen buttons
+  rootEl.querySelectorAll('.btn-diff-zoom-one').forEach(btn => {
+    if (btn.dataset.bound === '1') return;
+    btn.dataset.bound = '1';
+    btn.onclick = e => {
+      e.stopPropagation();
+      const fileCard = btn.closest('.diff-file');
+      if (!fileCard) return;
+      const clone = fileCard.cloneNode(true);
+      clone.querySelectorAll('.btn-diff-zoom-one').forEach(el => el.remove());
+      const fpath = fileCard.dataset.diffPath || fileCard.querySelector('.diff-file-path')?.textContent || '文件 Diff';
+      const rawLines = Array.from(fileCard.querySelectorAll('.diff-line')).map(row => {
+        const g = row.querySelector('.diff-gutter')?.textContent || '';
+        const txt = row.querySelector('span:last-child')?.textContent || '';
+        return g === '@@' ? txt : (g === '+' || g === '-' ? g + txt : ' ' + txt);
+      }).join('\n');
+      openCodeFullscreenModal({ title: `Git Diff · ${fpath}`, htmlContent: clone.outerHTML, rawText: rawLines, isDiff: true });
+    };
+  });
+
+  // Wire all-files Diff fullscreen button
+  rootEl.querySelectorAll('.btn-diff-zoom-all').forEach(btn => {
+    if (btn.dataset.bound === '1') return;
+    btn.dataset.bound = '1';
+    btn.onclick = e => {
+      e.stopPropagation();
+      const group = btn.closest('.fde-diff-group');
+      if (!group) return;
+      const cards = Array.from(group.querySelectorAll('.diff-file'));
+      const htmlParts = cards.map(c => {
+        const cl = c.cloneNode(true);
+        cl.querySelectorAll('.btn-diff-zoom-one').forEach(el => el.remove());
+        return cl.outerHTML;
+      });
+      const rawAll = cards.map(c => {
+        const p = c.dataset.diffPath || 'file';
+        const ls = Array.from(c.querySelectorAll('.diff-line')).map(row => {
+          const g = row.querySelector('.diff-gutter')?.textContent || '';
+          const txt = row.querySelector('span:last-child')?.textContent || '';
+          return g === '@@' ? txt : (g === '+' || g === '-' ? g + txt : ' ' + txt);
+        }).join('\n');
+        return `=== ${p} ===\n${ls}`;
+      }).join('\n\n');
+      openCodeFullscreenModal({ title: `完整代码变更对比 (${cards.length} 个文件)`, htmlContent: htmlParts.join(''), rawText: rawAll, isDiff: true });
+    };
+  });
+}
+
+// Auto-enhance dynamically rendered code blocks across the entire console
+const _fdeCodeObserver = new MutationObserver(muts => {
+  for (const m of muts) {
+    for (const node of m.addedNodes) {
+      if (node.nodeType === 1 && (node.matches?.('pre.code-box, .diff-file, .fde-diff-group') || node.querySelector?.('pre.code-box, .btn-diff-zoom-one, .btn-diff-zoom-all'))) {
+        enhanceCodeBlocks(node.parentElement || document.body);
+        return;
+      }
+    }
+  }
+});
+document.addEventListener('DOMContentLoaded', () => {
+  enhanceCodeBlocks(document.body);
+  _fdeCodeObserver.observe(document.body, { childList: true, subtree: true });
+});
 
 function formatFriendlyInline(text) {
   let out = esc(String(text || ''));

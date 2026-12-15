@@ -873,15 +873,22 @@ body {
   gap: 16px;
   align-items: start;
 }
-.panel-grid-2 > * { min-width: 0; }
+
+.panel-grid-2>* {
+  min-width: 0;
+}
 
 .panel-grid-equal {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 18px;
 }
-.panel-grid-equal > * { min-width: 0; }
-  align-items: start;
+
+.panel-grid-equal>* {
+  min-width: 0;
+}
+
+align-items: start;
 }
 
 /* ---------------- Onboarding Checklist Card ---------------- */
@@ -2216,12 +2223,14 @@ details.dev-drawer summary {
   gap: 6px;
   margin-top: 4px;
 }
+
 .fde-iter-pills .pill {
   white-space: normal;
   line-height: 1.4;
   max-width: 100%;
   word-break: break-word;
 }
+
 .fde-audit-item {
   border: 1px solid #ffe58f;
   border-radius: 8px;
@@ -2229,11 +2238,13 @@ details.dev-drawer summary {
   margin-top: 8px;
   padding: 8px 12px;
 }
+
 .fde-audit-item.is-blocker {
   border-color: #ffa39e;
   background: #fff7f6;
 }
-.fde-audit-item > summary {
+
+.fde-audit-item>summary {
   cursor: pointer;
   list-style: none;
   display: flex;
@@ -2243,9 +2254,16 @@ details.dev-drawer summary {
   font-size: 12.5px;
   line-height: 1.5;
 }
-.fde-audit-item > summary::-webkit-details-marker { display: none; }
-.fde-audit-item[open] > summary .lbl-closed,
-.fde-audit-item:not([open]) > summary .lbl-open { display: none; }
+
+.fde-audit-item>summary::-webkit-details-marker {
+  display: none;
+}
+
+.fde-audit-item[open]>summary .lbl-closed,
+.fde-audit-item:not([open])>summary .lbl-open {
+  display: none;
+}
+
 .fde-audit-body {
   margin-top: 8px;
   padding-top: 8px;
@@ -2256,6 +2274,7 @@ details.dev-drawer summary {
   font-size: 12.5px;
   line-height: 1.65;
 }
+
 .fde-audit-fix {
   padding: 7px 10px;
   border-radius: 6px;
@@ -2265,6 +2284,7 @@ details.dev-drawer summary {
   font-size: 12px;
   line-height: 1.6;
 }
+
 .fde-commit-card {
   display: flex;
   flex-direction: column;
@@ -2276,6 +2296,7 @@ details.dev-drawer summary {
   margin-bottom: 8px;
   font-size: 12.5px;
 }
+
 .fde-commit-meta {
   display: flex;
   align-items: center;
@@ -2283,10 +2304,136 @@ details.dev-drawer summary {
   gap: 8px;
   flex-wrap: wrap;
 }
+
 .fde-commit-title {
   color: var(--ink-primary);
   line-height: 1.5;
   word-break: break-word;
+}
+
+/* ---------------- Fullscreen Code & Diff Viewer Modal ---------------- */
+.code-box-wrap {
+  position: relative;
+}
+.code-box-wrap > .code-zoom-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  padding: 3px 9px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(29, 33, 41, 0.82);
+  color: #e5e6eb;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  backdrop-filter: blur(4px);
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+.code-box-wrap > .code-zoom-btn:hover {
+  background: var(--lark-blue);
+  border-color: var(--lark-blue);
+  color: #fff;
+}
+.diff-zoom-btn {
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-line);
+  background: #fff;
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s, color 0.14s, background 0.14s;
+}
+.diff-zoom-btn:hover {
+  border-color: var(--lark-blue);
+  color: var(--lark-blue);
+  background: #f0f5ff;
+}
+.fde-code-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: rgba(15, 23, 42, 0.68);
+  backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.fde-code-modal-backdrop[hidden] { display: none !important; }
+.fde-code-modal {
+  width: 94vw;
+  height: 90vh;
+  max-width: 1680px;
+  background: #fff;
+  border-radius: 12px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid #d0d7de;
+}
+.fde-code-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.fde-code-modal-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  word-break: break-all;
+}
+.fde-code-modal-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.fde-code-modal-body {
+  flex: 1;
+  overflow: auto;
+  padding: 16px 20px;
+  background: #1d2129;
+}
+.fde-code-modal-body.is-diff {
+  background: #f6f8fa;
+}
+.fde-code-modal-body pre.fde-fs-pre {
+  margin: 0;
+  color: #e5e6eb;
+  font-family: "JetBrains Mono", Consolas, monospace;
+  font-size: var(--fs-code-size, 13px);
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.fde-code-modal-body.no-wrap pre.fde-fs-pre {
+  white-space: pre;
+  word-break: normal;
+}
+.fde-code-modal-body.is-diff .diff-file {
+  margin-bottom: 14px;
+}
+.fde-code-modal-body.is-diff .diff-body {
+  max-height: none !important;
+  font-size: var(--fs-code-size, 13px);
+}
+.fde-code-modal-body.is-diff.no-wrap .diff-line {
+  white-space: pre;
 }
 
 .fde-desc-box {

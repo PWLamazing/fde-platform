@@ -2651,9 +2651,10 @@ async function loadRequirements(skipAutoSelect = false) {
 
 function detailHasWorking(detail) {
   if (!detail) return false;
-  return (detail.subtasks || []).some(s => s.status === 'ai_working' || s.status === 'waiting_upstream')
+  return (detail.subtasks || []).some(s => s.status === 'ai_working' || s.status === 'waiting_upstream' || Boolean(s.dev_merge_running?.active))
     || (detail.defects || []).some(d => d.status === 'fixing' && String(d.triage_reason || '').includes('正在后台'))
     || (detail.requirement?.cross_repo_audit?.status === 'running')
+    || ((detail.verification_runs || [])[0]?.status === 'running')
     || (detail.requirement?.status === 'planning');
 }
 
@@ -2971,22 +2972,32 @@ function renderRequirementDetail(detail) {
         <strong>上次 dev 融合失败原因：</strong>${esc(activeSub.last_error)}
       </div>` : '';
     const hasDrift = Boolean(activeSub.human_drift);
+    const devMergeRunning = activeSub.dev_merge_running && activeSub.dev_merge_running.active ? activeSub.dev_merge_running : null;
+    const devMergeDisabled = hasDrift || Boolean(devMergeRunning);
+    const devMergeBtnLabel = devMergeRunning
+      ? `⏳ AI 正在 dev 侧融合并跑单测（${Number(devMergeRunning.elapsed_sec || 0)}s）...`
+      : '🤖 AI 在 dev 侧无污染融合（保持源分支干净）';
+    const devMergeBtnTip = devMergeRunning
+      ? `后台正在执行三方融合与沙盒全量单测（操作人 ${devMergeRunning.actor_name || '研发'}），刷新页面不会中断，完成后自动更新`
+      : (hasDrift ? '检测到人工新提交未复测，请先点击「同步提交并重跑沙盒测试」' : '仅在 dev 侧三方融合并跑通全量沙盒单测，源分支保持干净');
     const devConflictHtml = (devConf && !state.isQa) ? `
-      <div class="v2-alert-banner err" style="align-items:flex-start;flex-direction:column;gap:8px;">
+      <div class="v2-alert-banner ${devMergeRunning ? 'ok' : 'err'}" style="align-items:flex-start;flex-direction:column;gap:8px;">
         <div>
-          <strong>⚠️ 与共享联调分支 <code>dev</code> 存在代码冲突（MR !${esc(devConf.mr_iid)}）</strong>
-          <div class="card-sub" style="margin-top:4px;color:#7f1d1d;">
-            冲突文件：${(devConf.conflicting_files || []).map(f => `<code class="mono" style="background:#fee2e2;padding:1px 5px;border-radius:4px;margin-right:4px;">${esc(f)}</code>`).join('') || '待确认'}
+          <strong>${devMergeRunning ? '⏳ AI 正在后台执行 dev 侧无污染三方融合...' : `⚠️ 与共享联调分支 <code>dev</code> 存在代码冲突（MR !${esc(devConf.mr_iid)}）`}</strong>
+          <div class="card-sub" style="margin-top:4px;color:${devMergeRunning ? '#137333' : '#7f1d1d'};">
+            冲突文件：${(devConf.conflicting_files || []).map(f => `<code class="mono" style="background:${devMergeRunning ? '#dcfce7' : '#fee2e2'};padding:1px 5px;border-radius:4px;margin-right:4px;">${esc(f)}</code>`).join('') || '待确认'}
             ${(devConf.dev_commits || []).length ? `<br>dev 上未上线提交：${devConf.dev_commits.slice(0, 3).map(c => `<code class="mono">${esc(c)}</code>`).join(' · ')}` : ''}
           </div>
-          <div class="card-sub" style="margin-top:4px;color:#991b1b;">
-            🛑 <strong>切勿在 GitLab 把 <code>dev</code> 反向合并回当前分支</strong>（否则会把未验收需求污染进 <code>main</code>）。请点击下方按钮让 AI 仅在 <code>dev</code> 侧完成三方融合并跑通沙盒单测，当前功能分支保持 100% 干净。
+          <div class="card-sub" style="margin-top:4px;color:${devMergeRunning ? '#166534' : '#991b1b'};">
+            ${devMergeRunning
+              ? `✅ <strong>后端已加锁异步执行中</strong>（操作人 ${esc(devMergeRunning.actor_name || '研发')}）— 刷新页面、切换标签不会中断，跑通无网沙盒全量单测后将自动更新看板。`
+              : `🛑 <strong>切勿在 GitLab 把 <code>dev</code> 反向合并回当前分支</strong>（否则会把未验收需求污染进 <code>main</code>）。请点击下方按钮让 AI 仅在 <code>dev</code> 侧完成三方融合并跑通沙盒单测，当前功能分支保持 100% 干净。`}
           </div>
           ${devMergeErrBox}
         </div>
         ${(perms.can_owner_review || !state.gitlabOAuth?.connected) ? `
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-            <button id="btn-v2-resolve-dev-conflict" type="button" class="btn btn-primary btn-sm" ${hasDrift ? 'disabled title="检测到人工新提交未复测，请先点击「同步提交并重跑沙盒测试」"' : ''}>🤖 AI 在 dev 侧无污染融合（保持源分支干净）</button>
+            <button id="btn-v2-resolve-dev-conflict" type="button" class="btn btn-primary btn-sm" ${devMergeDisabled ? 'disabled' : ''} title="${esc(devMergeBtnTip)}">${esc(devMergeBtnLabel)}</button>
           </div>` : ''}
       </div>` : '';
 
@@ -3014,10 +3025,13 @@ function renderRequirementDetail(detail) {
       const canMainActions = activeSub.status === 'main_mr_open';
       if (canDevActions && (perms.can_owner_review || !state.gitlabOAuth?.connected)) {
         const approveBlockedByConflict = Boolean(devConf);
-        const approveDisabled = approveBlockedByConflict || hasDrift;
-        const approveTip = hasDrift
-          ? '检测到人工新提交未复测，请先点击上方「同步提交并重跑沙盒测试」'
-          : (approveBlockedByConflict ? '与 dev 存在代码冲突，请点击上方红框中的「🤖 AI 在 dev 侧无污染融合」' : '初审通过并合入 dev 联调，保留源分支干净');
+        const approveDisabled = approveBlockedByConflict || hasDrift || Boolean(devMergeRunning);
+        const approveTip = devMergeRunning
+          ? '后台正在执行 dev 侧无污染融合，请等待本轮完成'
+          : (hasDrift
+              ? '检测到人工新提交未复测，请先点击上方「同步提交并重跑沙盒测试」'
+              : (approveBlockedByConflict ? '与 dev 存在代码冲突，请点击上方红框中的「🤖 AI 在 dev 侧无污染融合」' : '初审通过并合入 dev 联调，保留源分支干净'));
+        const busyActionTip = devMergeRunning ? '后台正在执行 dev 侧无污染融合，请等待本轮完成' : '';
         actionBarHtml = `
           <div class="v2-panel" style="background:#fafbff;">
             <div style="font-weight:600;margin-bottom:8px;">👨‍💻 代码负责人初审与人机接力操作（合入 dev 联调，保留干净分支）</div>
@@ -3025,8 +3039,8 @@ function renderRequirementDetail(detail) {
             <textarea id="v2-subtask-comment" rows="2" placeholder="填写审核意见（驳回给 AI 重改或交回 AI 时必填修改建议）" style="margin-bottom:10px;"></textarea>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               ${activeSub.status === 'owner_review' ? `<button id="btn-v2-owner-approve" type="button" class="btn ${approveDisabled ? 'btn-outline' : 'btn-primary'} btn-sm" ${approveDisabled ? 'disabled' : ''} title="${esc(approveTip)}">${approveBlockedByConflict ? '⚠️ 存在 dev 冲突（请用上方无污染融合）' : '✓ 初审通过并合入 dev (保留分支)'}</button>` : ''}
-              <button id="btn-v2-owner-reject" type="button" class="btn btn-outline btn-sm">${activeSub.status === 'failed' ? '↩ 附带修改意见重跑 AI' : '↩ 驳回给 AI 自动重改'}</button>
-              ${activeSub.execution_owner !== 'human' ? `<button id="btn-v2-takeover" type="button" class="btn btn-secondary btn-sm">🧑‍💻 我来接管修改</button>` : ''}
+              <button id="btn-v2-owner-reject" type="button" class="btn btn-outline btn-sm" ${devMergeRunning ? 'disabled' : ''} title="${esc(busyActionTip)}">${activeSub.status === 'failed' ? '↩ 附带修改意见重跑 AI' : '↩ 驳回给 AI 自动重改'}</button>
+              ${activeSub.execution_owner !== 'human' ? `<button id="btn-v2-takeover" type="button" class="btn btn-secondary btn-sm" ${devMergeRunning ? 'disabled' : ''} title="${esc(busyActionTip)}">🧑‍💻 我来接管修改</button>` : ''}
             </div>
           </div>`;
       } else if (canMainActions && (perms.can_maintainer_merge || !state.gitlabOAuth?.connected)) {
@@ -3718,30 +3732,43 @@ function renderRequirementDetail(detail) {
         } catch (err) { showToast(err.message, true); }
       });
     }
+    if (state.devMergeTimer) {
+      window.clearInterval(state.devMergeTimer);
+      state.devMergeTimer = null;
+    }
     if ($('btn-v2-resolve-dev-conflict')) {
-      $('btn-v2-resolve-dev-conflict').onclick = () => {
-        if (!window.confirm(`确认让 AI 仅在 dev 分支侧执行无污染三方融合并运行隔离沙盒单测吗？\n\n源分支 ${activeSub.branch_name} 将保持 100% 干净不动。`)) return;
+      const dmInfo = activeSub.dev_merge_running && activeSub.dev_merge_running.active ? activeSub.dev_merge_running : null;
+      if (dmInfo) {
+        let sec = Number(dmInfo.elapsed_sec || 0);
         const btn = $('btn-v2-resolve-dev-conflict');
-        let sec = 0;
-        let timer = null;
-        withBtnLoading(btn, '⏳ AI 正在 dev 侧融合并跑单测（0s）...', async () => {
-          timer = window.setInterval(() => {
-            sec += 1;
-            if (btn) btn.textContent = `⏳ AI 正在 dev 侧融合并跑单测（${sec}s）...`;
-          }, 1000);
-          try {
-            const res = await apiPost(`${subPrefix}/resolve-dev-conflict`, { comment: getComment() });
-            showToast(res.message);
-            renderRequirementDetail(res.detail);
-            loadRequirements(true);
-          } catch (err) {
-            showToast(err.message, true);
-            selectRequirement(req.id, true);
-          } finally {
-            if (timer) window.clearInterval(timer);
+        state.devMergeTimer = window.setInterval(() => {
+          sec += 1;
+          const liveBtn = $('btn-v2-resolve-dev-conflict');
+          if (!liveBtn || !liveBtn.disabled) {
+            if (state.devMergeTimer) { window.clearInterval(state.devMergeTimer); state.devMergeTimer = null; }
+            return;
           }
-        });
-      };
+          liveBtn.textContent = `⏳ AI 正在 dev 侧融合并跑单测（${sec}s）...`;
+        }, 1000);
+        if (btn) btn.textContent = `⏳ AI 正在 dev 侧融合并跑单测（${sec}s）...`;
+      } else {
+        $('btn-v2-resolve-dev-conflict').onclick = () => {
+          if (!window.confirm(`确认让 AI 仅在 dev 分支侧执行无污染三方融合并运行隔离沙盒单测吗？\n\n源分支 ${activeSub.branch_name} 将保持 100% 干净不动。`)) return;
+          const btn = $('btn-v2-resolve-dev-conflict');
+          withBtnLoading(btn, '⏳ 正在启动后台融合...', async () => {
+            try {
+              const res = await apiPost(`${subPrefix}/resolve-dev-conflict`, { comment: getComment() });
+              showToast(res.message);
+              renderRequirementDetail(res.detail);
+              syncPollingFromDetail(res.detail);
+              loadRequirements(true);
+            } catch (err) {
+              showToast(err.message, true);
+              selectRequirement(req.id, true);
+            }
+          });
+        };
+      }
     }
     if ($('btn-v2-owner-reject')) {
       $('btn-v2-owner-reject').onclick = () => {

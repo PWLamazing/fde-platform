@@ -3237,6 +3237,119 @@ def _detect_semantic_merge_duplications(path: str, text: str) -> list[str]:
     return issues
 
 
+_DEV_MERGE_LOCK = threading.Lock()
+_DEV_MERGE_INFLIGHT: dict[str, dict[str, Any]] = {}
+
+
+def get_dev_merge_inflight(subtask_id: str) -> dict[str, Any] | None:
+    """Return active dev-side 3-way merge runtime info for a subtask, if running."""
+    now_m = time.monotonic()
+    with _DEV_MERGE_LOCK:
+        info = _DEV_MERGE_INFLIGHT.get(str(subtask_id))
+        if not info:
+            return None
+        elapsed = max(0, int(now_m - float(info.get("started_mono") or now_m)))
+        if elapsed > 600:
+            _DEV_MERGE_INFLIGHT.pop(str(subtask_id), None)
+            return None
+        return {
+            "active": True,
+            "started_at": str(info.get("started_at") or ""),
+            "elapsed_sec": elapsed,
+            "actor_name": str(info.get("actor_name") or ""),
+        }
+
+
+def start_dev_conflict_resolve_async(
+    subtask_id: str,
+    *,
+    gl_token: str,
+    gl_user: dict[str, Any],
+    comment: str = "",
+) -> dict[str, Any]:
+    """Validate permissions synchronously, acquire an exclusive per-subtask lock, and run dev 3-way merge in background.
+
+    This guarantees refreshing the browser never loses progress or allows concurrent duplicate merges.
+    """
+    sid = str(subtask_id)
+    with _db("console") as conn:
+        row = conn.execute(
+            """
+            SELECT s.id, s.requirement_id, s.branch_name, s.last_verified_sha, s.status, p.gitlab_project_id
+            FROM requirement_subtasks s
+            JOIN projects p ON p.id = s.project_id
+            WHERE s.id = %s
+            """,
+            (sid,),
+        ).fetchone()
+    if not row:
+        raise ValueError("子任务不存在")
+    if row["status"] == "merged_to_dev":
+        raise RuntimeError("该子仓已完成 dev 融合，请刷新页面")
+    gpid = int(row["gitlab_project_id"])
+    if not gl_user.get("is_admin"):
+        m_st, member = _gitlab_api("GET", f"/api/v4/projects/{gpid}/members/all/{gl_user['id']}", token=gl_token, use_bearer=True)
+        if m_st != 200 or int((member or {}).get("access_level") or 0) < 30:
+            raise PermissionError(f"您的 GitLab 账号 ({gl_user['username']}) 在该项目缺少 Developer (30+) 权限")
+    enc_b = urllib.parse.quote(str(row["branch_name"]), safe="")
+    st_b, b_data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/{enc_b}", token=gl_token, use_bearer=True)
+    if st_b == 200 and isinstance(b_data, dict):
+        live_sha = str((b_data.get("commit") or {}).get("id") or "")
+        if live_sha and row.get("last_verified_sha") and live_sha != row["last_verified_sha"]:
+            raise RuntimeError("检测到源分支有尚未复测的新提交，请先点击「同步提交并重跑沙盒测试」后再融合")
+
+    now_m = time.monotonic()
+    started_iso = _iso_now()
+    actor_name = str(gl_user.get("username") or gl_user.get("name") or "owner")
+    with _DEV_MERGE_LOCK:
+        existing = _DEV_MERGE_INFLIGHT.get(sid)
+        if existing and (now_m - float(existing.get("started_mono") or now_m)) <= 600:
+            el = max(0, int(now_m - float(existing.get("started_mono") or now_m)))
+            raise RuntimeError(f"AI 正在后台执行该仓 dev 侧无污染融合（操作人 {existing.get('actor_name') or '研发'}，已运行 {el}s），请等待本轮完成")
+        _DEV_MERGE_INFLIGHT[sid] = {
+            "req_id": str(row["requirement_id"]),
+            "started_mono": now_m,
+            "started_at": started_iso,
+            "actor_name": actor_name,
+        }
+
+    # Clear stale dev_merge error while the new run is active
+    try:
+        with _db("control") as conn:
+            conn.execute(
+                "UPDATE requirement_subtasks SET last_failure_kind = CASE WHEN last_failure_kind = 'dev_merge' THEN '' ELSE last_failure_kind END, "
+                "last_error = CASE WHEN last_failure_kind = 'dev_merge' THEN '' ELSE last_error END, updated_at = now() WHERE id = %s",
+                (sid,),
+            )
+    except Exception:
+        pass
+
+    def _runner() -> None:
+        try:
+            ai_resolve_dev_conflict_cleanly(sid, gl_token=gl_token, gl_user=dict(gl_user), comment=comment)
+        except Exception as exc:
+            err_msg = str(exc) or f"AI dev 侧融合异常：{type(exc).__name__}"
+            try:
+                with _db("control") as conn:
+                    conn.execute(
+                        "UPDATE requirement_subtasks SET last_failure_kind = 'dev_merge', last_error = %s, updated_at = now() WHERE id = %s",
+                        (err_msg[:2000], sid),
+                    )
+            except Exception:
+                pass
+        finally:
+            with _DEV_MERGE_LOCK:
+                _DEV_MERGE_INFLIGHT.pop(sid, None)
+
+    threading.Thread(target=_runner, name=f"fde-dev-merge-{sid[:8]}", daemon=True).start()
+    return {
+        "started": True,
+        "subtask_id": sid,
+        "started_at": started_iso,
+        "actor_name": actor_name,
+    }
+
+
 def ai_resolve_dev_conflict_cleanly(
     subtask_id: str,
     *,
@@ -4989,6 +5102,7 @@ def get_requirement_detail(
             except Exception:
                 dev_conflict = None
         s["dev_conflict"] = dev_conflict
+        s["dev_merge_running"] = get_dev_merge_inflight(str(s["id"]))
         return s
 
     if subs:
@@ -5059,6 +5173,7 @@ def get_requirement_light_status(req_id: str) -> dict[str, Any]:
         ).fetchone()
     audit = req.get("cross_repo_audit") if isinstance(req.get("cross_repo_audit"), dict) else {}
     v_status = str((latest_v or {}).get("status") or "")
+    dev_merge_active = [str(s["id"]) for s in subs if get_dev_merge_inflight(str(s["id"]))]
     fp_obj = {
         "req_status": req["status"],
         "req_updated": str(req["updated_at"]),
@@ -5069,6 +5184,7 @@ def get_requirement_light_status(req_id: str) -> dict[str, Any]:
         "audit_checked": audit.get("checked_at") or "",
         "verify_run_id": str((latest_v or {}).get("run_id") or ""),
         "verify_status": v_status,
+        "dev_merge_active": dev_merge_active,
         "subs": [
             (str(s["id"]), s["status"], s["current_head_sha"], s["iteration_count"], s["max_iterations"], s["dev_mr_iid"], s["main_mr_iid"], s["last_failure_kind"], s["last_error"])
             for s in subs
@@ -5078,6 +5194,7 @@ def get_requirement_light_status(req_id: str) -> dict[str, Any]:
     fingerprint = hashlib.sha256(json.dumps(fp_obj, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:24]
     has_working = (
         any(s["status"] in ("ai_working", "waiting_upstream") for s in subs)
+        or bool(dev_merge_active)
         or any(d["status"] == "fixing" and "正在后台" in str(d.get("triage_reason") or "") for d in defects)
         or (audit.get("status") == "running")
         or (v_status == "running")

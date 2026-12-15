@@ -2787,7 +2787,7 @@ def v2_resolve_dev_conflict(req_id: UUID, subtask_id: UUID, body: SubtaskComment
     from . import requirement_engine
     token, live_user = _require_live_gitlab_identity(request)
     try:
-        res = requirement_engine.ai_resolve_dev_conflict_cleanly(
+        res = requirement_engine.start_dev_conflict_resolve_async(
             str(subtask_id), gl_token=token, gl_user=live_user, comment=body.comment
         )
     except PermissionError as exc:
@@ -2796,11 +2796,12 @@ def v2_resolve_dev_conflict(req_id: UUID, subtask_id: UUID, body: SubtaskComment
         raise HTTPException(409, str(exc)) from None
     except Exception as exc:
         raise HTTPException(502, f"操作执行异常：{exc}") from None
-    sha_short = str(res.get("dev_merge_sha") or "")[:8]
     return {
         "ok": True,
+        "async": True,
+        "started_at": res.get("started_at") or "",
         "detail": _scoped_detail(str(req_id), request),
-        "message": f"AI 已在 dev 侧完成无污染三方融合并跑通沙盒单测（提交 {sha_short or 'ok'}，源分支保持 100% 干净）",
+        "message": "已启动后台 AI 无污染三方融合与无网沙盒全量单测（刷新页面进度不丢失，完成后自动更新看板）",
     }
 
 

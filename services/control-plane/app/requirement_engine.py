@@ -1912,7 +1912,7 @@ def _sandbox_runtime_info() -> dict[str, Any]:
     note = (
         "当前沙盒仅含 Python3 标准库环境（无 node/npm/浏览器），前端测试严禁调用 subprocess(['node', ...])，请纯用 Python 标准库（unittest / html.parser / re / pathlib）校验 HTML/JS/CSS。"
         if not bins["node"]
-        else "请仅使用 available_tools 中为 true 的命令编写测试。"
+        else "当前无网隔离沙盒已内置 python3 与 node（无外网/无未安装第三方 npm 包/无浏览器），前端单测可优先使用 Python 标准库或 node --check / node -e 校验 JS 语法与纯函数逻辑，严禁访问网络或引入未安装的 npm 依赖。"
     )
     return {"available_tools": bins, "note": note}
 
@@ -3196,6 +3196,43 @@ def _check_test_regression_guard(path: str, before_text: str, after_text: str) -
     return issues
 
 
+def _check_js_syntax_with_node(path: str, src: str, ext: str) -> list[str]:
+    """Run real `node --check` syntax verification on JS/MJS/CJS and non-TS Vue <script> blocks when Node is installed."""
+    node_bin = shutil.which("node")
+    if not node_bin or not src.strip() or ext not in (".js", ".mjs", ".cjs", ".vue"):
+        return []
+    suffix = ".mjs" if ext == ".mjs" else (".cjs" if ext == ".cjs" else ".js")
+    try:
+        with tempfile.TemporaryDirectory(prefix="fde-js-chk-") as td:
+            f_path = Path(td) / f"check{suffix}"
+            f_path.write_text(src, encoding="utf-8")
+            proc = subprocess.run(
+                [node_bin, "--check", str(f_path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+            )
+            if proc.returncode == 0:
+                return []
+            err = (proc.stderr or proc.stdout or "").strip()
+            # Retry as ESM (.mjs) if the file uses ES module import/export without package.json "type":"module"
+            if suffix == ".js" and ("outside a module" in err or "Unexpected token 'export'" in err):
+                f_mjs = Path(td) / "check.mjs"
+                f_mjs.write_text(src, encoding="utf-8")
+                proc2 = subprocess.run(
+                    [node_bin, "--check", str(f_mjs)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+                )
+                if proc2.returncode == 0:
+                    return []
+                err = (proc2.stderr or proc2.stdout or "").strip()
+            # Extract concise syntax error lines (skip noisy Node stack trace)
+            lines = [ln.strip() for ln in err.splitlines() if ln.strip() and not ln.strip().startswith("at ") and not ln.strip().startswith("Node.js v")]
+            brief = " | ".join(lines[:4])[:320] if lines else "JavaScript SyntaxError"
+            brief = brief.replace(str(td) + "/", "").replace(str(td) + "\\", "")
+            return [f"{path} JS 真实语法错误（node --check）：{brief}"]
+    except Exception:
+        return []
+
+
 def _detect_semantic_merge_duplications(path: str, text: str) -> list[str]:
     """Catch silent semantic merge bugs that pass `git merge-file` and syntax checks.
 
@@ -3258,12 +3295,17 @@ def _detect_semantic_merge_duplications(path: str, text: str) -> list[str]:
     if ext in (".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".vue"):
         src = text
         line_offset = 0
+        vue_is_ts = False
         if ext == ".vue":
-            m_script = re.search(r"<script[^>]*>([\s\S]*?)</script>", text, re.IGNORECASE)
+            m_script = re.search(r"<script([^>]*)>([\s\S]*?)</script>", text, re.IGNORECASE)
             if not m_script:
                 return issues
-            line_offset = text[: m_script.start(1)].count("\n")
-            src = m_script.group(1)
+            script_attrs = m_script.group(1) or ""
+            vue_is_ts = bool(re.search(r'\blang\s*=\s*["\'](?:ts|tsx)["\']', script_attrs, re.IGNORECASE))
+            line_offset = text[: m_script.start(2)].count("\n")
+            src = m_script.group(2)
+        if ext in (".js", ".mjs", ".cjs") or (ext == ".vue" and not vue_is_ts):
+            issues.extend(_check_js_syntax_with_node(path, src, ext))
 
         # Scope stack: each entry is {"section": Optional[str], "sections": {key: lineno}, "members": {key: lineno}}
         # Root scope (index 0) represents top-level module scope.
@@ -3554,6 +3596,7 @@ def ai_resolve_dev_conflict_cleanly(
     last_test_err = ""
     passed = False
     adapted_test_files: list[str] = []
+    dev_compat_business_files: list[str] = []
 
     def _persist_dev_merge_error(err_msg: str) -> None:
         try:
@@ -3957,6 +4000,8 @@ def ai_resolve_dev_conflict_cleanly(
             for fp in changed_in_fix:
                 if fp in failing_tests and fp not in adapted_test_files:
                     adapted_test_files.append(fp)
+                elif not _is_test_file_path(fp) and fp not in dev_compat_business_files:
+                    dev_compat_business_files.append(fp)
             ok2, test_out2 = _run_isolated_tests(working_files, test_command)
             if ok2:
                 merged_dev_files = working_files
@@ -4050,6 +4095,7 @@ def ai_resolve_dev_conflict_cleanly(
         "dev_merge_sha": new_dev_sha,
         "conflicting_files": overlapping,
         "adapted_test_files": adapted_test_files,
+        "dev_compat_business_files": dev_compat_business_files,
         "approved_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
     all_ready = False
@@ -4826,6 +4872,97 @@ def qa_pass_and_open_main_mrs(req_id: str, *, actor_name: str, actor_role: str, 
     return {"id": req_id}
 
 
+def _precheck_main_merge_simulation(
+    *,
+    gpid: int,
+    default_branch: str,
+    base_main_sha: str,
+    branch_name: str,
+    test_command: list[str],
+    token: str | None,
+) -> dict[str, Any]:
+    """Production main pre-merge safety gate: when `main` has advanced since branch creation,
+    simulate a 3-way merge (`live_main + feature_branch`), run semantic/JS syntax checks and
+    full networkless sandbox unit tests BEFORE calling GitLab merge.
+    """
+    enc_main = urllib.parse.quote(default_branch, safe="")
+    st_m, m_data = _gitlab_api("GET", f"/api/v4/projects/{gpid}/repository/branches/{enc_main}", token=token)
+    if st_m != 200 or not isinstance(m_data, dict):
+        return {"simulated": False, "live_main_sha": ""}
+    live_main_sha = str((m_data.get("commit") or {}).get("id") or "")
+    if not live_main_sha or not base_main_sha or live_main_sha == base_main_sha:
+        return {"simulated": False, "live_main_sha": live_main_sha}
+
+    base_files = _gitlab_repo_files(gpid, base_main_sha, token=token)
+    main_files = _gitlab_repo_files(gpid, live_main_sha, token=token)
+    branch_files = _gitlab_repo_files(gpid, branch_name, token=token)
+    if not main_files or not branch_files:
+        raise RuntimeError("合入 main 前模拟检查无法读取主干或源分支代码，已拦截合入，请稍后重试")
+
+    main_changed = {p for p in (set(base_files) | set(main_files)) if main_files.get(p) != base_files.get(p)}
+    branch_changed = {p for p in (set(base_files) | set(branch_files)) if branch_files.get(p) != base_files.get(p)}
+    overlapping = sorted(main_changed & branch_changed)
+    non_overlapping = sorted(branch_changed - main_changed)
+
+    sim_files = dict(main_files)
+    for p in non_overlapping:
+        if p in branch_files:
+            sim_files[p] = branch_files[p]
+        else:
+            sim_files.pop(p, None)
+
+    conflict_files: list[str] = []
+    if overlapping:
+        if not shutil.which("git"):
+            conflict_files = list(overlapping)
+        else:
+            with tempfile.TemporaryDirectory(prefix="fde-main-sim-") as tmp3:
+                troot = Path(tmp3)
+                for idx, p in enumerate(overlapping):
+                    f_main = troot / f"main_{idx}"
+                    f_base = troot / f"base_{idx}"
+                    f_inc = troot / f"inc_{idx}"
+                    f_main.write_text(main_files.get(p, ""), encoding="utf-8")
+                    f_base.write_text(base_files.get(p, ""), encoding="utf-8")
+                    f_inc.write_text(branch_files.get(p, ""), encoding="utf-8")
+                    proc = subprocess.run(
+                        ["git", "merge-file", "-p", str(f_main), str(f_base), str(f_inc)],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+                    )
+                    if proc.returncode == 0 and not any(mk in proc.stdout for mk in ("<<<<<<<", "=======", ">>>>>>>")):
+                        sim_files[p] = proc.stdout
+                    else:
+                        conflict_files.append(p)
+    if conflict_files:
+        raise RuntimeError(
+            f"合入 {default_branch} 前模拟合并发现文本冲突（{default_branch} 已前进至 {live_main_sha[:8]}，冲突文件：{', '.join(conflict_files)}），"
+            f"请先基于最新 {default_branch} Rebase 解决冲突并重跑沙盒测试后再合入"
+        )
+
+    sem_issues: list[str] = []
+    for p in sorted(set(overlapping) | set(non_overlapping)):
+        if p in sim_files:
+            sem_issues.extend(_detect_semantic_merge_duplications(p, sim_files[p]))
+    if sem_issues:
+        raise RuntimeError(
+            f"合入 {default_branch} 前模拟合并触发语义/语法安全拦截（{default_branch} 已前进至 {live_main_sha[:8]}），"
+            f"为防止隐形冲突污染生产主干已阻止合入：\n" + "\n".join(sem_issues[:6])
+        )
+
+    ok_sim, out_sim = _run_isolated_tests(sim_files, test_command)
+    if not ok_sim:
+        raise RuntimeError(
+            f"合入 {default_branch} 前模拟合并沙盒全量复测未通过（{default_branch} 已前进至 {live_main_sha[:8]}，"
+            f"检测到与已上线需求存在隐形兼容冲突，已拦截合入以保护生产主干）：\n{out_sim[-1200:]}"
+        )
+    return {
+        "simulated": True,
+        "live_main_sha": live_main_sha,
+        "overlapping": overlapping,
+        "test_summary": out_sim[:300],
+    }
+
+
 def maintainer_merge_main(
     subtask_id: str,
     *,
@@ -4889,8 +5026,23 @@ def maintainer_merge_main(
     if mr.get("has_conflicts"):
         raise RuntimeError("检测到 main 分支已前进并与本分支存在合并冲突，请先让代码负责人 Rebase 冲突并重跑沙盒测试后再合入")
 
+    sim_gate_res: dict[str, Any] = {"simulated": False}
     if mr.get("state") == "opened":
+        cfg_gate = row.get("project_config") or {}
+        def_branch = str(cfg_gate.get("default_branch") or "main")
+        t_cmd = list(cfg_gate.get("command") or cfg_gate.get("test_command") or [])
+        pub_tok_gate = str((_load_broker_tokens().get(gpid) or {}).get("publication_token") or "") or None
+        sim_gate_res = _precheck_main_merge_simulation(
+            gpid=gpid,
+            default_branch=def_branch,
+            base_main_sha=str(row.get("base_main_sha") or ""),
+            branch_name=str(row["branch_name"]),
+            test_command=t_cmd,
+            token=pub_tok_gate,
+        )
         note = f"🏁 **[FDE 终审批准并合入 main]** 审核人：`@{gl_user['username']}`"
+        if sim_gate_res.get("simulated"):
+            note += f"\n\n🛡️ **生产主干合入前安检通过**：已针对前进后的 `{def_branch}` (`{str(sim_gate_res.get('live_main_sha') or '')[:8]}`) 完成模拟三方合并 + 语义/JS语法检查 + 无网隔离沙盒全量单测。"
         if comment.strip():
             note += f"\n\n{comment.strip()}"
         _gitlab_api("POST", f"/api/v4/projects/{gpid}/merge_requests/{int(mr_iid)}/notes", token=gl_token, use_bearer=True, payload={"body": note})

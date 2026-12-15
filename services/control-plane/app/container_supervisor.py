@@ -188,6 +188,26 @@ async def dispatch(job: str, action: str, request: Request):
 
 
 _V2_SANDBOX_ALLOWED_BINS = {'python', 'python3', 'pytest', 'node', 'npm', 'go', 'sh'}
+_V2_SANDBOX_IMG_CACHE: dict[str, str] = {}
+
+
+def _resolve_v2_sandbox_image(c: Coordinator, docker_bin: str) -> str:
+    """Prefer dedicated `fde-v2-sandbox:local` (Python3 + Node20, zero secrets) when present, preserving v1 pinned digest."""
+    preferred = os.environ.get('FDE_V2_SANDBOX_IMAGE', 'fde-v2-sandbox:local').strip()
+    fallback = str(c.cfg.get('test_image') or 'fde-runtime:local')
+    if not preferred or preferred == fallback:
+        return fallback
+    cached = _V2_SANDBOX_IMG_CACHE.get(preferred)
+    if cached:
+        return cached
+    import subprocess as _sp
+    try:
+        r = _sp.run([docker_bin, 'image', 'inspect', preferred], capture_output=True, timeout=5)
+        chosen = preferred if r.returncode == 0 else fallback
+    except Exception:
+        chosen = fallback
+    _V2_SANDBOX_IMG_CACHE[preferred] = chosen
+    return chosen
 
 
 def _run_v2_networkless_sandbox(c: Coordinator, payload_obj: dict) -> dict:
@@ -243,7 +263,7 @@ def _run_v2_networkless_sandbox(c: Coordinator, payload_obj: dict) -> dict:
         files_digest = digest_h.hexdigest()
         state_vol = str(c.cfg.get('state_volume') or '').strip()
         docker_bin = str(c.cfg.get('docker') or '/usr/local/bin/docker')
-        sandbox_image = str(c.cfg.get('test_image') or 'fde-runtime:local')
+        sandbox_image = _resolve_v2_sandbox_image(c, docker_bin)
 
         # Execute inside a true networkless, read-only, zero-capability ephemeral Docker container!
         if state_vol and Path(docker_bin).is_file():

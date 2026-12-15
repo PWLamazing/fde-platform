@@ -3743,11 +3743,20 @@ function renderRequirementDetail(detail) {
       } else if (canMainActions && (perms.can_maintainer_merge || !state.gitlabOAuth?.connected)) {
         const mainMergeTip = hasDrift
           ? '检测到人工新提交未复测，请先点击上方「同步提交并重跑沙盒测试」'
-          : '终审通过并将干净功能分支合入 main';
+          : '终审通过并将干净功能分支合入 main（若 main 已前进将自动先模拟合并并跑沙盒复测）';
+        const devCompatBiz = Array.isArray(activeSub.owner_approval?.dev_compat_business_files)
+          ? activeSub.owner_approval.dev_compat_business_files
+          : [];
+        const devCompatWarn = devCompatBiz.length
+          ? `<div style="margin-bottom:8px;padding:7px 10px;border-radius:7px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:12px;line-height:1.55;">
+              ⚠️ 提示：该仓在 <code>dev</code> 融合阶段曾对业务文件做过跨需求兼容调整（${devCompatBiz.map(f => `<code>${esc(f)}</code>`).join('、')}）。合入 <code>main</code> 时系统会自动针对最新主干执行模拟合并 + 沙盒复测安检。
+            </div>`
+          : '';
         actionBarHtml = `
           <div class="v2-panel" style="background:#f6ffed;border-color:#b7eb8f;">
             <div style="font-weight:600;margin-bottom:8px;">🏁 Maintainer 终审发布操作（干净分支 ${esc(activeSub.branch_name)} → main）</div>
             ${needGlTip}
+            ${devCompatWarn}
             <textarea id="v2-subtask-comment" rows="2" placeholder="填写终审发布备注或驳回原因" style="margin-bottom:8px;"></textarea>
             <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;margin-bottom:10px;">
               <input id="chk-v2-prod-jenkins" type="checkbox" style="width:auto;">

@@ -87,29 +87,20 @@ func TestTaskCommandNeverDispatchesModelAndSurvivesMemoryDedup(t *testing.T) {
 	}
 }
 
-func TestNaturalBugReportIsSpooledWithoutModelDispatch(t *testing.T) {
+func TestNaturalBugReportRequiresExplicitFDECommand(t *testing.T) {
 	p := testTaskPlatform(t)
-	p.handler = func(core.Platform, *core.Message) { t.Error("natural bug report reached model") }
 	e := intakeEvent()
 	e.Event.Message.Content = func() *string {
 		v := `{"text":"@_user_1 sample项目运行失败，命令 npm test，日志显示断言失败，期望通过"}`
 		return &v
 	}()
 	consumed, err := p.interceptTask(e)
-	if !consumed || err != nil {
-		t.Fatal(consumed, err)
+	if consumed || err != nil {
+		t.Fatalf("natural text without explicit FDE prefix should not be auto-spooled: consumed=%v err=%v", consumed, err)
 	}
 	entries, _ := os.ReadDir(p.taskRelay.dir)
-	if len(entries) != 1 {
-		t.Fatalf("got %d receipts", len(entries))
-	}
-	var receipt taskSpool
-	data, _ := os.ReadFile(filepath.Join(p.taskRelay.dir, entries[0].Name()))
-	if json.Unmarshal(data, &receipt) != nil || receipt.Operation != "intake" {
-		t.Fatalf("unexpected receipt: %+v", receipt)
-	}
-	if receipt.Envelope.Text != "FDE 创建缺陷 sample项目运行失败，命令 npm test，日志显示断言失败，期望通过" {
-		t.Fatalf("unexpected normalized text: %q", receipt.Envelope.Text)
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 spooled receipts, got %d", len(entries))
 	}
 }
 

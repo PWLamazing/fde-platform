@@ -104,45 +104,6 @@ func taskCommandText(messageType, raw string) (string, bool) {
 	return "", false
 }
 
-// naturalTaskCandidate recognizes only sufficiently detailed bug reports that
-// users commonly send without the internal FDE prefix.  Short reports still
-// go through the normal conversation path so the model can ask for the
-// missing command, first error, and expected result.
-func naturalTaskCandidate(text string) bool {
-	value := strings.ToLower(strings.TrimSpace(text))
-	if value == "" || strings.HasPrefix(value, "fde ") {
-		return false
-	}
-	issue := false
-	for _, marker := range []string{
-		"运行失败", "启动失败", "构建失败", "部署失败", "测试失败", "接口失败",
-		"报错", "报异常", "崩溃", "无法运行", "无法启动", "无法构建", "无法部署",
-		"bug", "缺陷", "修复", "改为", "修改", "添加默认", "新增功能",
-	} {
-		if strings.Contains(value, marker) {
-			issue = true
-			break
-		}
-	}
-	if !issue {
-		return false
-	}
-	// A task needs a project signal plus at least one concrete diagnostic or
-	// expected-result field.  This prevents a bare “项目运行失败” from being
-	// turned into an execution candidate before the conversation has enough
-	// facts.
-	project := strings.Contains(value, "项目") || strings.Contains(value, "仓库") ||
-		strings.Contains(value, ".git") || strings.Contains(value, "gitlab")
-	detail := false
-	for _, marker := range []string{"命令", "日志", "复现", "当前", "期望", "预期", "ci", "测试", "http://", "https://"} {
-		if strings.Contains(value, marker) {
-			detail = true
-			break
-		}
-	}
-	return project && detail
-}
-
 type taskPerson struct {
 	ID           int    `json:"id,omitempty"`
 	Username     string `json:"username,omitempty"`

@@ -106,7 +106,7 @@ docker compose exec fde-product-console cat /etc/fde/setup/admin-password
 - 飞书桥接容器 `fde-feishu-bridge` 会在 **3 秒内自动热生效**；
 - 执行以下命令让其余后端容器加载最新配置：
   ```bash
-  docker compose restart fde-api fde-feishu-intake fde-resident-gateway fde-resident-worker fde-resident-supervisor fde-resident-broker fde-p7-knowledge
+  docker compose restart fde-api fde-feishu-intake fde-v2-worker fde-resident-gateway fde-resident-worker fde-resident-supervisor fde-resident-broker fde-p7-knowledge
   ```
 
 ### 第 5 步：配置 GitLab 部署公钥并登记业务项目
@@ -135,6 +135,7 @@ docker compose exec fde-product-console cat /etc/fde/setup/admin-password
 
 本仓库内置 [.github/workflows/release-images.yml](.github/workflows/release-images.yml)，推送版本标签（如 `git tag v1.0.0 && git push origin v1.0.0`）时会自动构建并发布镜像到 GitHub Container Registry（GHCR）：
 - `ghcr.io/pwlamazing/fde-runtime:v1.0.0`
+- `ghcr.io/pwlamazing/fde-v2-sandbox:v1.0.0`
 - `ghcr.io/pwlamazing/fde-feishu-bridge:v1.0.0`
 
 在目标服务器的 `.env` 中填入上述镜像地址，然后带 `--no-build` 启动即可跳过源码编译：
@@ -148,9 +149,10 @@ docker compose exec fde-product-console cat /etc/fde/setup/admin-password
 在有外网的机器上构建或拉取基础镜像后打包导出：
 
 ```bash
-docker compose --profile feishu build
+docker compose --profile feishu --profile sandbox build
 docker save -o fde-offline-images.tar \
   fde-runtime:local \
+  fde-v2-sandbox:local \
   fde-feishu-bridge:local \
   postgres:17.7-bookworm
 ```
@@ -173,16 +175,24 @@ docker load -i fde-offline-images.tar
 ├── .env.example                       # 零凭据环境变量模板
 ├── docker-compose.yml                 # 全容器一体化编排文件
 ├── docker/
-│   ├── Dockerfile.runtime             # FDE 全部 Python 服务一体化镜像
+│   ├── Dockerfile.runtime             # FDE 全部 Python 服务一体化镜像（含 Node.js 语法门禁）
+│   ├── Dockerfile.sandbox             # 零密钥无网隔离测试沙盒镜像（Python 3.12 + Node 20）
 │   └── Dockerfile.feishu-bridge       # Go 版飞书长连接桥接镜像
+├── docs/
+│   ├── OPERATION_MANUAL.md            # 详细图文配置与操作手册
+│   └── PRODUCTION_READINESS_AUDIT.md  # 代码整理记录与正式生产上线就绪度清单
 ├── scripts/
 │   ├── install.sh                     # Linux 一键安装/预检脚本
-│   └── install.ps1                    # Windows 一键安装/预检脚本
+│   ├── install.ps1                    # Windows 一键安装/预检脚本
+│   ├── backup-db.sh                   # PostgreSQL 定时压缩备份脚本（含 SHA256 与 14 份轮转）
+│   ├── restore-db.sh                  # 数据库校验恢复脚本
+│   └── check-health.sh                # 全栈服务、就绪探针与沙盒镜像一键巡检脚本
 ├── services/
-│   ├── control-plane/                 # P3 控制平面、Web 产品总控台、Resident 四服务
+│   ├── control-plane/                 # P3/v2 控制平面、Web 产品总控台、Worker 与 Resident 服务
 │   ├── knowledge/                     # P7 权限级产品知识问答引擎
 │   └── feishu-bridge/                 # Go 飞书长连接转发器源码
 └── .github/workflows/
+    ├── ci.yml                         # 每次 Push/PR 自动运行 Python/JS/Go/Compose CI 校验
     └── release-images.yml             # GitHub Actions 自动构建并发布 Docker 镜像
 ```
 
@@ -191,11 +201,20 @@ docker load -i fde-offline-images.tar
 ## 日常运维速查
 
 ```bash
+# 一键全栈健康与就绪度巡检（容器 + /readyz + Worker 队列 + 无网沙盒镜像）
+./scripts/check-health.sh
+
+# 定时备份 PostgreSQL（建议配 crontab 每日凌晨执行，并同步 backups/ 到异地存储）
+./scripts/backup-db.sh
+
+# 从备份恢复数据库（自动校验 SHA256 并重刷权限）
+./scripts/restore-db.sh backups/fde_control-YYYYMMDD-HHMMSS.sql.gz
+
 # 查看所有容器健康状态
 docker compose --profile feishu ps
 
-# 查看某个服务日志（例如 Web 总控台或飞书桥接）
-docker compose logs -f fde-product-console
+# 查看某个服务日志（例如 Web 总控台、v2 Worker 或飞书桥接）
+docker compose logs -f fde-product-console fde-v2-worker
 docker compose --profile feishu logs -f fde-feishu-bridge
 
 # 停止全部服务（保留数据库、配置与密钥卷，下次 up -d 无损恢复）

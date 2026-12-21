@@ -184,6 +184,7 @@ def main() -> None:
     _start_health_server(worker_id, concurrency, health_port)
     print(f"[fde-v2-worker] started id={worker_id} concurrency={concurrency}", flush=True)
     last_recover = 0.0
+    last_prune = 0.0
     with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="v2-durable-exec") as pool:
         while not _STOP.is_set():
             _write_health_file(status_path, worker_id)
@@ -196,6 +197,14 @@ def main() -> None:
                 except Exception as exc:
                     print(f"[fde-v2-worker] lease recovery warning: {exc}", flush=True)
                 last_recover = now
+            if now - last_prune >= 21600.0:
+                try:
+                    pruned = v2_queue.prune_old_jobs(retention_days=30)
+                    if pruned:
+                        print(f"[fde-v2-worker] pruned {pruned} historical job(s) older than 30d", flush=True)
+                except Exception as exc:
+                    print(f"[fde-v2-worker] job prune warning: {exc}", flush=True)
+                last_prune = now
 
             with _ACTIVE_JOBS_LOCK:
                 free_slots = concurrency - len(_ACTIVE_JOBS)

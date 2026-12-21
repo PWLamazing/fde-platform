@@ -236,9 +236,10 @@ def product_overview():
             "url": url,
         })
 
-    vue_ver = _http_probe("http://127.0.0.1:18082/version")
-    sample_ver = _http_probe("http://127.0.0.1:18080/version")
-    feishu_relay = _http_probe("http://192.168.31.1:18092/health")
+    vue_ver = _http_probe(os.getenv("FDE_LEGACY_VUE_PREVIEW_URL", "http://127.0.0.1:18082/version"))
+    sample_ver = _http_probe(os.getenv("FDE_LEGACY_SAMPLE_API_URL", "http://127.0.0.1:18080/version"))
+    relay_health_url = os.getenv("FDE_LEGACY_FEISHU_RELAY_URL", "http://127.0.0.1:18092/health")
+    feishu_relay = _http_probe(relay_health_url)
 
     p3_backup = {}
     p3_backup_path = PLATFORM_DIR / "p3" / "last-success.json"
@@ -283,12 +284,12 @@ def product_overview():
                 "online": sample_ver.get("ok", False),
             },
             "feishu_vm_relay": {
-                "url": "http://192.168.31.1:18092/health",
+                "url": relay_health_url,
                 "health_info": feishu_relay.get("json"),
                 "online": feishu_relay.get("ok", False),
             },
-            "gitlab": "http://192.168.22.179:8081",
-            "jenkins": "http://127.0.0.1:8080",
+            "gitlab": os.getenv("FDE_GITLAB_PUBLIC_URL", "http://127.0.0.1:18081"),
+            "jenkins": os.getenv("FDE_JENKINS_URL", "http://127.0.0.1:8080"),
         },
         "backups": {
             "p3": p3_backup,
@@ -1010,7 +1011,7 @@ def product_run_pipeline_step(body: PipelineActionRequest):
             "--static-target", target_cfg,
             "--feishu-image", feishu_img,
             "--p7-image", p7_img,
-            "--gitlab-browser-origin", "http://192.168.22.179:8081",
+            "--gitlab-browser-origin", os.getenv("FDE_GITLAB_PUBLIC_URL", "http://127.0.0.1:18081"),
             "--output", out_json,
             "--metrics", out_prom,
         ]
@@ -1055,14 +1056,15 @@ def product_knowledge_status():
             pass
 
     ssh_key = Path.home() / ".ssh" / "id_ed25519"
+    ssh_target = os.getenv("FDE_LEGACY_SSH_TARGET", "").strip()
     vm_state = None
     agents_preview = ""
-    if ssh_key.is_file():
+    if ssh_key.is_file() and ssh_target:
         try:
             proc = subprocess.run(
                 [
                     "ssh", "-i", str(ssh_key), "-o", "ConnectTimeout=4", "-o", "BatchMode=yes",
-                    "pwl@192.168.31.129",
+                    ssh_target,
                     "sudo -n cat /var/lib/fde-agent/projects/.context-sync-state.json && echo '===AGENTS_SPLIT===' && sudo -n head -c 6000 /var/lib/fde-agent/projects/fde-pilot/AGENTS.md",
                 ],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
@@ -1087,10 +1089,13 @@ def product_trigger_knowledge_sync():
         raise HTTPException(409, "当前部署未登记飞书项目上下文同步器")
     """Trigger immediate GitLab -> VMware Feishu AGENTS.md synchronization from the Web UI."""
     ssh_key = Path.home() / ".ssh" / "id_ed25519"
+    ssh_target = os.getenv("FDE_LEGACY_SSH_TARGET", "").strip()
+    if not ssh_target:
+        raise HTTPException(409, "未配置 FDE_LEGACY_SSH_TARGET，当前部署不启用旧版 SSH 同步器")
     proc = subprocess.run(
         [
             "ssh", "-i", str(ssh_key), "-o", "ConnectTimeout=5", "-o", "BatchMode=yes",
-            "pwl@192.168.31.129",
+            ssh_target,
             "sudo -n /usr/local/libexec/fde-project-context-sync --force",
         ],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
@@ -1136,7 +1141,7 @@ SETTINGS_FILE = Path(os.getenv("FDE_SYSTEM_SETTINGS_FILE", str(PROJECT_ROOT / "d
 
 class SystemSettingsModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    gitlab_public_url: str = Field(default="http://192.168.22.179:8081", min_length=5, max_length=240)
+    gitlab_public_url: str = Field(default="http://127.0.0.1:18081", min_length=5, max_length=240)
     gitlab_internal_url: str = Field(default="http://127.0.0.1:8081", min_length=5, max_length=240)
     gitlab_read_token: str = Field(default="", max_length=240)
     gitlab_oauth_client_id: str = Field(default="", max_length=240)
@@ -1144,12 +1149,12 @@ class SystemSettingsModel(BaseModel):
     jenkins_url: str = Field(default="http://127.0.0.1:8080", min_length=5, max_length=240)
     jenkins_user: str = Field(default="", max_length=120)
     jenkins_api_token: str = Field(default="", max_length=240)
-    feishu_app_id: str = Field(default="cli_aa53053d037a9c09", max_length=120)
+    feishu_app_id: str = Field(default="", max_length=120)
     feishu_app_secret: str = Field(default="", max_length=240)
-    feishu_allowed_chats: str = Field(default="oc_54732c02ba5c632e0bb2b482b4b44498", max_length=500)
-    feishu_allowed_users: str = Field(default="ou_4da5063b3edd75849b6662e3e28affc1", max_length=500)
+    feishu_allowed_chats: str = Field(default="", max_length=500)
+    feishu_allowed_users: str = Field(default="", max_length=500)
     feishu_allow_all_chat_members: bool = False
-    model_base_url: str = Field(default="https://api.claudecode.net.cn/v1", min_length=5, max_length=240)
+    model_base_url: str = Field(default="https://api.openai.com/v1", min_length=5, max_length=240)
     model_name: str = Field(default="gpt-4o", min_length=1, max_length=120)
     model_reasoning_effort: str = Field(default="", max_length=40)
     model_api_style: str = Field(default="auto", max_length=32)

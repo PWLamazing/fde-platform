@@ -17,6 +17,11 @@ x-daemon: &daemon
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
   tmpfs: ["/tmp:rw,nosuid,nodev,size=32m,mode=1777"]
+  logging:
+    driver: json-file
+    options:
+      max-size: "50m"
+      max-file: "5"
 
 x-boot-environment: &boot-environment
   FDE_P3_PUBLIC_ORIGIN: ${FDE_P3_PUBLIC_ORIGIN:-http://127.0.0.1:${FDE_API_PORT:-18090}}
@@ -178,6 +183,7 @@ services:
     command: ["python", "-m", "uvicorn", "app.container_supervisor:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--no-proxy-headers"]
     environment:
       FDE_RUNTIME_FILE: /etc/fde/supervisor/runtime.json
+      FDE_V2_SANDBOX_IMAGE: ${FDE_V2_SANDBOX_IMAGE:-fde-v2-sandbox:local}
     volumes:
       - supervisor-config:/etc/fde/supervisor:ro
       - supervisor-state:/var/lib/fde-supervisor
@@ -270,6 +276,16 @@ services:
     depends_on:
       fde-feishu-intake:
         condition: service_healthy
+
+  fde-v2-sandbox:
+    image: ${FDE_V2_SANDBOX_IMAGE:-fde-v2-sandbox:local}
+    profiles: [sandbox]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.sandbox
+      args:
+        FDE_PYTHON_IMAGE: ${FDE_PYTHON_IMAGE:-python:3.12-slim}
+    command: ["python3", "--version"]
 
   gitlab:
     image: ${FDE_GITLAB_IMAGE:-gitlab/gitlab-ce:latest}

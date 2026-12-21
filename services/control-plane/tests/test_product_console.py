@@ -34,7 +34,11 @@ def test_product_console_ui_and_health():
 
     res_login = client.get("/login")
     assert res_login.status_code == 200
-    assert "管理员登录" in res_login.text
+    assert "登录 FDE 研发协同平台" in res_login.text
+
+    res_ready = client.get("/readyz")
+    assert res_ready.status_code == 200
+    assert res_ready.json()["status"] == "ok"
 
 
 def test_product_console_session_login_change_password_and_structured_settings(tmp_path, monkeypatch):

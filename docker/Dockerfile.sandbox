@@ -1,0 +1,15 @@
+ARG FDE_PYTHON_IMAGE=python:3.12-slim
+FROM ${FDE_PYTHON_IMAGE}
+
+# Zero-secret, zero-platform-code networkless test sandbox for FDE v2.
+# Includes Python 3.12 standard library + Node.js (for real `node --check` & JS logic unit tests).
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    LANG=C.UTF-8
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
+CMD ["python3", "--version"]

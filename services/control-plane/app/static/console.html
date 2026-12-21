@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Feishu-Driven Engineering · 全网页化产品总控台</title>
-  <link rel="stylesheet" href="/static/console.css?v=20261215l">
-  <script src="/static/console.js?v=20261215l" defer></script>
+  <link rel="stylesheet" href="/static/console.css?v=20261221a">
+  <script src="/static/console.js?v=20261221a" defer></script>
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -485,7 +485,7 @@
                       <input type="number" name="gitlab_project_id" min="1" required placeholder="例如 7 或 8">
                     </label>
                     <label class="field-label">GitLab 仓库完整路径
-                      <input type="text" name="repository" required placeholder="例如 pwl/fde-review-test-front">
+                      <input type="text" name="repository" required placeholder="例如 team/my-frontend-app">
                     </label>
                   </div>
                   <div class="form-row-2">
@@ -835,7 +835,7 @@
                       <input type="url" name="jenkins_url" required placeholder="http://jenkins:8080">
                     </label>
                     <label class="field-label">Jenkins 审批账号
-                      <input type="text" name="jenkins_user" autocomplete="off" placeholder="例如 admin 或 pwl">
+                      <input type="text" name="jenkins_user" autocomplete="off" placeholder="例如 admin 或 ci-bot">
                     </label>
                   </div>
                   <label class="field-label">Jenkins API Token
@@ -961,7 +961,7 @@
                       <input id="input-resident-creator-id" type="number" min="1" placeholder="未命中细分模块时的兜底人 ID，如 2">
                     </label>
                     <label class="field-label">默认兜底负责人 GitLab 用户名
-                      <input id="input-resident-creator-name" type="text" placeholder="例如 pwl">
+                      <input id="input-resident-creator-name" type="text" placeholder="例如 dev_lead">
                     </label>
                   </div>
                   <details id="settings-managed" class="dev-drawer">
@@ -1272,10 +1272,10 @@
         </div>
         <div class="form-row-2" style="margin-top:8px;">
           <label class="field-label">测试环境预览访问地址
-            <input type="url" name="test_preview_url" class="mono" placeholder="例如 http://192.168.22.179:18180">
+            <input type="url" name="test_preview_url" class="mono" placeholder="例如 http://test.example.internal:18180">
           </label>
           <label class="field-label">正式环境访问地址
-            <input type="url" name="prod_preview_url" class="mono" placeholder="例如 http://192.168.22.179:18280">
+            <input type="url" name="prod_preview_url" class="mono" placeholder="例如 http://app.example.internal:18280">
           </label>
         </div>
       </div>

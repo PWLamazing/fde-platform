@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     FDE_PRODUCT_MODE=1
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git openssh-client \
+    && apt-get install -y --no-install-recommends ca-certificates git openssh-client nodejs \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -16,7 +16,6 @@ RUN pip install --no-cache-dir -r /app/requirements-lock.txt
 
 COPY services/control-plane/app /app/app
 COPY services/control-plane/resident_codegen_vm.py /app/resident_codegen_vm.py
-COPY services/control-plane/resident_stream_probe.py /app/resident_stream_probe.py
 COPY services/knowledge /app/p7_knowledge
 COPY services/control-plane/bin/docker-cli /usr/local/bin/docker
 RUN chmod 0555 /usr/local/bin/docker

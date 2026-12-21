@@ -5132,6 +5132,7 @@ async function loadQaUsers() {
           <button type="button" class="btn btn-outline btn-sm btn-qa-groups">分配项目</button>
           <button type="button" class="btn btn-outline btn-sm btn-qa-reset-pw">重置密码</button>
           <button type="button" class="btn btn-outline btn-sm btn-qa-toggle">${u.enabled ? '停用' : '启用'}</button>
+          <button type="button" class="btn btn-ghost btn-sm btn-qa-delete" style="color:#cf1322;">删除</button>
         </div>
       `;
       row.querySelector('.btn-qa-groups').onclick = async () => {
@@ -5183,6 +5184,24 @@ async function loadQaUsers() {
         try {
           await apiPut(`/api/product/users/${u.id}`, { password: pw });
           showToast(`账号 ${u.username} 密码已重置`);
+        } catch (err) { showToast(err.message, true); }
+      };
+      row.querySelector('.btn-qa-delete').onclick = async () => {
+        const ok = await fdeConfirm({
+          title: `删除独立账号 ${u.username}`,
+          subtitle: u.display_name || '',
+          icon: '🗑️',
+          tone: 'danger',
+          message: `确认永久删除独立账号 \`${u.username}\`（${u.display_name || 'QA'}）吗？`,
+          note: '删除后该账号将立即失效且无法恢复；如仅需临时停用，请使用「停用」按钮。',
+          noteTone: 'danger',
+          confirmText: '确认永久删除',
+        });
+        if (!ok) return;
+        try {
+          const res = await apiDelete(`/api/product/users/${u.id}`);
+          showToast(res.message || `已删除账号 ${u.username}`);
+          loadQaUsers();
         } catch (err) { showToast(err.message, true); }
       };
       wrap.appendChild(row);

@@ -11,6 +11,7 @@ import base64
 import hashlib
 import hmac
 import os
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -31,6 +32,48 @@ from .product_console import (
 
 SESSION_COOKIE = "fde_console_session"
 SESSION_TTL_SECONDS = 12 * 3600
+LOGIN_RATE_WINDOW_SECONDS = 300
+LOGIN_RATE_MAX_FAILURES = 8
+_LOGIN_FAIL_LOCK = threading.Lock()
+_LOGIN_FAILURES: dict[str, list[float]] = {}
+
+
+def _login_rate_key(request: Request, username: str) -> str:
+    host = request.client.host if request.client else "unknown"
+    return f"{host}:{username.strip().lower()[:64]}"
+
+
+def _check_login_rate_limit(key: str) -> int:
+    """Return remaining cooldown seconds if login attempts exceeded threshold, else 0."""
+    now = time.monotonic()
+    cutoff = now - LOGIN_RATE_WINDOW_SECONDS
+    with _LOGIN_FAIL_LOCK:
+        hits = [t for t in _LOGIN_FAILURES.get(key, []) if t > cutoff]
+        if hits:
+            _LOGIN_FAILURES[key] = hits
+        else:
+            _LOGIN_FAILURES.pop(key, None)
+        if len(hits) >= LOGIN_RATE_MAX_FAILURES:
+            return max(1, int(hits[0] + LOGIN_RATE_WINDOW_SECONDS - now))
+    return 0
+
+
+def _record_login_failure(key: str) -> None:
+    now = time.monotonic()
+    cutoff = now - LOGIN_RATE_WINDOW_SECONDS
+    with _LOGIN_FAIL_LOCK:
+        hits = [t for t in _LOGIN_FAILURES.get(key, []) if t > cutoff]
+        hits.append(now)
+        _LOGIN_FAILURES[key] = hits
+        if len(_LOGIN_FAILURES) > 2000:
+            stale = [k for k, v in _LOGIN_FAILURES.items() if not v or v[-1] <= cutoff]
+            for k in stale:
+                _LOGIN_FAILURES.pop(k, None)
+
+
+def _clear_login_failures(key: str) -> None:
+    with _LOGIN_FAIL_LOCK:
+        _LOGIN_FAILURES.pop(key, None)
 
 app = FastAPI(title="FDE Enterprise Product Console", docs_url="/api/docs")
 mount_product_console(app)
@@ -172,6 +215,8 @@ def _set_session_cookie(response: Response, request: Request, token: str) -> Non
 
 PUBLIC_PATHS = {
     "/health",
+    "/healthz",
+    "/readyz",
     "/login",
     "/api/product/auth/status",
     "/api/product/auth/login",
@@ -194,7 +239,7 @@ def _expected_internal_feishu_auth() -> str:
 @app.middleware("http")
 async def product_boundary(request: Request, call_next):
     path = request.url.path
-    if not product_runtime.enabled() or path == "/health":
+    if not product_runtime.enabled() or path in ("/health", "/healthz", "/readyz"):
         request.state.console_user = "admin"
         request.state.console_role = "admin"
         request.state.console_auth_mode = "local"
@@ -261,6 +306,8 @@ async def product_boundary(request: Request, call_next):
         response.headers["Cache-Control"] = "no-store"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
     return response
 
 
@@ -305,15 +352,23 @@ def auth_login(body: LoginRequest, request: Request, response: Response):
     if not product_runtime.enabled():
         return {"ok": True, "username": "admin", "role": "admin", "managed_product": False}
     uname = body.username.strip()
+    rate_key = _login_rate_key(request, uname)
+    wait_sec = _check_login_rate_limit(rate_key)
+    if wait_sec > 0:
+        raise HTTPException(429, f"登录失败次数过多，请在 {wait_sec} 秒后重试")
     if uname == "admin":
         if not product_runtime.verify_admin_password(body.password):
+            _record_login_failure(rate_key)
             raise HTTPException(401, "管理员账号或密码错误")
+        _clear_login_failures(rate_key)
         token = _issue_session_token("admin", role="admin")
         _set_session_cookie(response, request, token)
         return {"ok": True, "username": "admin", "role": "admin", "display_name": "管理员", "managed_product": True}
     qa_user = console_auth.authenticate_console_user(uname, body.password)
     if not qa_user:
+        _record_login_failure(rate_key)
         raise HTTPException(401, "账号或密码错误，或该账号已停用")
+    _clear_login_failures(rate_key)
     token = _issue_session_token(qa_user["username"], role=qa_user["role"])
     _set_session_cookie(response, request, token)
     return {
@@ -408,6 +463,14 @@ def update_platform_user(user_id: int, body: UpdateConsoleUserRequest):
     if not user:
         raise HTTPException(404, "账号不存在或未提供更新字段")
     return {"ok": True, "user": user, "message": f"账号 {user['username']} 已更新"}
+
+
+@app.delete("/api/product/users/{user_id}")
+def delete_platform_user(user_id: int):
+    deleted = console_auth.delete_console_user(user_id)
+    if not deleted:
+        raise HTTPException(404, "账号不存在")
+    return {"ok": True, "deleted": deleted, "message": f"已删除独立账号 {deleted['username']}"}
 
 
 @app.get("/login")
@@ -512,3 +575,19 @@ def internal_feishu_project_qa(body: InternalFeishuQARequest):
 @app.get("/health")
 def health():
     return {"status": "ok", "service": "fde-product-console"}
+
+
+@app.get("/healthz")
+@app.get("/readyz")
+def readiness():
+    if not product_runtime.enabled():
+        return {"status": "ok", "service": "fde-product-console", "db": "local"}
+    try:
+        with console_auth._db_conn("console") as conn:
+            conn.execute("SELECT 1").fetchone()
+        return {"status": "ok", "service": "fde-product-console", "db": "ok"}
+    except Exception as exc:
+        return JSONResponse(
+            {"status": "degraded", "service": "fde-product-console", "db": f"error: {type(exc).__name__}"},
+            status_code=503,
+        )

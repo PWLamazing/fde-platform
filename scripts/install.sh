@@ -28,6 +28,9 @@ if [ "$check_only" = true ]; then
     exit 0
 fi
 
+if [ "${#build_flag[@]}" -gt 0 ]; then
+    docker compose -f "$repo_root/docker-compose.yml" --profile sandbox build fde-v2-sandbox
+fi
 "${compose[@]}" up -d "${build_flag[@]}" --wait --wait-timeout 240
 console_origin="${FDE_CONSOLE_PUBLIC_ORIGIN:-http://127.0.0.1:${FDE_CONSOLE_PORT:-18095}}"
 printf '\n[OK] FDE is up and healthy!\n'

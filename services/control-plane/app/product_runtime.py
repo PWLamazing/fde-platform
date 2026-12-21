@@ -440,6 +440,7 @@ def initialize_db():
                 "012_v2_multi_repo_workflow.sql",
                 "013_v2_candidates_and_criteria.sql",
                 "014_v2_app_groups_and_directory.sql",
+                "015_v2_durable_worker_queue.sql",
             ):
                 v2_mig = sources / "migrations" / mig_name
                 if v2_mig.is_file():

@@ -247,6 +247,21 @@ def recover_expired_leases() -> int:
         return int(cur.rowcount or 0)
 
 
+def prune_old_jobs(retention_days: int = 30) -> int:
+    """Remove completed/failed historical jobs older than retention_days to prevent unbounded table growth."""
+    days = max(1, min(365, int(retention_days)))
+    with _db("control") as conn:
+        cur = conn.execute(
+            """
+            DELETE FROM v2_worker_jobs
+            WHERE status IN ('completed', 'failed')
+              AND COALESCE(finished_at, updated_at, created_at) < now() - (%s * interval '1 day')
+            """,
+            (days,),
+        )
+        return int(cur.rowcount or 0)
+
+
 def claim_next_job(worker_id: str, *, lease_seconds: int = 360) -> dict[str, Any] | None:
     """Atomically claim one pending job using PostgreSQL `FOR UPDATE SKIP LOCKED`."""
     lease_sec = max(60, int(lease_seconds))

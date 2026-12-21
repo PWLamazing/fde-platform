@@ -16,3 +16,5 @@ venv/
 .DS_Store
 Thumbs.db
 *.log
+backups/
+services/feishu-bridge/core/test_ws_*.json

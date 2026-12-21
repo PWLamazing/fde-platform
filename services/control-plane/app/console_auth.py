@@ -207,6 +207,15 @@ def update_console_user(
     return d
 
 
+def delete_console_user(user_id: int) -> dict[str, Any] | None:
+    with _db_conn("control") as conn:
+        row = conn.execute(
+            "DELETE FROM console_users WHERE id = %s RETURNING id, username, display_name, role",
+            (int(user_id),),
+        ).fetchone()
+    return dict(row) if row else None
+
+
 def change_console_user_password(username: str, current_password: str, new_password: str) -> None:
     row = get_console_user(username)
     if not row or not row.get("enabled"):

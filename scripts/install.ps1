@@ -22,6 +22,12 @@ if ($CheckOnly) {
     return
 }
 
+if (-not $NoBuild) {
+    & docker compose -f $composeFile --profile sandbox build fde-v2-sandbox
+    if ($LASTEXITCODE -ne 0) {
+        throw "Building fde-v2-sandbox image failed (exit $LASTEXITCODE)."
+    }
+}
 $upArgs = $composeArgs + @('up', '-d')
 if (-not $NoBuild) { $upArgs += '--build' }
 $upArgs += @('--wait', '--wait-timeout', '240')

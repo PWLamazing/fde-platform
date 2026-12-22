@@ -355,6 +355,7 @@ const state = {
   role: 'admin',
   isAdmin: true,
   isQa: false,
+  authUsername: 'admin',
   authMode: '',
   projects: [],
   appGroups: [],
@@ -619,6 +620,7 @@ async function loadAuthStatus() {
   try {
     const auth = await apiGet('/api/product/auth/status');
     state.role = auth.role || (auth.is_admin === false ? 'member' : 'admin');
+  state.authUsername = auth.username || 'admin';
     state.isAdmin = state.role === 'admin';
     state.isQa = state.role === 'qa';
     state.authMode = auth.auth_mode || '';
@@ -671,6 +673,9 @@ $('btn-logout').addEventListener('click', async () => {
 $('btn-open-change-pw').addEventListener('click', () => {
   $('user-dropdown').hidden = true;
   $('form-change-pw').reset();
+  if ($('modal-change-pw-title')) {
+    $('modal-change-pw-title').textContent = state.authUsername ? `修改登录密码（${state.authUsername}）` : '修改登录密码';
+  }
   $('modal-change-pw').showModal();
 });
 $('btn-close-pw').addEventListener('click', () => $('modal-change-pw').close());
@@ -3289,8 +3294,137 @@ document.addEventListener('DOMContentLoaded', () => {
   _fdeCodeObserver.observe(document.body, { childList: true, subtree: true });
 });
 
+function openImageLightbox(url, caption = '截图预览') {
+  if (!url) return;
+  let box = document.getElementById('fde-img-lightbox');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'fde-img-lightbox';
+    box.style.cssText = 'position:fixed;inset:0;z-index:10050;background:rgba(15,23,42,0.82);backdrop-filter:blur(3px);display:none;align-items:center;justify-content:center;padding:24px;flex-direction:column;gap:12px;';
+    box.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;width:min(92vw,1100px);color:#fff;font-size:13px;">
+        <span id="fde-img-lb-caption" style="font-weight:600;">截图预览</span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <a id="fde-img-lb-open" href="#" target="_blank" rel="noopener" class="btn btn-outline btn-sm" style="background:rgba(255,255,255,0.12);color:#fff;border-color:rgba(255,255,255,0.3);">在新标签页打开 ↗</a>
+          <button type="button" id="fde-img-lb-close" class="btn btn-primary btn-sm">✕ 关闭 (ESC)</button>
+        </div>
+      </div>
+      <img id="fde-img-lb-img" src="" alt="" style="max-width:min(92vw,1100px);max-height:82vh;border-radius:8px;box-shadow:0 20px 50px rgba(0,0,0,0.45);background:#fff;object-fit:contain;">
+    `;
+    box.addEventListener('click', ev => {
+      if (ev.target === box || ev.target.id === 'fde-img-lb-close') {
+        box.style.display = 'none';
+      }
+    });
+    document.addEventListener('keydown', ev => {
+      if (ev.key === 'Escape' && box.style.display === 'flex') {
+        box.style.display = 'none';
+      }
+    });
+    document.body.appendChild(box);
+  }
+  box.querySelector('#fde-img-lb-caption').textContent = caption || '截图预览';
+  box.querySelector('#fde-img-lb-open').href = url;
+  box.querySelector('#fde-img-lb-img').src = url;
+  box.style.display = 'flex';
+}
+
+document.addEventListener('click', ev => {
+  const img = ev.target && ev.target.closest ? ev.target.closest('.fde-img-thumb') : null;
+  if (img && img.dataset.fullSrc) {
+    ev.preventDefault();
+    openImageLightbox(img.dataset.fullSrc, img.alt || '截图预览');
+  }
+});
+
+function attachImagePasteUploader({ textarea, stripEl, fileInputEl, triggerBtnEl }) {
+  const uploaded = [];
+  const renderStrip = () => {
+    if (!stripEl) return;
+    if (!uploaded.length) {
+      stripEl.innerHTML = '';
+      return;
+    }
+    stripEl.innerHTML = uploaded.map((item, idx) => `
+      <div style="position:relative;display:inline-flex;align-items:center;border:1px solid var(--border-card);border-radius:6px;padding:3px;background:#fff;">
+        <img src="${esc(item.url)}" alt="${esc(item.name || '截图')}" class="fde-img-thumb" data-full-src="${esc(item.url)}" style="width:72px;height:52px;object-fit:cover;border-radius:4px;cursor:zoom-in;" title="点击查看大图">
+        <button type="button" data-att-rm="${idx}" title="移除该截图" style="position:absolute;top:-6px;right:-6px;width:18px;height:18px;border-radius:50%;border:none;background:#e03131;color:#fff;font-size:11px;line-height:18px;cursor:pointer;padding:0;">×</button>
+      </div>
+    `).join('');
+    stripEl.querySelectorAll('[data-att-rm]').forEach(btn => {
+      btn.onclick = () => {
+        const i = Number(btn.dataset.attRm);
+        if (!Number.isNaN(i)) {
+          uploaded.splice(i, 1);
+          renderStrip();
+        }
+      };
+    });
+  };
+  const uploadFile = async file => {
+    if (!file) return;
+    if (!/^image\/(png|jpeg|webp|gif)$/i.test(file.type || '')) {
+      showToast('仅支持 PNG、JPG、WEBP 或 GIF 图片', true);
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      showToast('单张截图不能超过 5 MB', true);
+      return;
+    }
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('读取本地图片失败'));
+      reader.readAsDataURL(file);
+    });
+    const res = await apiPost('/api/product/attachments', {
+      data_base64: dataUrl,
+      filename: file.name || 'screenshot.png',
+    });
+    uploaded.push({ url: res.url, name: file.name || '截图' });
+    renderStrip();
+    showToast('截图已上传并附到表单');
+  };
+  const handleFiles = async files => {
+    for (const f of Array.from(files || [])) {
+      try {
+        await uploadFile(f);
+      } catch (err) {
+        showToast('上传截图失败: ' + err.message, true);
+      }
+    }
+  };
+  if (textarea && !textarea.dataset.pasteImgBound) {
+    textarea.dataset.pasteImgBound = '1';
+    textarea.addEventListener('paste', ev => {
+      const items = ev.clipboardData && ev.clipboardData.items ? Array.from(ev.clipboardData.items) : [];
+      const imgFiles = items.filter(it => it.kind === 'file' && /^image\//i.test(it.type)).map(it => it.getAsFile()).filter(Boolean);
+      if (imgFiles.length) {
+        ev.preventDefault();
+        handleFiles(imgFiles);
+      }
+    });
+  }
+  if (triggerBtnEl && fileInputEl) {
+    triggerBtnEl.onclick = () => fileInputEl.click();
+    fileInputEl.onchange = () => {
+      handleFiles(fileInputEl.files);
+      fileInputEl.value = '';
+    };
+  }
+  return {
+    getMarkdown: () => uploaded.map((u, i) => `![截图${i + 1}](${u.url})`).join('\n'),
+    clear: () => { uploaded.length = 0; renderStrip(); },
+    count: () => uploaded.length,
+  };
+}
+
 function formatFriendlyInline(text) {
   let out = esc(String(text || ''));
+  // Render safe uploaded attachment screenshots as clickable thumbnails before inline-code highlighting
+  out = out.replace(/!\[([^\]]{0,60})\]\((\/api\/product\/attachments\/[a-f0-9]{32}\.(?:png|jpg|webp|gif))\)/g, (_, alt, url) =>
+    `<span style="display:inline-block;margin:6px 6px 2px 0;vertical-align:top;"><img src="${url}" alt="${alt || '截图'}" class="fde-img-thumb" data-full-src="${url}" style="max-width:220px;max-height:140px;border-radius:6px;border:1px solid var(--border-card);cursor:zoom-in;display:block;object-fit:cover;" title="点击放大查看截图"></span>`
+  );
   // Highlight inline backticks first
   out = out.replace(/`([^`]{1,80})`/g, (_, code) => `<code class="fde-inline-code">${code}</code>`);
   // Highlight common file paths & API paths outside existing HTML tags
@@ -4338,9 +4472,15 @@ function renderRequirementDetail(detail) {
                 </select>
               </label>
             </div>
-            <label class="field-label">现象、复现步骤与期望结果（无需猜测前后端归属，AI 自动判责路由）
-              <textarea name="description" rows="3" required placeholder="描述在测试环境看到的现象、接口报错或页面行为..."></textarea>
+            <label class="field-label">现象、复现步骤与期望结果（无需猜测前后端归属，AI 自动判责路由；支持 Ctrl+V 粘贴截图）
+              <textarea id="v2-defect-desc" name="description" rows="3" required placeholder="描述在测试环境看到的现象、接口报错或页面行为...（可直接 Ctrl+V 粘贴报错/页面截图）"></textarea>
             </label>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:-4px;">
+              <button type="button" id="btn-v2-defect-attach" class="btn btn-outline btn-sm">📎 上传 Bug 截图</button>
+              <input type="file" id="v2-defect-attach-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+              <span class="hint">支持 PNG/JPG/WEBP，单张 ≤5MB</span>
+            </div>
+            <div id="v2-defect-attach-strip" style="display:flex;gap:8px;flex-wrap:wrap;"></div>
             <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
               <button id="btn-v2-bug-stage" type="submit" data-trigger-ai="false" class="btn btn-primary btn-sm">＋ 保存到待修复清单（可继续登记多条）</button>
               <button id="btn-v2-bug-now" type="button" data-trigger-ai="true" class="btn btn-outline btn-sm">保存并立即驱动 AI 修复</button>
@@ -5215,12 +5355,23 @@ function renderRequirementDetail(detail) {
       });
     };
   }
+  let defectUploader = null;
+  if ($('form-v2-defect')) {
+    defectUploader = attachImagePasteUploader({
+      textarea: $('v2-defect-desc'),
+      stripEl: $('v2-defect-attach-strip'),
+      fileInputEl: $('v2-defect-attach-input'),
+      triggerBtnEl: $('btn-v2-defect-attach'),
+    });
+  }
   async function submitDefectForm(autoTriggerAi, btn) {
     const form = $('form-v2-defect');
     if (!form) return;
     const fd = new FormData(form);
     const title = String(fd.get('title') || '').trim();
-    const desc = String(fd.get('description') || '').trim();
+    const rawDesc = String(fd.get('description') || '').trim();
+    const imgMd = defectUploader ? defectUploader.getMarkdown() : '';
+    const desc = [rawDesc, imgMd].filter(Boolean).join('\n\n');
     if (!title || !desc) {
       showToast('请填写 Bug 标题和详细现象', true);
       return;
@@ -5235,6 +5386,7 @@ function renderRequirementDetail(detail) {
         });
         showToast(res.message);
         form.reset();
+        if (defectUploader) defectUploader.clear();
         renderRequirementDetail(res.detail);
         syncPollingFromDetail(res.detail);
         loadRequirements(true);
@@ -5366,7 +5518,14 @@ if ($('req-search-input')) {
   });
 }
 
+let newReqUploader = null;
 if ($('form-new-req')) {
+  newReqUploader = attachImagePasteUploader({
+    textarea: $('req-new-desc'),
+    stripEl: $('req-new-attach-strip'),
+    fileInputEl: $('req-new-attach-input'),
+    triggerBtnEl: $('btn-req-new-attach'),
+  });
   $('form-new-req').addEventListener('submit', async e => {
     e.preventDefault();
     const btn = $('btn-submit-new-req');
@@ -5375,15 +5534,19 @@ if ($('form-new-req')) {
     const fd = new FormData(e.target);
     const pids = fd.getAll('project_ids').map(Number).filter(n => n > 0);
     const agRaw = String(fd.get('app_group_id') || '').trim();
+    const rawDesc = String(fd.get('description') || '').trim();
+    const imgMd = newReqUploader ? newReqUploader.getMarkdown() : '';
+    const fullDesc = [rawDesc, imgMd].filter(Boolean).join('\n\n');
     try {
       const res = await apiPost('/api/product/requirements', {
         title: String(fd.get('title') || ''),
-        description: String(fd.get('description') || ''),
+        description: fullDesc,
         project_ids: pids,
         app_group_id: agRaw ? Number(agRaw) : null,
       });
       $('modal-new-req').close();
       e.target.reset();
+      if (newReqUploader) newReqUploader.clear();
       showToast(res.message || '需求已创建');
       state.selectedReqId = res.detail?.requirement?.id || null;
       switchTab('tab-requirements');
@@ -5431,17 +5594,20 @@ async function loadQaUsers() {
     }
     const gMap = Object.fromEntries((state.appGroups || []).map(g => [Number(g.id), g]));
     wrap.innerHTML = '';
+    const roleLabelMap = { qa: 'QA 测试', pm: 'PM 产品', operator: '运营/支持' };
     for (const u of items) {
       const gids = Array.isArray(u.app_group_ids) ? u.app_group_ids : [];
       const groupTags = gids.length
         ? gids.map(id => `<span class="pill pill-info pill-nodot mono" style="font-size:11px;">${esc(gMap[id]?.code || ('#' + id))}</span>`).join(' ')
         : '<span class="pill pill-nodot" style="font-size:11px;">全局项目可见</span>';
+      const roleTag = `<span class="pill pill-nodot" style="margin-left:6px;font-size:11px;background:#f1f5f9;color:#334155;">${esc(roleLabelMap[u.role] || u.role || 'QA')}</span>`;
       const row = document.createElement('div');
       row.className = 'qa-user-row';
       row.innerHTML = `
         <div>
           <strong>${esc(u.display_name)}</strong>
           <span class="mono" style="margin-left:6px;color:var(--ink-secondary);">${esc(u.username)}</span>
+          ${roleTag}
           <span class="pill ${u.enabled ? 'pill-ok' : 'pill-err'} pill-nodot" style="margin-left:6px;">${u.enabled ? '已启用' : '已停用'}</span>
           <span style="margin-left:6px;">${groupTags}</span>
           ${u.feishu_open_id ? `<span class="mono" style="margin-left:6px;font-size:11px;color:var(--ink-muted);">${esc(u.feishu_open_id)}</span>` : ''}
@@ -5540,11 +5706,11 @@ if ($('form-create-qa-user')) {
         username: String(fd.get('username') || '').trim(),
         display_name: String(fd.get('display_name') || '').trim(),
         password: String(fd.get('password') || ''),
-        role: 'qa',
+        role: String(fd.get('role') || 'qa'),
         feishu_open_id: String(fd.get('feishu_open_id') || '').trim(),
         app_group_ids: gids,
       });
-      showToast(res.message || 'QA 账号创建成功');
+      showToast(res.message || '独立账号创建成功');
       e.target.reset();
       loadQaUsers();
     } catch (err) {

@@ -165,7 +165,9 @@ def _is_member_allowed(method: str, path: str, role: str = "member") -> bool:
         return method == "GET"
     if path == "/api/product/auth/logout":
         return method == "POST"
-    if method == "GET" and path.startswith("/api/product/requirements/"):
+    if method == "GET" and (path.startswith("/api/product/requirements/") or path.startswith("/api/product/attachments/")):
+        return True
+    if method == "POST" and path == "/api/product/attachments":
         return True
 
     if role in ("qa", "pm", "operator"):
@@ -302,7 +304,7 @@ async def product_boundary(request: Request, call_next):
             and getattr(request.state, "oauth_console_user", None) == "admin"
             and response.status_code in (302, 303)):
         _set_session_cookie(response, request, _issue_session_token("admin"))
-    if not path.startswith("/static/"):
+    if not path.startswith("/static/") and not path.startswith("/api/product/attachments/"):
         response.headers["Cache-Control"] = "no-store"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"

@@ -104,6 +104,26 @@ const app = {
         self.assertFalse(requirement_engine._job_needs_status_poll({"triggered": True, "build_status": "SUCCESS"}))
         self.assertFalse(requirement_engine._job_needs_status_poll({"triggered": False}))
 
+    def test_gitlab_oauth_blob_authenticated_encryption_roundtrip(self):
+        key = b"unit-test-signing-key-32-bytes!!"
+        payload = {"sidhash": {"access_token": "gl-secret", "user": {"username": "dev1"}, "exp": 9999999999}}
+        blob = product_console._seal_oauth_blob(payload, key)
+        self.assertNotIn(b"gl-secret", blob)
+        opened = product_console._open_oauth_blob(blob, key)
+        self.assertEqual(opened, payload)
+        tampered = bytearray(blob)
+        tampered[-1] ^= 0xFF
+        self.assertIsNone(product_console._open_oauth_blob(bytes(tampered), key))
+        self.assertIsNone(product_console._open_oauth_blob(blob, b"wrong-key"))
+
+    def test_attachment_image_magic_bytes_validation(self):
+        self.assertEqual(product_console._detect_image_ext(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16), "png")
+        self.assertEqual(product_console._detect_image_ext(b"\xff\xd8\xff\xe0" + b"\x00" * 16), "jpg")
+        self.assertEqual(product_console._detect_image_ext(b"GIF89a" + b"\x00" * 16), "gif")
+        self.assertEqual(product_console._detect_image_ext(b"RIFF\x00\x00\x00\x00WEBP" + b"\x00" * 8), "webp")
+        self.assertIsNone(product_console._detect_image_ext(b"<svg onload=alert(1)></svg>"))
+        self.assertIsNone(product_console._detect_image_ext(b"<html><body>not an image</body></html>"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Feishu-Driven Engineering · 全网页化产品总控台</title>
-  <link rel="stylesheet" href="/static/console.css?v=20261222a">
-  <script src="/static/console.js?v=20261222a" defer></script>
+  <link rel="stylesheet" href="/static/console.css?v=20261222b">
+  <script src="/static/console.js?v=20261222b" defer></script>
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -103,7 +103,7 @@
           <button id="btn-gitlab-identity" class="btn btn-outline btn-sm" type="button" title="绑定本人的 GitLab OAuth 审核身份">关联 GitLab 身份</button>
           <button id="btn-refresh-all" class="btn btn-outline btn-sm" type="button">刷新状态</button>
           <button id="btn-topbar-new-req" class="btn btn-primary btn-sm" type="button">＋ 发起业务需求</button>
-          <button id="btn-topbar-new-task" class="btn btn-outline btn-sm" type="button" data-admin-only="true">飞书单仓指令</button>
+          <button id="btn-topbar-new-task" class="btn btn-ghost btn-sm" type="button" data-admin-only="true" title="生成旧版 v1 单仓飞书派单指令（常规需求请直接点左侧「＋ 发起业务需求」）" style="color:var(--ink-muted);">旧版单仓指令</button>
           <div class="user-menu-wrap">
             <button id="btn-user-menu" class="user-trigger" type="button" aria-haspopup="menu" aria-expanded="false">
               <span class="user-avatar">A</span>
@@ -1040,36 +1040,43 @@
               <div class="card">
                 <div class="card-header">
                   <div>
-                    <h3>独立测试人员（QA）账号管理</h3>
-                    <p class="card-sub">测试人员使用独立平台账号登录，拥有整平台「部署测试环境 / 提 Bug / 测试通过」权限，无需分配 GitLab 写权限。</p>
+                    <h3>独立平台账号管理（QA / PM / 运营）</h3>
+                    <p class="card-sub">测试、产品与运营人员可使用独立平台账号登录，按负责项目隔离权限，无需分配 GitLab 代码写权限。</p>
                   </div>
                   <button id="btn-reload-qa-users" class="btn btn-outline btn-sm" type="button">刷新账号</button>
                 </div>
                 <div id="qa-users-list" style="margin-bottom:14px;"></div>
                 <form id="form-create-qa-user" class="form-section">
-                  <h4 class="form-section-title">新增独立 QA 测试账号</h4>
+                  <h4 class="form-section-title">新增独立平台账号</h4>
                   <div class="form-row-2">
                     <label class="field-label">登录账号（2-48 位，字母开头）
-                      <input type="text" name="username" required minlength="2" maxlength="48" pattern="^[a-zA-Z][a-zA-Z0-9_.\-]{1,47}$" title="2-48 位字母、数字、下划线、点或短横线，且以字母开头" placeholder="例如 qa 或 qa_tester">
+                      <input type="text" name="username" required minlength="2" maxlength="48" pattern="^[a-zA-Z][a-zA-Z0-9_.\-]{1,47}$" title="2-48 位字母、数字、下划线、点或短横线，且以字母开头" placeholder="例如 qa 或 pm_li">
                     </label>
                     <label class="field-label">显示姓名
                       <input type="text" name="display_name" required placeholder="例如 测试-王芳">
                     </label>
                   </div>
                   <div class="form-row-2">
-                    <label class="field-label">初始密码（不少于 6 位）
-                      <input type="password" name="password" required minlength="6" maxlength="128" placeholder="请设置 QA 登录密码">
+                    <label class="field-label">账号角色
+                      <select name="role">
+                        <option value="qa" selected>测试人员 (QA · 部署测试 / 提 Bug / 签收)</option>
+                        <option value="pm">产品经理 (PM · 发起需求 / 跟进验收)</option>
+                        <option value="operator">运营/支持 (Operator · 提单 / 查看进展)</option>
+                      </select>
                     </label>
-                    <label class="field-label">飞书 Open ID（可选，用于合入 dev 后自动 @QA）
-                      <input type="text" name="feishu_open_id" placeholder="ou_...（可选）">
+                    <label class="field-label">初始密码（不少于 6 位）
+                      <input type="password" name="password" required minlength="6" maxlength="128" placeholder="请设置初始登录密码">
                     </label>
                   </div>
+                  <label class="field-label" style="margin-top:6px;">飞书 Open ID（可选，用于合入 dev 后自动 @提醒）
+                    <input type="text" name="feishu_open_id" placeholder="ou_...（可选）">
+                  </label>
                   <div class="field-label" style="margin-top:8px;">
-                    <span>负责的业务项目 <span class="hint">（可多选；全不选则代表全局 QA，可查看全部项目）</span></span>
+                    <span>负责的业务项目 <span class="hint">（可多选；全不选则代表全局可见）</span></span>
                     <div id="qa-create-groups-box" style="display:flex;flex-wrap:wrap;gap:8px;padding:8px 10px;background:var(--bg-subtle);border:1px solid var(--border-card);border-radius:8px;"></div>
                   </div>
                   <div style="display:flex;justify-content:flex-end;margin-top:8px;">
-                    <button type="submit" class="btn btn-primary btn-sm">＋ 创建 QA 独立账号</button>
+                    <button type="submit" class="btn btn-primary btn-sm">＋ 创建独立账号</button>
                   </div>
                 </form>
               </div>
@@ -1109,9 +1116,15 @@
       <label class="field-label">业务需求标题
         <input type="text" name="title" required maxlength="200" placeholder="例如：反馈系统新增按关键词搜索历史反馈记录功能">
       </label>
-      <label class="field-label">需求详细说明与验收标准
-        <textarea name="description" rows="5" placeholder="描述业务背景、交互预期、边界条件等（无需区分前后端技术细节，AI 会自动生成接口契约并拆单）"></textarea>
+      <label class="field-label">需求详细说明与验收标准 <span class="hint">（支持在输入框内直接 Ctrl+V 粘贴原型/报错截图）</span>
+        <textarea id="req-new-desc" name="description" rows="5" placeholder="描述业务背景、交互预期、边界条件等（无需区分前后端技术细节，AI 会自动生成接口契约并拆单；支持 Ctrl+V 粘贴截图）"></textarea>
       </label>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:-4px;">
+        <button type="button" id="btn-req-new-attach" class="btn btn-outline btn-sm">📎 上传截图（PNG/JPG，≤5MB）</button>
+        <input type="file" id="req-new-attach-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+        <span class="hint">也可在上方输入框直接按 Ctrl+V 粘贴剪贴板截图</span>
+      </div>
+      <div id="req-new-attach-strip" style="display:flex;gap:8px;flex-wrap:wrap;"></div>
       <div class="field-label">
         <span>涉及仓库范围 <span class="hint">（不勾选则由 AI 自动分析判断单仓还是前后端联动）</span></span>
         <div id="req-project-checkboxes" style="display:flex;flex-wrap:wrap;gap:10px;padding:8px 10px;background:var(--bg-subtle);border:1px solid var(--border-card);border-radius:8px;"></div>
@@ -1392,17 +1405,17 @@
     </form>
   </dialog>
 
-  <!-- MODAL: CHANGE ADMIN PASSWORD -->
+  <!-- MODAL: CHANGE LOGIN PASSWORD -->
   <dialog id="modal-change-pw" class="modal" style="width:440px;">
     <form id="form-change-pw" class="stack-form">
       <div class="card-header" style="margin-bottom:4px;">
         <div>
-          <h3>修改管理员密码</h3>
+          <h3 id="modal-change-pw-title">修改登录密码</h3>
           <p class="card-sub">新密码须不少于 8 位；修改后其他已登录会话将自动失效</p>
         </div>
         <button type="button" id="btn-close-pw" class="btn btn-ghost btn-sm">✕</button>
       </div>
-      <label class="field-label">当前管理员密码
+      <label class="field-label">当前登录密码
         <input type="password" name="current_password" autocomplete="current-password" required>
       </label>
       <label class="field-label">新密码（8-128 位）

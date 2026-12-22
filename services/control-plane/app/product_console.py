@@ -22,12 +22,13 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 from typing import Literal
 import urllib.error
 import urllib.parse
 import urllib.request
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
@@ -1654,6 +1655,104 @@ GL_STATE_COOKIE = "fde_gl_oauth_state"
 GL_SESSION_COOKIE = "fde_gl_session"
 _GL_OAUTH_STATES: dict[str, dict] = {}
 _GL_OAUTH_SESSIONS: dict[str, dict] = {}
+_GL_OAUTH_LOCK = threading.Lock()
+_GL_OAUTH_LOADED = False
+
+
+def _oauth_session_store_path() -> Path | None:
+    if not product_runtime.enabled():
+        return None
+    base = Path("/etc/fde/console")
+    if base.is_dir():
+        return base / "gitlab_oauth_sessions.enc"
+    return None
+
+
+def _ctr_keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
+    chunks: list[bytes] = []
+    counter = 0
+    total = 0
+    while total < length:
+        block = hashlib.sha256(enc_key + nonce + counter.to_bytes(4, "big")).digest()
+        chunks.append(block)
+        total += len(block)
+        counter += 1
+    return b"".join(chunks)[:length]
+
+
+def _seal_oauth_blob(payload: dict, key: bytes) -> bytes:
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    enc_key = hashlib.sha256(b"fde-gl-oauth-enc:" + key).digest()
+    mac_key = hashlib.sha256(b"fde-gl-oauth-mac:" + key).digest()
+    nonce = secrets.token_bytes(16)
+    ks = _ctr_keystream(enc_key, nonce, len(raw))
+    ct = bytes(a ^ b for a, b in zip(raw, ks))
+    tag = hmac.new(mac_key, b"v1:" + nonce + ct, hashlib.sha256).digest()
+    return b"FDEGL1" + nonce + tag + ct
+
+
+def _open_oauth_blob(blob: bytes, key: bytes) -> dict | None:
+    if not isinstance(blob, (bytes, bytearray)) or len(blob) < 6 + 16 + 32 or blob[:6] != b"FDEGL1":
+        return None
+    nonce = bytes(blob[6:22])
+    tag = bytes(blob[22:54])
+    ct = bytes(blob[54:])
+    enc_key = hashlib.sha256(b"fde-gl-oauth-enc:" + key).digest()
+    mac_key = hashlib.sha256(b"fde-gl-oauth-mac:" + key).digest()
+    expected = hmac.new(mac_key, b"v1:" + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(expected, tag):
+        return None
+    ks = _ctr_keystream(enc_key, nonce, len(ct))
+    raw = bytes(a ^ b for a, b in zip(ct, ks))
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _ensure_oauth_sessions_loaded() -> None:
+    global _GL_OAUTH_LOADED
+    if _GL_OAUTH_LOADED:
+        return
+    with _GL_OAUTH_LOCK:
+        if _GL_OAUTH_LOADED:
+            return
+        _GL_OAUTH_LOADED = True
+        path = _oauth_session_store_path()
+        if not path or not path.is_file():
+            return
+        try:
+            key = product_runtime.session_signing_key()
+            data = _open_oauth_blob(path.read_bytes(), key)
+            if isinstance(data, dict):
+                now = time.time()
+                for k, v in data.items():
+                    if isinstance(v, dict) and v.get("exp", 0) > now:
+                        _GL_OAUTH_SESSIONS[str(k)] = v
+        except Exception:
+            pass
+
+
+def _persist_oauth_sessions() -> None:
+    path = _oauth_session_store_path()
+    if not path:
+        return
+    with _GL_OAUTH_LOCK:
+        now = time.time()
+        live = {k: v for k, v in _GL_OAUTH_SESSIONS.items() if isinstance(v, dict) and v.get("exp", 0) > now}
+        try:
+            key = product_runtime.session_signing_key()
+            blob = _seal_oauth_blob(live, key)
+            tmp = path.with_suffix(".enc.tmp")
+            tmp.write_bytes(blob)
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, path)
+        except Exception:
+            pass
 
 
 def _prune_oauth_stores() -> None:
@@ -1715,6 +1814,7 @@ def _gitlab_user_api(
 
 
 def _current_gitlab_session(request: Request) -> dict | None:
+    _ensure_oauth_sessions_loaded()
     _prune_oauth_stores()
     sid = request.cookies.get(GL_SESSION_COOKIE, "")
     if not sid:
@@ -1722,7 +1822,8 @@ def _current_gitlab_session(request: Request) -> dict | None:
     key = hashlib.sha256(sid.encode("utf-8")).hexdigest()
     sess = _GL_OAUTH_SESSIONS.get(key)
     if not sess or sess.get("exp", 0) <= time.time():
-        _GL_OAUTH_SESSIONS.pop(key, None)
+        if _GL_OAUTH_SESSIONS.pop(key, None) is not None:
+            _persist_oauth_sessions()
         return None
     return sess
 
@@ -1733,9 +1834,11 @@ def _gitlab_oauth_configured() -> bool:
 
 
 def _revoke_gitlab_session(request: Request, response: Response) -> None:
+    _ensure_oauth_sessions_loaded()
     sid = request.cookies.get(GL_SESSION_COOKIE, "")
     if sid:
-        _GL_OAUTH_SESSIONS.pop(hashlib.sha256(sid.encode("utf-8")).hexdigest(), None)
+        if _GL_OAUTH_SESSIONS.pop(hashlib.sha256(sid.encode("utf-8")).hexdigest(), None) is not None:
+            _persist_oauth_sessions()
     response.delete_cookie(GL_SESSION_COOKIE, path="/")
 
 
@@ -1881,6 +1984,7 @@ def gitlab_oauth_callback(request: Request, state: str = "", code: str = "", err
             or user.get("username") in ("fde-bot", "fde-ci")):
         raise HTTPException(403, "自动化账号或停用账号不可用于人工代码审核")
 
+    _ensure_oauth_sessions_loaded()
     ttl = max(300, min(3600, int(tokens.get("expires_in") or 3600) - 60))
     sid = secrets.token_urlsafe(48)
     _GL_OAUTH_SESSIONS[hashlib.sha256(sid.encode("utf-8")).hexdigest()] = {
@@ -1894,6 +1998,7 @@ def gitlab_oauth_callback(request: Request, state: str = "", code: str = "", err
         },
         "exp": time.time() + ttl,
     }
+    _persist_oauth_sessions()
     request.state.oauth_console_user = flow.get("console_user")
     origin = _console_origin(request)
     # Note: redirect cleanly to / (Overview) instead of forcing tab-tasks/tab-requirements jump!
@@ -1915,6 +2020,83 @@ def gitlab_oauth_callback(request: Request, state: str = "", code: str = "", err
 def gitlab_oauth_logout(request: Request, response: Response):
     _revoke_gitlab_session(request, response)
     return {"ok": True}
+
+
+ATTACHMENT_NAME_RE = re.compile(r"^[a-f0-9]{32}\.(png|jpg|webp|gif)$")
+MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
+
+
+def _attachments_dir() -> Path:
+    if product_runtime.enabled():
+        d = Path("/etc/fde/console/attachments")
+    else:
+        d = PLATFORM_DIR / "attachments"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _detect_image_ext(raw: bytes) -> str | None:
+    if len(raw) < 12:
+        return None
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if raw.startswith(b"GIF87a") or raw.startswith(b"GIF89a"):
+        return "gif"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+class UploadAttachmentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    data_base64: str = Field(min_length=16, max_length=7_500_000)
+    filename: str = Field(default="screenshot.png", max_length=160)
+
+
+@router.post("/attachments")
+def upload_image_attachment(body: UploadAttachmentRequest):
+    """Upload a pasted/selected screenshot image (PNG/JPEG/GIF/WEBP, <=5MB) for requirement or defect descriptions."""
+    raw_b64 = body.data_base64.strip()
+    if raw_b64.startswith("data:") and "," in raw_b64:
+        raw_b64 = raw_b64.split(",", 1)[1]
+    try:
+        raw = base64.b64decode(raw_b64, validate=True)
+    except Exception:
+        raise HTTPException(400, "图片 Base64 数据格式无效") from None
+    if not raw:
+        raise HTTPException(400, "图片内容为空")
+    if len(raw) > MAX_ATTACHMENT_BYTES:
+        raise HTTPException(413, "单张图片不能超过 5 MB")
+    ext = _detect_image_ext(raw)
+    if not ext:
+        raise HTTPException(400, "仅支持 PNG、JPG、WEBP 或 GIF 格式图片")
+    name = f"{uuid4().hex}.{ext}"
+    target = _attachments_dir() / name
+    tmp = target.with_suffix(f".{ext}.tmp")
+    tmp.write_bytes(raw)
+    os.replace(tmp, target)
+    return {
+        "ok": True,
+        "id": name,
+        "url": f"/api/product/attachments/{name}",
+        "size": len(raw),
+    }
+
+
+@router.get("/attachments/{attachment_name}")
+def get_image_attachment(attachment_name: str):
+    if not ATTACHMENT_NAME_RE.fullmatch(attachment_name):
+        raise HTTPException(404, "附件不存在")
+    target = _attachments_dir() / attachment_name
+    if not target.is_file():
+        raise HTTPException(404, "附件不存在")
+    ext = attachment_name.rsplit(".", 1)[-1]
+    media_map = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp", "gif": "image/gif"}
+    resp = FileResponse(target, media_type=media_map.get(ext, "application/octet-stream"))
+    resp.headers["Cache-Control"] = "private, max-age=86400"
+    return resp
 
 
 class TaskReviewActionRequest(BaseModel):

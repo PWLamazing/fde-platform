@@ -4473,6 +4473,236 @@ def _trigger_jenkins_job(job_name: str, params: dict[str, str]) -> dict[str, Any
         return {"triggered": False, "mode": "jenkins_error", "job": job_name, "job_url": job_url, "message": str(exc)}
 
 
+_JENKINS_TERMINAL_RESULTS = {"SUCCESS", "FAILURE", "ABORTED", "UNSTABLE"}
+
+
+def _rewrite_jenkins_origin(raw_url: str, base_url: str) -> str:
+    """Normalize a Jenkins-returned queue/build URL to our configured jenkins_url origin."""
+    raw = str(raw_url or "").strip()
+    base = str(base_url or "").strip().rstrip("/")
+    if not raw or not base:
+        return raw
+    try:
+        p_raw = urllib.parse.urlparse(raw)
+        p_base = urllib.parse.urlparse(base)
+        if not p_raw.scheme:
+            return base + ("/" + raw.lstrip("/"))
+        return urllib.parse.urlunparse((p_base.scheme, p_base.netloc, p_raw.path, p_raw.params, p_raw.query, ""))
+    except Exception:
+        return raw
+
+
+def _parse_iso_epoch_ms(iso_str: str) -> int:
+    s = str(iso_str or "").strip()
+    if not s:
+        return 0
+    try:
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return int(dt.timestamp() * 1000)
+    except Exception:
+        return 0
+
+
+def _probe_jenkins_job_status(job_entry: dict[str, Any], *, deployed_at_iso: str = "") -> dict[str, Any]:
+    """Query Jenkins Queue & Build API to resolve real build state (QUEUED/BUILDING/SUCCESS/FAILURE)."""
+    out = dict(job_entry or {})
+    if not out.get("triggered"):
+        return out
+    if str(out.get("build_status") or "").upper() in _JENKINS_TERMINAL_RESULTS:
+        out["build_state"] = "done"
+        return out
+
+    settings = _load_settings()
+    base = str(settings.get("jenkins_url") or "").strip().rstrip("/")
+    j_user = str(settings.get("jenkins_user") or "").strip()
+    j_token = str(settings.get("jenkins_api_token") or "").strip()
+    if not base:
+        return out
+
+    headers = {"User-Agent": "fde-v2-engine/1.0", "Accept": "application/json"}
+    if j_user and j_token:
+        headers["Authorization"] = "Basic " + base64.b64encode(f"{j_user}:{j_token}".encode("utf-8")).decode("ascii")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _get_json(url: str) -> tuple[int, dict[str, Any] | None]:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with opener.open(req, timeout=4) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, None
+        except Exception:
+            return 0, None
+
+    build_url = str(out.get("build_url") or "").strip()
+    queue_url = str(out.get("queue_url") or "").strip()
+    job_url = str(out.get("job_url") or "").strip()
+    if not job_url and out.get("job"):
+        enc_job = urllib.parse.quote(str(out["job"]), safe="/")
+        job_url = f"{base}/job/{enc_job}/"
+
+    # Step 1: Resolve queue item -> concrete build URL
+    if not build_url and queue_url:
+        q_api = _rewrite_jenkins_origin(queue_url, base).rstrip("/") + "/api/json"
+        code, qdata = _get_json(q_api)
+        if code == 200 and isinstance(qdata, dict):
+            out.pop("probe_error", None)
+            if qdata.get("cancelled"):
+                out["build_status"] = "ABORTED"
+                out["build_state"] = "done"
+                out["checked_at"] = _iso_now()
+                return out
+            executable = qdata.get("executable") if isinstance(qdata.get("executable"), dict) else None
+            if executable and executable.get("url"):
+                build_url = _rewrite_jenkins_origin(str(executable["url"]), base)
+                out["build_url"] = build_url
+                if executable.get("number") is not None:
+                    out["build_number"] = int(executable["number"])
+            else:
+                out["build_status"] = "QUEUED"
+                out["build_state"] = "queued"
+                why = str(qdata.get("why") or "").strip()
+                if why:
+                    out["queue_why"] = why[:200]
+                out["checked_at"] = _iso_now()
+                return out
+        elif code == 0:
+            out["probe_error"] = "Jenkins 暂时无法连接"
+            out["checked_at"] = _iso_now()
+            return out
+
+    # Step 2: Fallback to lastBuild when queue item was evicted (404) or missing
+    if not build_url and job_url:
+        lb_api = _rewrite_jenkins_origin(job_url, base).rstrip("/") + "/lastBuild/api/json?tree=number,building,result,duration,estimatedDuration,timestamp,url"
+        code, bdata = _get_json(lb_api)
+        if code == 200 and isinstance(bdata, dict):
+            dep_ms = _parse_iso_epoch_ms(deployed_at_iso)
+            ts_ms = int(bdata.get("timestamp") or 0)
+            # Only bind lastBuild if it started around or after our deploy trigger
+            if not dep_ms or (ts_ms and ts_ms >= dep_ms - 60_000):
+                out.pop("probe_error", None)
+                if bdata.get("url"):
+                    out["build_url"] = _rewrite_jenkins_origin(str(bdata["url"]), base)
+                if bdata.get("number") is not None:
+                    out["build_number"] = int(bdata["number"])
+                if bdata.get("building"):
+                    out["build_status"] = "BUILDING"
+                    out["build_state"] = "running"
+                elif bdata.get("result"):
+                    out["build_status"] = str(bdata["result"]).upper()
+                    out["build_state"] = "done"
+                if bdata.get("duration"):
+                    out["duration_ms"] = int(bdata["duration"])
+                out["checked_at"] = _iso_now()
+                return out
+
+    # Step 3: Query concrete build URL for live building/result state
+    if build_url:
+        b_api = _rewrite_jenkins_origin(build_url, base).rstrip("/") + "/api/json?tree=number,building,result,duration,estimatedDuration,timestamp,url"
+        code, bdata = _get_json(b_api)
+        if code == 200 and isinstance(bdata, dict):
+            out.pop("probe_error", None)
+            if bdata.get("number") is not None:
+                out["build_number"] = int(bdata["number"])
+            if bdata.get("url"):
+                out["build_url"] = _rewrite_jenkins_origin(str(bdata["url"]), base)
+            if bdata.get("building"):
+                out["build_status"] = "BUILDING"
+                out["build_state"] = "running"
+                if bdata.get("estimatedDuration"):
+                    out["estimated_duration_ms"] = int(bdata["estimatedDuration"])
+            elif bdata.get("result"):
+                out["build_status"] = str(bdata["result"]).upper()
+                out["build_state"] = "done"
+                if bdata.get("duration") is not None:
+                    out["duration_ms"] = int(bdata["duration"])
+            out["checked_at"] = _iso_now()
+        elif code == 0:
+            out["probe_error"] = "Jenkins 构建状态查询超时"
+            out["checked_at"] = _iso_now()
+    return out
+
+
+def _job_needs_status_poll(job_entry: dict[str, Any], deployed_at_iso: str = "") -> bool:
+    if not isinstance(job_entry, dict) or not job_entry.get("triggered"):
+        return False
+    if str(job_entry.get("build_status") or "").upper() in _JENKINS_TERMINAL_RESULTS:
+        return False
+    dep_ms = _parse_iso_epoch_ms(deployed_at_iso)
+    if dep_ms:
+        age_ms = int(time.time() * 1000) - dep_ms
+        # Stop auto-polling very old untracked builds (> 45 min)
+        if age_ms > 45 * 60 * 1000:
+            return False
+    return True
+
+
+def refresh_deploy_build_statuses(
+    req_id: str,
+    *,
+    role: str = "admin",
+    qa_app_group_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """Probe and persist live Jenkins build states for test & prod deployments of a requirement."""
+    with _db("console") as conn:
+        req = conn.execute(
+            "SELECT id, code, app_group_id, test_deploy_info FROM requirements WHERE id = %s",
+            (req_id,),
+        ).fetchone()
+        if not req:
+            raise ValueError("需求单不存在")
+        if role in ("qa", "pm", "operator") and qa_app_group_ids:
+            agid = req.get("app_group_id")
+            if not agid or int(agid) not in {int(x) for x in qa_app_group_ids}:
+                raise PermissionError("您的账号未归属该业务项目，无权查看该需求单")
+
+    cur_test = dict(req.get("test_deploy_info") or {})
+    orig_json = json.dumps(cur_test, ensure_ascii=False, sort_keys=True)
+    changed = False
+
+    test_jobs = cur_test.get("jobs")
+    if isinstance(test_jobs, list) and test_jobs:
+        dep_at = str(cur_test.get("deployed_at") or "")
+        new_jobs = [_probe_jenkins_job_status(j, deployed_at_iso=dep_at) for j in test_jobs]
+        cur_test["jobs"] = new_jobs
+
+    prod_info = dict(cur_test.get("prod_deploy") or {}) if isinstance(cur_test.get("prod_deploy"), dict) else {}
+    prod_jobs = prod_info.get("jobs")
+    if isinstance(prod_jobs, list) and prod_jobs:
+        p_dep_at = str(prod_info.get("deployed_at") or "")
+        prod_info["jobs"] = [_probe_jenkins_job_status(j, deployed_at_iso=p_dep_at) for j in prod_jobs]
+        cur_test["prod_deploy"] = prod_info
+
+    new_json = json.dumps(cur_test, ensure_ascii=False, sort_keys=True)
+    if new_json != orig_json:
+        changed = True
+        with _db("control") as conn:
+            conn.execute(
+                "UPDATE requirements SET test_deploy_info = %s WHERE id = %s",
+                (Jsonb(cur_test), req_id),
+            )
+
+    has_running_test = any(
+        _job_needs_status_poll(j, str(cur_test.get("deployed_at") or ""))
+        for j in (cur_test.get("jobs") or [])
+    )
+    has_running_prod = any(
+        _job_needs_status_poll(j, str(prod_info.get("deployed_at") or ""))
+        for j in (prod_info.get("jobs") or [])
+    )
+    return {
+        "id": str(req["id"]),
+        "code": str(req["code"]),
+        "test_deploy_info": cur_test,
+        "prod_deploy_info": prod_info,
+        "has_running_builds": bool(has_running_test or has_running_prod),
+        "updated": changed,
+        "checked_at": _iso_now(),
+    }
+
+
 def deploy_test_environment(req_id: str, *, actor_name: str, actor_role: str, jenkins_jobs_override: dict[str, str] | None = None, note: str = "") -> dict[str, Any]:
     with _db("console") as conn:
         req = conn.execute("SELECT * FROM requirements WHERE id = %s", (req_id,)).fetchone()
@@ -5472,24 +5702,53 @@ def _user_accessible_project_ids(gl_user: dict[str, Any] | None, gl_token: str |
     return {pid for pid in results if pid is not None}
 
 
-def list_requirements(
+def resolve_requirement_id(req_ref: str) -> str:
+    """Resolve either a requirement UUID or a readable code (e.g. JTB-20261214-002) to its UUID string."""
+    raw = str(req_ref or "").strip()
+    if not raw:
+        raise ValueError("需求单不存在")
+    try:
+        return str(UUID(raw))
+    except Exception:
+        pass
+    with _db("console") as conn:
+        row = conn.execute(
+            "SELECT id FROM requirements WHERE upper(code) = upper(%s) LIMIT 1",
+            (raw,),
+        ).fetchone()
+    if not row:
+        raise ValueError(f"未找到需求单 {raw}")
+    return str(row["id"])
+
+
+def list_requirements_page(
     status: str | None = None,
     limit: int = 50,
     *,
+    offset: int = 0,
+    q: str | None = None,
+    hide_cancelled: bool = False,
     app_group_id: int | None = None,
     role: str = "admin",
     gl_user: dict[str, Any] | None = None,
     gl_token: str | None = None,
     qa_app_group_ids: list[int] | None = None,
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
     clauses = []
     params: list[Any] = []
     if status:
         clauses.append("r.status = %s")
         params.append(status)
+    elif hide_cancelled:
+        clauses.append("r.status <> 'cancelled'")
     if app_group_id:
         clauses.append("r.app_group_id = %s")
         params.append(int(app_group_id))
+    search_q = str(q or "").strip()
+    if search_q:
+        like_pat = f"%{search_q}%"
+        clauses.append("(r.code ILIKE %s OR r.title ILIKE %s OR coalesce(r.description, '') ILIKE %s OR coalesce(r.reporter_name, '') ILIKE %s)")
+        params.extend([like_pat, like_pat, like_pat, like_pat])
     if role in ("qa", "pm", "operator") and qa_app_group_ids:
         clauses.append("r.app_group_id = ANY(%s)")
         params.append([int(x) for x in qa_app_group_ids])
@@ -5497,15 +5756,21 @@ def list_requirements(
         allowed_pids = _user_accessible_project_ids(gl_user, gl_token)
         if allowed_pids is not None:
             if not allowed_pids:
-                return []
+                return {"items": [], "total": 0, "offset": max(0, int(offset)), "limit": int(limit), "has_more": False}
             clauses.append(
                 "(EXISTS (SELECT 1 FROM requirement_subtasks s WHERE s.requirement_id = r.id AND s.project_id = ANY(%s)) "
                 "OR (r.status = 'planning' AND NOT EXISTS (SELECT 1 FROM requirement_subtasks s WHERE s.requirement_id = r.id)))"
             )
             params.append(list(allowed_pids))
     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-    params.append(int(limit))
+    safe_limit = max(1, min(200, int(limit)))
+    safe_offset = max(0, int(offset))
     with _db("console") as conn:
+        total_row = conn.execute(
+            f"SELECT count(*) AS cnt FROM requirements r {where_sql}",
+            tuple(params),
+        ).fetchone()
+        total = int((total_row or {}).get("cnt") or 0)
         reqs = conn.execute(
             f"""
             SELECT r.*,
@@ -5519,11 +5784,46 @@ def list_requirements(
             LEFT JOIN app_groups ag ON ag.id = r.app_group_id
             {where_sql}
             ORDER BY r.updated_at DESC
-            LIMIT %s
+            LIMIT %s OFFSET %s
             """,
-            tuple(params),
+            tuple(params + [safe_limit, safe_offset]),
         ).fetchall()
-    return [dict(r) for r in reqs]
+    items = [dict(r) for r in reqs]
+    return {
+        "items": items,
+        "total": total,
+        "offset": safe_offset,
+        "limit": safe_limit,
+        "has_more": (safe_offset + len(items)) < total,
+    }
+
+
+def list_requirements(
+    status: str | None = None,
+    limit: int = 50,
+    *,
+    offset: int = 0,
+    q: str | None = None,
+    hide_cancelled: bool = False,
+    app_group_id: int | None = None,
+    role: str = "admin",
+    gl_user: dict[str, Any] | None = None,
+    gl_token: str | None = None,
+    qa_app_group_ids: list[int] | None = None,
+) -> list[dict[str, Any]]:
+    page = list_requirements_page(
+        status=status,
+        limit=limit,
+        offset=offset,
+        q=q,
+        hide_cancelled=hide_cancelled,
+        app_group_id=app_group_id,
+        role=role,
+        gl_user=gl_user,
+        gl_token=gl_token,
+        qa_app_group_ids=qa_app_group_ids,
+    )
+    return page["items"]
 
 
 def get_requirement_detail(

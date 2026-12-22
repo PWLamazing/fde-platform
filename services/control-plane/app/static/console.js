@@ -371,10 +371,15 @@ const state = {
   matrixModules: [],
   matrixMembers: [],
   reqsItems: [],
+  reqsTotal: 0,
+  reqsHasMore: false,
+  pendingDeepLinkReq: null,
+  currentReqDetail: null,
   selectedReqId: null,
   selectedSubtaskId: null,
   lastReqFingerprint: null,
   reqPollTimer: null,
+  deployPollTimer: null,
 };
 
 const ADMIN_ONLY_TABS = new Set(['tab-tasks', 'tab-pipeline', 'tab-register', 'tab-audit', 'tab-settings']);
@@ -474,9 +479,15 @@ function switchTab(tabId) {
     panel.hidden = !show;
     panel.classList.toggle('active', show);
   });
-  if (tabId !== 'tab-requirements' && state.reqPollTimer) {
-    clearTimeout(state.reqPollTimer);
-    state.reqPollTimer = null;
+  if (tabId !== 'tab-requirements') {
+    if (state.reqPollTimer) {
+      clearTimeout(state.reqPollTimer);
+      state.reqPollTimer = null;
+    }
+    if (state.deployPollTimer) {
+      clearTimeout(state.deployPollTimer);
+      state.deployPollTimer = null;
+    }
   }
   if (tabId === 'tab-overview') loadOverview();
   if (tabId === 'tab-requirements') {
@@ -2778,6 +2789,10 @@ state.chipEditors.users = createChipEditor('users-chip-editor', $('settings-form
     await loadGitlabOAuthStatus();
   }
   const params = new URLSearchParams(window.location.search);
+  const deepReq = (params.get('req') || '').trim();
+  if (deepReq) {
+    state.pendingDeepLinkReq = deepReq;
+  }
   if (params.get('gitlab_connected') === '1') {
     const who = state.gitlabOAuth.user ? `@${state.gitlabOAuth.user.username}` : '';
     showToast(
@@ -2785,13 +2800,18 @@ state.chipEditors.users = createChipEditor('users-chip-editor', $('settings-form
         ? (who ? `已关联 GitLab 真实审核身份：${who}` : 'GitLab 审核身份关联成功')
         : (who ? `已使用 GitLab 账号 ${who} 登录研发协同工作台` : 'GitLab 登录成功')
     );
-    window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+    const keepQ = deepReq ? `?req=${encodeURIComponent(deepReq)}` : '';
+    window.history.replaceState({}, '', window.location.pathname + keepQ + window.location.hash);
   } else if (params.get('gitlab_error')) {
     showToast('GitLab 授权已取消或失败: ' + params.get('gitlab_error'), true);
-    window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+    const keepQ = deepReq ? `?req=${encodeURIComponent(deepReq)}` : '';
+    window.history.replaceState({}, '', window.location.pathname + keepQ + window.location.hash);
   }
   const hashTab = window.location.hash.replace(/^#/, '');
-  if (hashTab && $(hashTab)?.classList.contains('tab-panel') && (state.isAdmin || !ADMIN_ONLY_TABS.has(hashTab))) {
+  if (deepReq) {
+    loadOverview();
+    switchTab('tab-requirements');
+  } else if (hashTab && $(hashTab)?.classList.contains('tab-panel') && (state.isAdmin || !ADMIN_ONLY_TABS.has(hashTab))) {
     loadOverview();
     switchTab(hashTab);
   } else {
@@ -2835,31 +2855,58 @@ function renderPill(meta, fallback) {
 
 async function loadRequirementsCountBadge() {
   try {
-    const d = await apiGet('/api/product/requirements?limit=50');
-    const items = d.items || [];
-    if ($('nav-reqs-count')) $('nav-reqs-count').textContent = String(items.length);
+    const d = await apiGet('/api/product/requirements?limit=1&hide_cancelled=true');
+    const total = typeof d.total === 'number' ? d.total : (d.items || []).length;
+    if ($('nav-reqs-count')) $('nav-reqs-count').textContent = String(total);
   } catch (_) {}
 }
 
-async function loadRequirements(skipAutoSelect = false) {
+async function loadRequirements(skipAutoSelect = false, append = false) {
   try {
     const st = $('req-status-filter') ? $('req-status-filter').value : '';
     const gid = $('req-group-filter') ? $('req-group-filter').value : '';
+    const searchQ = $('req-search-input') ? $('req-search-input').value.trim() : '';
+    const hideCancelled = $('req-hide-cancelled') ? Boolean($('req-hide-cancelled').checked) : true;
+    const pageLimit = 30;
+    const offset = append ? state.reqsItems.length : 0;
     const qs = new URLSearchParams();
+    qs.set('limit', String(pageLimit));
+    if (offset > 0) qs.set('offset', String(offset));
     if (st) qs.set('status', st);
+    else if (hideCancelled) qs.set('hide_cancelled', 'true');
     if (gid) qs.set('app_group_id', gid);
-    const q = qs.toString() ? `?${qs.toString()}` : '';
-    const d = await apiGet('/api/product/requirements' + q);
-    state.reqsItems = d.items || [];
-    if ($('nav-reqs-count')) $('nav-reqs-count').textContent = String(state.reqsItems.length);
-    if ($('reqs-total-badge')) $('reqs-total-badge').textContent = `${state.reqsItems.length} 个需求`;
+    if (searchQ) qs.set('q', searchQ);
+    const d = await apiGet('/api/product/requirements?' + qs.toString());
+    const fetched = d.items || [];
+    if (append) {
+      const seen = new Set(state.reqsItems.map(x => x.id));
+      state.reqsItems = state.reqsItems.concat(fetched.filter(x => !seen.has(x.id)));
+    } else {
+      state.reqsItems = fetched;
+    }
+    state.reqsTotal = typeof d.total === 'number' ? d.total : state.reqsItems.length;
+    state.reqsHasMore = Boolean(d.has_more);
+    if ($('nav-reqs-count') && !searchQ && !st && !gid) {
+      $('nav-reqs-count').textContent = String(state.reqsTotal);
+    }
+    if ($('reqs-total-badge')) {
+      $('reqs-total-badge').textContent = state.reqsItems.length < state.reqsTotal
+        ? `已载 ${state.reqsItems.length} / ${state.reqsTotal} 个`
+        : `${state.reqsTotal} 个需求`;
+    }
 
     const list = $('v2-req-list');
     if (!state.reqsItems.length) {
+      const hasFilters = Boolean(searchQ || st || gid);
       list.innerHTML = `<div class="empty-state" style="padding:36px 12px;">
-        <h4>暂无业务需求单</h4>
-        <p>点击右上角「＋ 发起多仓业务需求」，体验 AI 跨仓拆单、接口契约锁定与人机接力全流程。</p>
+        <h4>${hasFilters ? '未找到匹配的需求单' : '暂无业务需求单'}</h4>
+        <p>${hasFilters ? '请尝试清空搜索关键词、放宽状态筛选或取消勾选「隐藏已取消」。' : '点击右上角「＋ 发起多仓业务需求」，体验 AI 跨仓拆单、接口契约锁定与人机接力全流程。'}</p>
       </div>`;
+      if (state.pendingDeepLinkReq) {
+        const ref = state.pendingDeepLinkReq;
+        state.pendingDeepLinkReq = null;
+        selectRequirement(ref);
+      }
       return;
     }
 
@@ -2892,7 +2939,28 @@ async function loadRequirements(skipAutoSelect = false) {
       list.appendChild(btn);
     }
 
-    if (!skipAutoSelect) {
+    if (state.reqsHasMore) {
+      const remain = Math.max(0, state.reqsTotal - state.reqsItems.length);
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'btn btn-outline btn-sm';
+      moreBtn.style.cssText = 'width:100%;margin-top:8px;justify-content:center;';
+      moreBtn.textContent = `加载更多需求（剩余 ${remain} 个）`;
+      moreBtn.onclick = () => {
+        moreBtn.disabled = true;
+        moreBtn.textContent = '加载中...';
+        loadRequirements(true, true);
+      };
+      list.appendChild(moreBtn);
+    }
+
+    if (state.pendingDeepLinkReq) {
+      const ref = state.pendingDeepLinkReq;
+      state.pendingDeepLinkReq = null;
+      selectRequirement(ref);
+      return;
+    }
+    if (!skipAutoSelect && !append) {
       if (state.selectedReqId && state.reqsItems.some(x => x.id === state.selectedReqId)) {
         selectRequirement(state.selectedReqId, true);
       } else if (!state.selectedReqId && state.reqsItems.length) {
@@ -2959,6 +3027,51 @@ async function syncPollingFromDetail(detail) {
   }
 }
 
+const JENKINS_TERMINAL_STATUSES = new Set(['SUCCESS', 'FAILURE', 'ABORTED', 'UNSTABLE']);
+
+function deployJobsNeedPolling(deployInfo) {
+  if (!deployInfo || !Array.isArray(deployInfo.jobs) || !deployInfo.jobs.length) return false;
+  const depTs = deployInfo.deployed_at ? Date.parse(deployInfo.deployed_at) : 0;
+  if (depTs && (Date.now() - depTs) > 45 * 60 * 1000) return false;
+  return deployInfo.jobs.some(j => j && j.triggered && !JENKINS_TERMINAL_STATUSES.has(String(j.build_status || '').toUpperCase()));
+}
+
+async function pollDeployBuildStatus(reqId, manual = false) {
+  if (!reqId || state.selectedReqId !== reqId) return;
+  try {
+    const res = await apiGet(`/api/product/requirements/${encodeURIComponent(reqId)}/deploy-status`);
+    if (state.selectedReqId !== reqId) return;
+    if (state.currentReqDetail && state.currentReqDetail.requirement && state.currentReqDetail.requirement.id === reqId) {
+      const prevStr = JSON.stringify(state.currentReqDetail.requirement.test_deploy_info || {});
+      const nextStr = JSON.stringify(res.test_deploy_info || {});
+      state.currentReqDetail.requirement.test_deploy_info = res.test_deploy_info || {};
+      state.currentReqDetail.requirement.prod_deploy_info = res.prod_deploy_info || {};
+      if (prevStr !== nextStr || manual) {
+        renderRequirementDetail(state.currentReqDetail);
+      }
+    }
+    if (res.has_running_builds && !$('tab-requirements')?.hidden && state.selectedReqId === reqId) {
+      state.deployPollTimer = setTimeout(() => pollDeployBuildStatus(reqId, false), 5000);
+    }
+  } catch (_) {
+    if (manual) showToast('查询 Jenkins 构建状态失败，请稍后重试', true);
+  }
+}
+
+function syncDeployBuildPolling(detail) {
+  if (state.deployPollTimer) {
+    clearTimeout(state.deployPollTimer);
+    state.deployPollTimer = null;
+  }
+  const req = detail?.requirement;
+  if (!req || !req.id || $('tab-requirements')?.hidden || state.selectedReqId !== req.id) return;
+  const testInfo = req.test_deploy_info || {};
+  const prodInfo = req.prod_deploy_info || testInfo.prod_deploy || {};
+  if (deployJobsNeedPolling(testInfo) || deployJobsNeedPolling(prodInfo)) {
+    state.deployPollTimer = setTimeout(() => pollDeployBuildStatus(req.id, false), 1800);
+  }
+}
+
 async function selectRequirement(reqId, silent = false) {
   const switchedReq = state.selectedReqId !== reqId;
   state.selectedReqId = reqId;
@@ -2967,9 +3080,13 @@ async function selectRequirement(reqId, silent = false) {
     clearTimeout(state.reqPollTimer);
     state.reqPollTimer = null;
   }
+  if (state.deployPollTimer) {
+    clearTimeout(state.deployPollTimer);
+    state.deployPollTimer = null;
+  }
   document.querySelectorAll('#v2-req-list .task-item').forEach((el, idx) => {
     const item = state.reqsItems[idx];
-    if (item) el.classList.toggle('active', item.id === reqId);
+    if (item) el.classList.toggle('active', item.id === reqId || item.code === reqId);
   });
   const panel = $('v2-req-detail');
   if (!silent) {
@@ -2977,9 +3094,21 @@ async function selectRequirement(reqId, silent = false) {
   }
   try {
     const detail = await apiGet(`/api/product/requirements/${encodeURIComponent(reqId)}`);
-    if (state.selectedReqId !== reqId) return;
+    const realId = detail?.requirement?.id;
+    if (!realId || (state.selectedReqId !== reqId && state.selectedReqId !== realId)) return;
+    state.selectedReqId = realId;
+    state.currentReqDetail = detail;
+    document.querySelectorAll('#v2-req-list .task-item').forEach((el, idx) => {
+      const item = state.reqsItems[idx];
+      if (item) el.classList.toggle('active', item.id === realId);
+    });
+    if (!$('tab-requirements')?.hidden && detail.requirement.code) {
+      const targetUrl = `${window.location.pathname}?req=${encodeURIComponent(detail.requirement.code)}#tab-requirements`;
+      window.history.replaceState({}, '', targetUrl);
+    }
     renderRequirementDetail(detail);
     syncPollingFromDetail(detail);
+    syncDeployBuildPolling(detail);
   } catch (e) {
     panel.innerHTML = `<div class="empty-state"><h4>加载失败</h4><p>${esc(e.message)}</p></div>`;
   }
@@ -3977,31 +4106,75 @@ function renderRequirementDetail(detail) {
   const previewBtnsHtml = previewUrls.map((u, idx) =>
     `<a href="${esc(u)}" target="_blank" rel="noopener" class="btn btn-outline btn-sm" title="${esc(u)}">🌐 打开测试环境${previewUrls.length > 1 ? ` ${idx + 1}` : ''} ↗</a>`
   ).join('');
+  const fmtBuildDur = ms => {
+    const n = Number(ms || 0);
+    if (!n || n <= 0) return '';
+    const sec = n / 1000;
+    if (sec < 60) return `${sec.toFixed(sec < 10 ? 1 : 0)}s`;
+    const m = Math.floor(sec / 60);
+    return `${m}分${Math.round(sec - m * 60)}秒`;
+  };
+  const renderJenkinsJobCard = (j, isProd = false) => {
+    const borderCol = isProd ? '#d3f9d8' : 'var(--border-card)';
+    const linkCol = isProd ? '#087f5b' : 'var(--lark-blue)';
+    let badge = isProd ? '<span class="pill pill-nodot">⚪ 未配置正式 Job</span>' : '<span class="pill pill-nodot">⚪ 未配置 Job</span>';
+    let detailTxt = esc(j.message || (isProd ? '未配置正式环境 Jenkins Job' : '未配置测试环境 Jenkins Job'));
+    if (j.triggered) {
+      const bStatus = String(j.build_status || '').toUpperCase();
+      const bNum = j.build_number ? `#${j.build_number}` : '';
+      const dur = fmtBuildDur(j.duration_ms);
+      const bUrl = j.build_url || j.job_url || j.queue_url || '';
+      const consoleUrl = j.build_url ? (String(j.build_url).replace(/\/+$/, '') + '/console') : bUrl;
+      if (bStatus === 'SUCCESS') {
+        badge = `<span class="pill pill-ok pill-nodot">✅ 构建成功 ${esc(bNum)}</span>`;
+        detailTxt = `${bUrl ? `<a href="${esc(bUrl)}" target="_blank" rel="noopener" class="mono" style="color:${linkCol};">${esc(j.job || '查看构建')} ${esc(bNum)} ↗</a>` : `<code class="mono">${esc(j.job || '')}</code>`}${dur ? ` · 耗时 ${esc(dur)}` : ''}`;
+      } else if (bStatus === 'FAILURE' || bStatus === 'ABORTED' || bStatus === 'UNSTABLE') {
+        const failLabel = bStatus === 'FAILURE' ? `❌ 构建失败 ${bNum}` : (bStatus === 'ABORTED' ? `🛑 构建中止 ${bNum}` : `⚠️ 构建不稳定 ${bNum}`);
+        badge = `<span class="pill pill-err pill-nodot">${esc(failLabel)}</span>`;
+        detailTxt = `${consoleUrl ? `<a href="${esc(consoleUrl)}" target="_blank" rel="noopener" class="mono" style="color:#c92a2a;font-weight:600;">查看 Jenkins 控制台日志 ${esc(bNum)} ↗</a>` : `<code class="mono">${esc(j.job || '')}</code>`}${dur ? ` · 耗时 ${esc(dur)}` : ''}`;
+      } else if (bStatus === 'BUILDING') {
+        badge = `<span class="pill pill-info pill-nodot">🔨 构建中 ${esc(bNum)}...</span>`;
+        detailTxt = `${consoleUrl ? `<a href="${esc(consoleUrl)}" target="_blank" rel="noopener" class="mono" style="color:${linkCol};">${esc(j.job || '实时日志')} ${esc(bNum)} ↗</a>` : `<code class="mono">${esc(j.job || '')}</code>`} · 自动刷新中`;
+      } else if (bStatus === 'QUEUED') {
+        badge = '<span class="pill pill-warn pill-nodot">⏳ Jenkins 排队中...</span>';
+        detailTxt = `${bUrl ? `<a href="${esc(bUrl)}" target="_blank" rel="noopener" class="mono" style="color:${linkCol};">${esc(j.job || '查看队列')} ↗</a>` : `<code class="mono">${esc(j.job || '')}</code>`}${j.queue_why ? ` · ${esc(j.queue_why)}` : ''}`;
+      } else {
+        badge = isProd ? '<span class="pill pill-info pill-nodot">⏳ 已触发正式构建</span>' : '<span class="pill pill-info pill-nodot">⏳ 已触发 · 查询状态中</span>';
+        detailTxt = bUrl
+          ? `<a href="${esc(bUrl)}" target="_blank" rel="noopener" class="mono" style="color:${linkCol};">${esc(j.job || '查看任务')} ↗</a> (HTTP ${esc(j.http_status || 201)})${j.probe_error ? ` · <span style="color:#d97706;">${esc(j.probe_error)}</span>` : ''}`
+          : `<code class="mono">${esc(j.job || '')}</code> (HTTP ${esc(j.http_status || 201)})`;
+      }
+    } else if (j.mode === 'jenkins_error') {
+      badge = '<span class="pill pill-err pill-nodot">❌ 触发失败</span>';
+      const jLink = j.job_url ? `<a href="${esc(j.job_url)}" target="_blank" rel="noopener" class="mono" style="color:var(--lark-blue);">${esc(j.job || '')}</a> · ` : (j.job ? `<code class="mono">${esc(j.job)}</code> · ` : '');
+      detailTxt = `${jLink}<span style="color:#c92a2a;">${esc(j.message || 'Jenkins 触发异常')}</span>`;
+    }
+    return `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;padding:6px 10px;border:1px solid ${borderCol};border-radius:6px;background:#fff;">
+      <strong>${esc(j.project_label || `项目#${j.project_id}`)}</strong>
+      ${badge}
+      <span class="card-sub" style="margin:0;">${detailTxt}</span>
+    </div>`;
+  };
+  const triggeredTestJobs = deployJobs.filter(j => j && j.triggered);
+  const allTestBuildsSuccess = triggeredTestJobs.length > 0 && triggeredTestJobs.every(j => String(j.build_status || '').toUpperCase() === 'SUCCESS');
+  const anyTestBuildFailed = triggeredTestJobs.some(j => ['FAILURE', 'ABORTED'].includes(String(j.build_status || '').toUpperCase()));
+  const anyTestBuildRunning = triggeredTestJobs.some(j => !JENKINS_TERMINAL_STATUSES.has(String(j.build_status || '').toUpperCase()));
+  const testBuildVerdictHtml = allTestBuildsSuccess
+    ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#ebfbee;border:1px solid #b2f2bb;color:#2b8a3e;font-size:12.5px;">✅ <strong>本轮测试环境构建已全部成功</strong>，现在点击「打开测试环境」即可验收最新代码。</div>`
+    : (anyTestBuildFailed
+        ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#fff5f5;border:1px solid #ffc9c9;color:#c92a2a;font-size:12.5px;">🚨 <strong>部分测试环境 Jenkins 构建失败</strong>，请点击上方日志链接排查编译/部署异常后再验收。</div>`
+        : (anyTestBuildRunning && deployJobsNeedPolling(deployInfo)
+            ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#e7f5ff;border:1px solid #a5d8ff;color:#1864ab;font-size:12.5px;">🔨 <strong>Jenkins 正在构建部署测试环境</strong>，系统每 5 秒自动回查结果，请等待绿色「构建成功」后再开始测试。</div>`
+            : ''));
   const deployJobsHtml = deployJobs.length
-    ? `<div style="display:flex;flex-direction:column;gap:5px;margin-top:6px;">${deployJobs.map(j => {
-        let badge = '<span class="pill pill-nodot">⚪ 未配置 Job</span>';
-        let detailTxt = esc(j.message || '未配置测试环境 Jenkins Job');
-        if (j.triggered) {
-          badge = '<span class="pill pill-ok pill-nodot">✅ 已触发 Jenkins</span>';
-          const jLink = j.job_url || j.queue_url || '';
-          detailTxt = jLink
-            ? `<a href="${esc(jLink)}" target="_blank" rel="noopener" class="mono" style="color:var(--lark-blue);">${esc(j.job || '查看任务')} ↗</a> (HTTP ${esc(j.http_status || 201)})`
-            : `<code class="mono">${esc(j.job || '')}</code> (HTTP ${esc(j.http_status || 201)})`;
-        } else if (j.mode === 'jenkins_error') {
-          badge = '<span class="pill pill-err pill-nodot">❌ 触发失败</span>';
-          const jLink = j.job_url ? `<a href="${esc(j.job_url)}" target="_blank" rel="noopener" class="mono" style="color:var(--lark-blue);">${esc(j.job || '')}</a> · ` : (j.job ? `<code class="mono">${esc(j.job)}</code> · ` : '');
-          detailTxt = `${jLink}<span style="color:#c92a2a;">${esc(j.message || 'Jenkins 触发异常')}</span>`;
-        }
-        return `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;padding:6px 10px;border:1px solid var(--border-card);border-radius:6px;background:#fff;">
-          <strong>${esc(j.project_label || `项目#${j.project_id}`)}</strong>
-          ${badge}
-          <span class="card-sub" style="margin:0;">${detailTxt}</span>
-        </div>`;
-      }).join('')}</div>`
+    ? `<div style="display:flex;flex-direction:column;gap:5px;margin-top:6px;">${deployJobs.map(j => renderJenkinsJobCard(j, false)).join('')}</div>${testBuildVerdictHtml}`
     : '';
   const deploySummary = deployInfo.deployed_at
     ? `<div style="margin-bottom:10px;padding:8px 10px;border:1px solid var(--border-card);border-radius:8px;background:#f7f8fa;">
-         <div class="card-sub" style="margin:0;">最近测试环境部署：<strong>${esc(deployInfo.deployed_by)}</strong> (${esc(deployInfo.deployed_role)}) · <span class="mono">${esc(fmtBjTime(deployInfo.deployed_at))}</span>${deployInfo.candidate_no ? ` · 候选版本 <strong class="mono">C${esc(deployInfo.candidate_no)}</strong>` : ''}</div>
+         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+           <div class="card-sub" style="margin:0;">最近测试环境部署：<strong>${esc(deployInfo.deployed_by)}</strong> (${esc(deployInfo.deployed_role)}) · <span class="mono">${esc(fmtBjTime(deployInfo.deployed_at))}</span>${deployInfo.candidate_no ? ` · 候选版本 <strong class="mono">C${esc(deployInfo.candidate_no)}</strong>` : ''}</div>
+           ${triggeredTestJobs.length ? `<button id="btn-v2-refresh-deploy-status" type="button" class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:11.5px;">🔄 刷新构建状态</button>` : ''}
+         </div>
          ${deployJobsHtml}
        </div>`
     : '';
@@ -4133,7 +4306,7 @@ function renderRequirementDetail(detail) {
     : '';
 
   const testPanelHtml = `
-    <div class="v2-panel" style="background:#fcfcfd;">
+    <div id="v2-test-panel" class="v2-panel" style="background:#fcfcfd;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
         <div>
           <strong>🧪 整平台测试环境部署与 QA 缺陷验收闭环</strong>
@@ -4195,26 +4368,9 @@ function renderRequirementDetail(detail) {
   const prodPreviewBtnsHtml = prodPreviewUrls.map((u, idx) =>
     `<a href="${esc(u)}" target="_blank" rel="noopener" class="btn btn-outline btn-sm" title="${esc(u)}">🚀 打开正式环境${prodPreviewUrls.length > 1 ? ` ${idx + 1}` : ''} ↗</a>`
   ).join('');
+  const triggeredProdJobs = prodJobs.filter(j => j && j.triggered);
   const prodJobsHtml = prodJobs.length
-    ? `<div style="display:flex;flex-direction:column;gap:5px;margin-top:6px;">${prodJobs.map(j => {
-        let badge = '<span class="pill pill-nodot">⚪ 未配置正式 Job</span>';
-        let detailTxt = esc(j.message || '未配置正式环境 Jenkins Job');
-        if (j.triggered) {
-          badge = '<span class="pill pill-ok pill-nodot">✅ 已触发正式构建</span>';
-          const jLink = j.job_url || j.queue_url || '';
-          detailTxt = jLink
-            ? `<a href="${esc(jLink)}" target="_blank" rel="noopener" class="mono" style="color:#087f5b;">${esc(j.job || '查看构建')} ↗</a> (HTTP ${esc(j.http_status || 201)})`
-            : `<code class="mono">${esc(j.job || '')}</code> (HTTP ${esc(j.http_status || 201)})`;
-        } else if (j.mode === 'jenkins_error') {
-          badge = '<span class="pill pill-err pill-nodot">❌ 触发失败</span>';
-          detailTxt = `<span style="color:#c92a2a;">${esc(j.message || 'Jenkins 触发异常')}</span>`;
-        }
-        return `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;padding:6px 10px;border:1px solid #d3f9d8;border-radius:6px;background:#fff;">
-          <strong>${esc(j.project_label || `项目#${j.project_id}`)}</strong>
-          ${badge}
-          <span class="card-sub" style="margin:0;">${detailTxt}</span>
-        </div>`;
-      }).join('')}</div>`
+    ? `<div style="display:flex;flex-direction:column;gap:5px;margin-top:6px;">${prodJobs.map(j => renderJenkinsJobCard(j, true)).join('')}</div>`
     : '';
   const totalSubCount = Number((detail.hidden_subtask_summary || {}).total || subs.length || 0);
   const allMergedMain = totalSubCount > 0 && (req.status === 'released' || mergedMainSubs.length >= totalSubCount);
@@ -4227,7 +4383,7 @@ function renderRequirementDetail(detail) {
     ? `⏳ 等待全部仓库合入 main (${mergedMainSubs.length}/${totalSubCount})`
     : (prodDeployInfo.deployed_at ? '🚀 重新发布正式环境 (main)' : '🚀 一键发布到正式环境 (main)');
   const prodPanelHtml = mergedMainSubs.length > 0 ? `
-    <div class="v2-panel" style="background:#f3faf5;border-color:#b2f2bb;">
+    <div id="v2-prod-panel" class="v2-panel" style="background:#f3faf5;border-color:#b2f2bb;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
         <div>
           <strong>🚀 正式环境发布与交付回执（<code>main</code> 主干）</strong>
@@ -4240,7 +4396,10 @@ function renderRequirementDetail(detail) {
       </div>
       ${prodDeployInfo.deployed_at
         ? `<div style="padding:8px 10px;border:1px solid #b2f2bb;border-radius:8px;background:#fff;">
-             <div class="card-sub" style="margin:0;">最近正式环境发布：<strong>${esc(prodDeployInfo.deployed_by)}</strong> (${esc(prodDeployInfo.deployed_role || 'maintainer')}) · <span class="mono">${esc(fmtBjTime(prodDeployInfo.deployed_at))}</span></div>
+             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+               <div class="card-sub" style="margin:0;">最近正式环境发布：<strong>${esc(prodDeployInfo.deployed_by)}</strong> (${esc(prodDeployInfo.deployed_role || 'maintainer')}) · <span class="mono">${esc(fmtBjTime(prodDeployInfo.deployed_at))}</span></div>
+               ${triggeredProdJobs.length ? `<button id="btn-v2-refresh-prod-status" type="button" class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:11.5px;">🔄 刷新构建状态</button>` : ''}
+             </div>
              ${prodJobsHtml}
            </div>`
         : `<div class="card-sub" style="margin:0;">${!allMergedMain ? `已有 ${mergedMainSubs.length}/${totalSubCount} 个仓库合入 <code>main</code>，待全部协同仓完成终审合入后自动解锁正式环境发布。` : `全部仓库已合入 <code>main</code>，尚未触发正式环境发布。${hasProdJob ? '可点击右上角按钮立即触发 Jenkins 部署至正式环境。' : '请先在「项目管理 → 编辑配置」中绑定生产环境 Jenkins Job。'}`}</div>`}
@@ -4386,6 +4545,92 @@ function renderRequirementDetail(detail) {
       </div>
     `;
 
+  // Top contextual "Current Next Action" shortcut strip (reduces scrolling for both Dev & QA)
+  let nextActionHtml = '';
+  const conflictSubs = subs.filter(s => s.status === 'owner_review' && s.dev_conflict && s.dev_conflict.has_conflicts);
+  const reviewSubs = subs.filter(s => s.status === 'owner_review');
+  const mainOpenSubs = subs.filter(s => s.status === 'main_mr_open');
+  const workingSubs = subs.filter(s => ['ai_working', 'waiting_upstream'].includes(s.status));
+  const failedSubs = subs.filter(s => s.status === 'failed');
+  let naTone = 'info', naTitle = '', naDesc = '', naBtns = '';
+  if (req.status === 'contract_review') {
+    naTone = 'warn';
+    naTitle = '当前待办：确认前后端接口契约';
+    naDesc = state.isQa ? '等待研发负责人或管理员确认接口契约后自动开工。' : '核对接口契约后一键启动 AI 后端先行开发。';
+    if (!state.isQa) naBtns = `<button type="button" class="btn btn-primary btn-sm" data-v2-scroll-to="#v2-contract-anchor">去确认契约 ↓</button>`;
+  } else if (req.status === 'in_dev') {
+    if (failedSubs.length) {
+      naTone = 'err';
+      naTitle = `当前待办：${failedSubs.map(s => s.project_label).join('、')} 执行异常需介入`;
+      naDesc = state.isQa ? '研发正在处理异常，完成后将合入 dev 并开放测试。' : '可点击右侧跳转至异常子仓查看报错或重试 AI / 人工接管。';
+      naBtns = `<button type="button" class="btn btn-primary btn-sm" data-v2-jump-sub="${esc(failedSubs[0].id)}">定位异常子仓 ↓</button>`;
+    } else if (conflictSubs.length) {
+      naTone = 'warn';
+      naTitle = `当前待办：${conflictSubs.map(s => s.project_label).join('、')} 与 dev 存在代码冲突`;
+      naDesc = state.isQa ? '等待研发在 dev 侧无污染融合后进入测试。' : '请直接执行「AI 在 dev 侧无污染融合」，源分支保持 100% 干净。';
+      naBtns = `<button type="button" class="btn btn-primary btn-sm" data-v2-jump-sub="${esc(conflictSubs[0].id)}">去处理冲突 ↓</button>`;
+    } else if (reviewSubs.length) {
+      naTone = 'warn';
+      naTitle = `当前待办：${reviewSubs.map(s => s.project_label).join('、')} 待负责人初审合入 dev`;
+      naDesc = state.isQa ? '研发初审合入 dev 后即可部署测试环境。' : '核对累计 Diff 与沙盒单测回执，通过后合入 dev 联调。';
+      naBtns = `<button type="button" class="btn btn-primary btn-sm" data-v2-jump-sub="${esc(reviewSubs[0].id)}">去初审代码 ↓</button>`;
+    } else if (workingSubs.length) {
+      naTone = 'info';
+      naTitle = `AI 正在自动编码与沙盒单测（${workingSubs.map(s => s.project_label).join('、')}）`;
+      naDesc = '页面每 5 秒自动静默刷新，无需手动刷新浏览器。';
+    }
+  } else if (req.status === 'ready_for_test_deploy' || (req.status === 'testing' && (!hasTestDeployed || needRedeployCand))) {
+    naTone = 'warn';
+    naTitle = needRedeployCand ? `当前待办：代码已更新为 C${activeCandNo}，需重新部署测试环境` : '当前待办：全部仓库已合入 dev，立即部署测试环境';
+    naDesc = '点击右侧按钮即可触发测试环境 Jenkins 部署并开放 QA 验收。';
+    naBtns = `<button type="button" id="btn-v2-top-deploy-test" class="btn btn-primary btn-sm">🚀 ${hasTestDeployed ? '重新部署测试环境' : '部署测试环境 (dev)'}</button>`;
+  } else if (req.status === 'testing') {
+    naTone = openDefectsCount > 0 ? 'warn' : (anyTestBuildFailed ? 'err' : 'ok');
+    if (anyTestBuildFailed) {
+      naTitle = '注意：测试环境 Jenkins 构建失败';
+      naDesc = '请先查看下方 Jenkins 构建日志并排查后再继续测试。';
+      naBtns = `<button type="button" class="btn btn-outline btn-sm" data-v2-scroll-to="#v2-test-panel">查看构建日志 ↓</button>`;
+    } else if (anyTestBuildRunning && deployJobsNeedPolling(deployInfo)) {
+      naTitle = '测试环境正在 Jenkins 构建部署中...';
+      naDesc = '构建完成后自动提示就绪，建议等绿色「构建成功」后再点开测试环境。';
+      naBtns = `<button type="button" class="btn btn-outline btn-sm" data-v2-scroll-to="#v2-test-panel">查看构建进度 ↓</button>`;
+    } else if (openDefectsCount > 0) {
+      naTitle = `当前待办：已暂存 ${openDefectsCount} 个待修复 Bug`;
+      naDesc = '测完本轮后可直接一键打包交由 AI 一次性修复（只占 1 轮迭代）。';
+      naBtns = `<button type="button" class="btn btn-primary btn-sm" data-v2-scroll-to="#v2-test-panel">去打包修复 / 继续报 Bug ↓</button>`;
+    } else if (unresolvedDefectsCount > 0) {
+      naTitle = `当前进度：${unresolvedDefectsCount} 个 Bug 正在修复/待复测`;
+      naDesc = '修复合入并重新部署后，在测试区验证关闭即可签收。';
+      naBtns = `<button type="button" class="btn btn-outline btn-sm" data-v2-scroll-to="#v2-test-panel">查看缺陷进度 ↓</button>`;
+    } else {
+      naTitle = '当前待办：整平台测试环境验收中';
+      naDesc = '打开测试环境验证功能，发现问题登记 Bug，全部通过即可一键签收申请合 main。';
+      naBtns = `${previewUrls[0] ? `<a href="${esc(previewUrls[0])}" target="_blank" rel="noopener" class="btn btn-outline btn-sm">🌐 打开测试环境 ↗</a>` : ''}<button type="button" class="btn btn-primary btn-sm" data-v2-scroll-to="#v2-test-panel">去报 Bug / 测试签收 ↓</button>`;
+    }
+  } else if (req.status === 'release_pending' || mainOpenSubs.length > 0) {
+    naTone = 'warn';
+    naTitle = `当前待办：${mainOpenSubs.map(s => s.project_label).join('、') || '协同仓'} 待 Maintainer 终审合入 main`;
+    naDesc = state.isQa ? '您已完成测试签收，等待研发 Maintainer 终审合入 main 主干。' : '系统将在合入前自动跑一遍模拟合并与无网沙盒复测门禁。';
+    if (!state.isQa && mainOpenSubs[0]) naBtns = `<button type="button" class="btn btn-primary btn-sm" data-v2-jump-sub="${esc(mainOpenSubs[0].id)}">去终审合 main ↓</button>`;
+  } else if (req.status === 'released') {
+    naTone = 'ok';
+    naTitle = prodDeployInfo.deployed_at ? '已完成主干合入并触发正式环境发布' : '全部仓库已干净合入 main，可发布正式环境';
+    naDesc = prodDeployInfo.deployed_at ? '可在下方查看正式环境构建状态与访问链接。' : (hasProdJob && !state.isQa ? '点击下方按钮即可一键发布至正式环境。' : '主干合入已完成交付。');
+    if (mergedMainSubs.length > 0) naBtns = `<button type="button" class="btn btn-outline btn-sm" data-v2-scroll-to="#v2-prod-panel">查看正式发布区 ↓</button>`;
+  }
+  if (naTitle) {
+    const toneBg = naTone === 'ok' ? '#f3faf5' : (naTone === 'err' ? '#fff5f5' : (naTone === 'warn' ? '#fff9eb' : '#f0f6ff'));
+    const toneBd = naTone === 'ok' ? '#b2f2bb' : (naTone === 'err' ? '#ffc9c9' : (naTone === 'warn' ? '#ffe066' : '#bfdbfe'));
+    nextActionHtml = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 14px;margin-bottom:12px;border-radius:8px;background:${toneBg};border:1px solid ${toneBd};">
+        <div style="min-width:220px;flex:1;">
+          <div style="font-size:13.5px;font-weight:700;color:var(--ink-primary);">⚡ ${esc(naTitle)}</div>
+          <div class="card-sub" style="margin:2px 0 0;">${esc(naDesc)}</div>
+        </div>
+        ${naBtns ? `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">${naBtns}</div>` : ''}
+      </div>`;
+  }
+
   panel.innerHTML = `
     <div class="card-header" style="margin-bottom:12px;">
       <div>
@@ -4398,20 +4643,14 @@ function renderRequirementDetail(detail) {
         ${renderFriendlyReqDescription(req.description)}
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <button id="btn-v2-copy-link" type="button" class="btn btn-outline btn-sm" title="复制本需求单直达链接发给同事">🔗 复制链接</button>
         ${(!state.isQa && req.status !== 'released' && req.status !== 'cancelled') ? `<button id="btn-v2-cancel-req" type="button" class="btn btn-outline btn-sm" style="color:#c92a2a;border-color:#ffa8a8;">🛑 取消需求</button>` : ''}
         <button id="btn-v2-refresh-one" type="button" class="btn btn-outline btn-sm">刷新详情</button>
       </div>
     </div>
     ${stepperHtml}
-    ${criteriaAssumpHtml}
-    ${candidateHtml}
-    ${contractHtml}
-    ${crossAuditHtml}
-    <div class="v2-subtabs">${subtabsHtml}</div>
-    ${subtaskHtml}
-    ${testPanelHtml}
-    ${verifyPanelHtml}
-    ${prodPanelHtml}
+    ${nextActionHtml}
+    ${state.isQa ? `${testPanelHtml}${verifyPanelHtml}${criteriaAssumpHtml}${candidateHtml}<div id="v2-contract-anchor">${contractHtml}</div>${crossAuditHtml}<div id="v2-subtask-panel"><div class="v2-subtabs">${subtabsHtml}</div>${subtaskHtml}</div>${prodPanelHtml}` : `${criteriaAssumpHtml}${candidateHtml}<div id="v2-contract-anchor">${contractHtml}</div>${crossAuditHtml}<div id="v2-subtask-panel"><div class="v2-subtabs">${subtabsHtml}</div>${subtaskHtml}</div>${testPanelHtml}${verifyPanelHtml}${prodPanelHtml}`}
     ${stepTimingsHtml}
   `;
 
@@ -4491,6 +4730,73 @@ function renderRequirementDetail(detail) {
       });
     };
   }
+  if ($('btn-v2-copy-link')) {
+    $('btn-v2-copy-link').onclick = async () => {
+      const shareUrl = `${window.location.origin}${window.location.pathname}?req=${encodeURIComponent(req.code)}#tab-requirements`;
+      let copied = false;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(shareUrl);
+          copied = true;
+        }
+      } catch (_) {}
+      if (!copied) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = shareUrl;
+          ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
+          document.body.appendChild(ta);
+          ta.select();
+          copied = document.execCommand('copy');
+          document.body.removeChild(ta);
+        } catch (_) {}
+      }
+      if (copied) {
+        showToast(`已复制需求直达链接（${req.code}）`);
+      } else {
+        await fdePrompt({
+          title: `复制需求直达链接（${req.code}）`,
+          icon: '🔗',
+          tone: 'info',
+          message: '当前浏览器禁止自动写入剪贴板，请直接全选复制下方链接：',
+          defaultValue: shareUrl,
+          confirmText: '完成',
+        });
+      }
+    };
+  }
+  if ($('btn-v2-refresh-deploy-status')) {
+    $('btn-v2-refresh-deploy-status').onclick = () => withBtnLoading($('btn-v2-refresh-deploy-status'), '查询中...', () => pollDeployBuildStatus(req.id, true));
+  }
+  if ($('btn-v2-refresh-prod-status')) {
+    $('btn-v2-refresh-prod-status').onclick = () => withBtnLoading($('btn-v2-refresh-prod-status'), '查询中...', () => pollDeployBuildStatus(req.id, true));
+  }
+  if ($('btn-v2-top-deploy-test')) {
+    $('btn-v2-top-deploy-test').onclick = () => {
+      const targetBtn = $('btn-v2-deploy-test');
+      if (targetBtn && !targetBtn.disabled) {
+        targetBtn.click();
+      } else {
+        $('v2-test-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    };
+  }
+  panel.querySelectorAll('[data-v2-scroll-to]').forEach(btn => {
+    btn.onclick = () => {
+      const target = panel.querySelector(btn.dataset.v2ScrollTo);
+      if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    };
+  });
+  panel.querySelectorAll('[data-v2-jump-sub]').forEach(btn => {
+    btn.onclick = () => {
+      const sid = btn.dataset.v2JumpSub;
+      if (sid) {
+        state.selectedSubtaskId = sid;
+        renderRequirementDetail(detail);
+        setTimeout(() => $('v2-subtask-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 40);
+      }
+    };
+  });
   if ($('btn-v2-refresh-one')) {
     $('btn-v2-refresh-one').onclick = () => withBtnLoading($('btn-v2-refresh-one'), '刷新中...', () => selectRequirement(req.id, true));
   }
@@ -4853,7 +5159,9 @@ function renderRequirementDetail(detail) {
       try {
         const res = await apiPost(`/api/product/requirements/${req.id}/deploy-test`, { note: '通过 FDE 需求协同看板部署测试环境' });
         showToast(res.message);
+        state.currentReqDetail = res.detail;
         renderRequirementDetail(res.detail);
+        syncDeployBuildPolling(res.detail);
         loadRequirements(true);
       } catch (err) { showToast(err.message, true); }
     });
@@ -4874,7 +5182,9 @@ function renderRequirementDetail(detail) {
         try {
           const res = await apiPost(`/api/product/requirements/${req.id}/deploy-prod`, { note: '通过 FDE 需求协同看板发布正式环境' });
           showToast(res.message);
+          state.currentReqDetail = res.detail;
           renderRequirementDetail(res.detail);
+          syncDeployBuildPolling(res.detail);
           loadRequirements(true);
         } catch (err) { showToast(err.message, true); }
       });
@@ -5047,6 +5357,14 @@ if ($('btn-cancel-new-req')) $('btn-cancel-new-req').addEventListener('click', (
 if ($('btn-reload-reqs')) $('btn-reload-reqs').addEventListener('click', () => loadRequirements(false));
 if ($('req-status-filter')) $('req-status-filter').addEventListener('change', () => loadRequirements(false));
 if ($('req-group-filter')) $('req-group-filter').addEventListener('change', () => loadRequirements(false));
+if ($('req-hide-cancelled')) $('req-hide-cancelled').addEventListener('change', () => loadRequirements(false));
+if ($('req-search-input')) {
+  let _reqSearchTimer = null;
+  $('req-search-input').addEventListener('input', () => {
+    clearTimeout(_reqSearchTimer);
+    _reqSearchTimer = setTimeout(() => loadRequirements(false), 260);
+  });
+}
 
 if ($('form-new-req')) {
   $('form-new-req').addEventListener('submit', async e => {

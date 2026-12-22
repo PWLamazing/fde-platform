@@ -2646,7 +2646,10 @@ def v2_delete_person_directory(gitlab_user_id: int):
 def v2_list_requirements(
     request: Request,
     status: str | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=120),
+    hide_cancelled: bool = Query(default=False),
     app_group_id: int | None = Query(default=None, ge=1),
+    offset: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=200),
 ):
     from . import requirement_engine
@@ -2654,9 +2657,12 @@ def v2_list_requirements(
     sess = _current_gitlab_session(request)
     qa_gids = getattr(request.state, "qa_app_group_ids", None) or []
     try:
-        items = requirement_engine.list_requirements(
+        page = requirement_engine.list_requirements_page(
             status=status,
+            q=q,
+            hide_cancelled=hide_cancelled,
             app_group_id=app_group_id,
+            offset=offset,
             limit=limit,
             role=role,
             gl_user=sess.get("user") if sess else None,
@@ -2665,7 +2671,7 @@ def v2_list_requirements(
         )
     except Exception as exc:
         raise HTTPException(500, f"读取需求列表失败: {exc}") from None
-    return {"items": items}
+    return page
 
 
 @router.post("/requirements")
@@ -2719,10 +2725,32 @@ def v2_get_requirement_light_status(req_id: UUID):
         raise HTTPException(404, str(exc)) from None
 
 
-@router.get("/requirements/{req_id}")
-def v2_get_requirement_detail(req_id: UUID, request: Request):
+@router.get("/requirements/{req_id}/deploy-status")
+def v2_get_requirement_deploy_status(req_id: str, request: Request):
+    from . import requirement_engine
+    role = getattr(request.state, "console_role", "admin")
+    qa_gids = getattr(request.state, "qa_app_group_ids", None) or []
     try:
-        detail = _scoped_detail(str(req_id), request)
+        resolved_id = requirement_engine.resolve_requirement_id(req_id)
+        return requirement_engine.refresh_deploy_build_statuses(
+            resolved_id,
+            role=role,
+            qa_app_group_ids=qa_gids,
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(500, f"查询 Jenkins 部署状态失败: {exc}") from None
+
+
+@router.get("/requirements/{req_id}")
+def v2_get_requirement_detail(req_id: str, request: Request):
+    from . import requirement_engine
+    try:
+        resolved_id = requirement_engine.resolve_requirement_id(req_id)
+        detail = _scoped_detail(resolved_id, request)
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from None
     except ValueError as exc:

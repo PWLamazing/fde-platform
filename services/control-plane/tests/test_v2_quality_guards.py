@@ -94,6 +94,16 @@ const app = {
         self.assertNotIn("192.168.", defaults["gitlab_public_url"])
         self.assertNotIn("claudecode.net", defaults["model_base_url"])
 
+    def test_jenkins_origin_rewrite_and_poll_gate(self):
+        rewritten = requirement_engine._rewrite_jenkins_origin(
+            "http://localhost:8080/queue/item/42/",
+            "http://192.168.22.179:8080",
+        )
+        self.assertEqual(rewritten, "http://192.168.22.179:8080/queue/item/42/")
+        self.assertTrue(requirement_engine._job_needs_status_poll({"triggered": True, "build_status": "BUILDING"}))
+        self.assertFalse(requirement_engine._job_needs_status_poll({"triggered": True, "build_status": "SUCCESS"}))
+        self.assertFalse(requirement_engine._job_needs_status_poll({"triggered": False}))
+
 
 if __name__ == "__main__":
     unittest.main()

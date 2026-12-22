@@ -4,8 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Feishu-Driven Engineering · 全网页化产品总控台</title>
-  <link rel="stylesheet" href="/static/console.css?v=20261222b">
-  <script src="/static/console.js?v=20261222b" defer></script>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%233370ff'/%3E%3Cpath d='M6 10.5L16 5l10 5.5v11L16 27 6 21.5v-11z' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linejoin='round'/%3E%3Cpath d='M12 16l3 3 5.5-5.5' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/console.css?v=20261222c">
+  <script src="/static/console.js?v=20261222c" defer></script>
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -182,7 +183,7 @@
             </div>
             <div class="kpi-card">
               <div class="kpi-head">
-                <span class="kpi-label">待审核 / 累计任务</span>
+                <span class="kpi-label">待审核 / 累计任务 (v1)</span>
                 <span class="kpi-icon amber">⚡</span>
               </div>
               <div id="kpi-tasks-summary" class="kpi-value num">—</div>
@@ -227,8 +228,8 @@
         <!-- TAB 1.5: MULTI-REPO REQUIREMENT COLLABORATION BOARD (v2) -->
         <section id="tab-requirements" class="tab-panel" hidden>
           <div class="toolbar">
-            <div class="toolbar-left" style="flex-wrap:wrap;gap:8px;">
-              <input id="req-search-input" type="search" placeholder="搜索单号 / 标题 / 提单人..." style="width:210px;" autocomplete="off">
+            <div class="toolbar-left" style="flex-wrap:wrap;gap:8px;flex:1;">
+              <input id="req-search-input" type="search" placeholder="搜索单号 / 标题 / 提单人..." style="width:220px;" autocomplete="off">
               <select id="req-group-filter" style="width:165px;">
                 <option value="">全部业务项目</option>
               </select>
@@ -242,15 +243,12 @@
                 <option value="released">已合入 main 完成</option>
                 <option value="cancelled">已取消</option>
               </select>
-              <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;color:var(--ink-secondary);cursor:pointer;user-select:none;">
+              <label id="req-hide-cancelled-wrap" style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;color:var(--ink-secondary);cursor:pointer;user-select:none;">
                 <input id="req-hide-cancelled" type="checkbox" checked style="width:auto;margin:0;">
                 <span>隐藏已取消</span>
               </label>
               <button id="btn-reload-reqs" class="btn btn-outline btn-sm" type="button">刷新需求</button>
               <span id="reqs-total-badge" class="pill pill-info pill-nodot num">0 个需求</span>
-            </div>
-            <div class="toolbar-right">
-              <button id="btn-open-new-req" class="btn btn-primary btn-sm" type="button">＋ 发起多仓业务需求</button>
             </div>
           </div>
 
@@ -1116,13 +1114,13 @@
       <label class="field-label">业务需求标题
         <input type="text" name="title" required maxlength="200" placeholder="例如：反馈系统新增按关键词搜索历史反馈记录功能">
       </label>
-      <label class="field-label">需求详细说明与验收标准 <span class="hint">（支持在输入框内直接 Ctrl+V 粘贴原型/报错截图）</span>
-        <textarea id="req-new-desc" name="description" rows="5" placeholder="描述业务背景、交互预期、边界条件等（无需区分前后端技术细节，AI 会自动生成接口契约并拆单；支持 Ctrl+V 粘贴截图）"></textarea>
+      <label class="field-label">需求详细说明与验收标准
+        <textarea id="req-new-desc" name="description" rows="5" placeholder="描述业务背景、交互预期、边界条件等（无需区分前后端技术细节，AI 会自动生成接口契约并拆单）"></textarea>
       </label>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:-4px;">
-        <button type="button" id="btn-req-new-attach" class="btn btn-outline btn-sm">📎 上传截图（PNG/JPG，≤5MB）</button>
+        <button type="button" id="btn-req-new-attach" class="btn btn-outline btn-sm">📎 上传截图</button>
         <input type="file" id="req-new-attach-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
-        <span class="hint">也可在上方输入框直接按 Ctrl+V 粘贴剪贴板截图</span>
+        <span class="hint">支持 PNG/JPG/WEBP（≤5MB），或在输入框直接 Ctrl+V 粘贴截图</span>
       </div>
       <div id="req-new-attach-strip" style="display:flex;gap:8px;flex-wrap:wrap;"></div>
       <div class="field-label">

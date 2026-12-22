@@ -159,6 +159,8 @@ body {
   font-size: 11px;
   color: var(--ink-muted);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sidebar-toggle {
@@ -1081,6 +1083,21 @@ tbody tr:hover td {
   align-items: start;
 }
 
+.master-detail > .card:first-child {
+  position: sticky;
+  top: 16px;
+  max-height: calc(100vh - 96px);
+  display: flex;
+  flex-direction: column;
+}
+
+.master-detail > .card:first-child .task-items {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+
 .task-items {
   display: flex;
   flex-direction: column;
@@ -1372,6 +1389,7 @@ label.field-label {
   color: var(--ink-primary);
 }
 
+.hint,
 label.field-label .hint {
   font-size: 11.5px;
   font-weight: 400;
@@ -1379,6 +1397,7 @@ label.field-label .hint {
 }
 
 input[type="text"],
+input[type="search"],
 input[type="url"],
 input[type="password"],
 input[type="number"],
@@ -2044,7 +2063,7 @@ details.dev-drawer summary {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   padding: 10px 14px;
   border-radius: 8px;
   border: 1px solid var(--border-card);

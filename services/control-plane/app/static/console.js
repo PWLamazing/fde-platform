@@ -489,7 +489,15 @@ function switchTab(tabId) {
       clearTimeout(state.deployPollTimer);
       state.deployPollTimer = null;
     }
+    window.history.replaceState({}, '', `${window.location.pathname}#${tabId}`);
+  } else {
+    const curCode = state.currentReqDetail?.requirement?.code;
+    const reqUrl = curCode
+      ? `${window.location.pathname}?req=${encodeURIComponent(curCode)}#tab-requirements`
+      : `${window.location.pathname}#tab-requirements`;
+    window.history.replaceState({}, '', reqUrl);
   }
+  window.scrollTo({ top: 0, behavior: 'instant' });
   if (tabId === 'tab-overview') loadOverview();
   if (tabId === 'tab-requirements') {
     loadAppGroups().then(() => loadRequirements());
@@ -827,10 +835,10 @@ function renderMyTodos(data) {
     const meta = REQ_STATUS_META[item.status] || { label: item.status, cls: 'pill-info' };
     const tagCls = item.priority <= 2 ? 'pill-warn' : 'pill-info';
     row.innerHTML = `
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
-        <span class="pill ${tagCls} pill-nodot">${esc(item.action_tag)}</span>
-        <span class="mono" style="font-size:12px;font-weight:700;color:var(--lark-blue);">${esc(item.code)}</span>
-        <strong style="font-size:13.5px;">${esc(item.title)}</strong>
+      <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;overflow:hidden;">
+        <span class="pill ${tagCls} pill-nodot" style="flex-shrink:0;">${esc(item.action_tag)}</span>
+        <span class="mono" style="font-size:12px;font-weight:700;color:var(--lark-blue);flex-shrink:0;">${esc(item.code)}</span>
+        <strong style="font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${esc(item.title)}">${esc(item.title)}</strong>
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
         ${renderPill(meta, item.status)}
@@ -879,7 +887,7 @@ async function loadOverview() {
     const plist = projs.projects || [];
     $('kpi-projects-count').textContent = `${plist.length} 个`;
     $('kpi-projects-desc').textContent = plist.length
-      ? plist.map(p => p.path).slice(0, 2).join(' · ')
+      ? (plist.map(p => p.path).slice(0, 2).join(' · ') + (plist.length > 2 ? ` 等 ${plist.length} 个` : ''))
       : '尚未登记项目，点击右侧接入';
 
     const tlist = tasks.tasks || [];
@@ -2871,7 +2879,11 @@ async function loadRequirements(skipAutoSelect = false, append = false) {
     const st = $('req-status-filter') ? $('req-status-filter').value : '';
     const gid = $('req-group-filter') ? $('req-group-filter').value : '';
     const searchQ = $('req-search-input') ? $('req-search-input').value.trim() : '';
-    const hideCancelled = $('req-hide-cancelled') ? Boolean($('req-hide-cancelled').checked) : true;
+    const hideEl = $('req-hide-cancelled');
+    const hideWrap = $('req-hide-cancelled-wrap');
+    if (hideEl) hideEl.disabled = st === 'cancelled';
+    if (hideWrap) hideWrap.style.opacity = st === 'cancelled' ? '0.45' : '1';
+    const hideCancelled = hideEl ? Boolean(hideEl.checked) : true;
     const pageLimit = 30;
     const offset = append ? state.reqsItems.length : 0;
     const qs = new URLSearchParams();
@@ -4255,7 +4267,7 @@ function renderRequirementDetail(detail) {
     let detailTxt = esc(j.message || (isProd ? '未配置正式环境 Jenkins Job' : '未配置测试环境 Jenkins Job'));
     if (j.triggered) {
       const bStatus = String(j.build_status || '').toUpperCase();
-      const bNum = j.build_number ? `#${j.build_number}` : '';
+      const bNum = j.build_number ? (j.is_last_build_fallback ? `最新构建 #${j.build_number}` : `#${j.build_number}`) : '';
       const dur = fmtBuildDur(j.duration_ms);
       const bUrl = j.build_url || j.job_url || j.queue_url || '';
       const consoleUrl = j.build_url ? (String(j.build_url).replace(/\/+$/, '') + '/console') : bUrl;
@@ -4293,13 +4305,15 @@ function renderRequirementDetail(detail) {
   const allTestBuildsSuccess = triggeredTestJobs.length > 0 && triggeredTestJobs.every(j => String(j.build_status || '').toUpperCase() === 'SUCCESS');
   const anyTestBuildFailed = triggeredTestJobs.some(j => ['FAILURE', 'ABORTED'].includes(String(j.build_status || '').toUpperCase()));
   const anyTestBuildRunning = triggeredTestJobs.some(j => !JENKINS_TERMINAL_STATUSES.has(String(j.build_status || '').toUpperCase()));
-  const testBuildVerdictHtml = allTestBuildsSuccess
-    ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#ebfbee;border:1px solid #b2f2bb;color:#2b8a3e;font-size:12.5px;">✅ <strong>本轮测试环境构建已全部成功</strong>，现在点击「打开测试环境」即可验收最新代码。</div>`
-    : (anyTestBuildFailed
-        ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#fff5f5;border:1px solid #ffc9c9;color:#c92a2a;font-size:12.5px;">🚨 <strong>部分测试环境 Jenkins 构建失败</strong>，请点击上方日志链接排查编译/部署异常后再验收。</div>`
-        : (anyTestBuildRunning && deployJobsNeedPolling(deployInfo)
-            ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#e7f5ff;border:1px solid #a5d8ff;color:#1864ab;font-size:12.5px;">🔨 <strong>Jenkins 正在构建部署测试环境</strong>，系统每 5 秒自动回查结果，请等待绿色「构建成功」后再开始测试。</div>`
-            : ''));
+  const testBuildVerdictHtml = needRedeployCand
+    ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#fff9eb;border:1px solid #ffe066;color:#92400e;font-size:12.5px;">⚠️ <strong>以上为历史候选版本 C${esc(deployedCandNo)} 的构建记录</strong>；代码已更新为 <strong>C${esc(activeCandNo)}</strong>，请先重新部署测试环境后再验收最新代码。</div>`
+    : (allTestBuildsSuccess
+        ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#ebfbee;border:1px solid #b2f2bb;color:#2b8a3e;font-size:12.5px;">✅ <strong>本轮测试环境构建已全部成功</strong>，现在点击「打开测试环境」即可验收最新代码。</div>`
+        : (anyTestBuildFailed
+            ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#fff5f5;border:1px solid #ffc9c9;color:#c92a2a;font-size:12.5px;">🚨 <strong>部分测试环境 Jenkins 构建失败</strong>，请点击上方日志链接排查编译/部署异常后再验收。</div>`
+            : (anyTestBuildRunning && deployJobsNeedPolling(deployInfo)
+                ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#e7f5ff;border:1px solid #a5d8ff;color:#1864ab;font-size:12.5px;">🔨 <strong>Jenkins 正在构建部署测试环境</strong>，系统每 5 秒自动回查结果，请等待绿色「构建成功」后再开始测试。</div>`
+                : '')));
   const deployJobsHtml = deployJobs.length
     ? `<div style="display:flex;flex-direction:column;gap:5px;margin-top:6px;">${deployJobs.map(j => renderJenkinsJobCard(j, false)).join('')}</div>${testBuildVerdictHtml}`
     : '';

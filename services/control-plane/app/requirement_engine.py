@@ -4583,6 +4583,7 @@ def _probe_jenkins_job_status(job_entry: dict[str, Any], *, deployed_at_iso: str
             # Only bind lastBuild if it started around or after our deploy trigger
             if not dep_ms or (ts_ms and ts_ms >= dep_ms - 60_000):
                 out.pop("probe_error", None)
+                out["is_last_build_fallback"] = True
                 if bdata.get("url"):
                     out["build_url"] = _rewrite_jenkins_origin(str(bdata["url"]), base)
                 if bdata.get("number") is not None:

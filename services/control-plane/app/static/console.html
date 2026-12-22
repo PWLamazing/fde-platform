@@ -1044,7 +1044,7 @@
                   <h4 class="form-section-title">新增独立 QA 测试账号</h4>
                   <div class="form-row-2">
                     <label class="field-label">登录账号（2-48 位，字母开头）
-                      <input type="text" name="username" required minlength="2" maxlength="48" pattern="^[a-zA-Z][a-zA-Z0-9_.-]{1,47}$" title="2-48 位字母、数字、下划线、点或短横线，且以字母开头" placeholder="例如 qa 或 qa_tester">
+                      <input type="text" name="username" required minlength="2" maxlength="48" pattern="^[a-zA-Z][a-zA-Z0-9_.\-]{1,47}$" title="2-48 位字母、数字、下划线、点或短横线，且以字母开头" placeholder="例如 qa 或 qa_tester">
                     </label>
                     <label class="field-label">显示姓名
                       <input type="text" name="display_name" required placeholder="例如 测试-王芳">
@@ -1302,7 +1302,7 @@
       <input type="hidden" name="group_id">
       <div class="form-row-2">
         <label class="field-label">项目代号（大写字母/数字，用作需求号前缀）
-          <input type="text" name="code" class="mono" required pattern="^[A-Za-z][A-Za-z0-9_-]{1,15}$" placeholder="例如 CRM、ERP、FDE">
+          <input type="text" name="code" class="mono" required pattern="^[A-Za-z][A-Za-z0-9_\-]{1,15}$" placeholder="例如 CRM、ERP、FDE">
         </label>
         <label class="field-label">业务项目名称
           <input type="text" name="name" required maxlength="120" placeholder="例如 客户管理系统 (CRM)">
@@ -1312,7 +1312,7 @@
         <input type="text" name="description" maxlength="500" placeholder="例如 负责客户资料、商机与跟进模块">
       </label>
       <label class="field-label">绑定的飞书群 ID（多个请用逗号分隔，1 个群只能归属 1 个业务项目）
-        <input type="text" name="feishu_chat_ids" class="mono" placeholder="例如 oc_283ff96f8a6fa0537ca80c801bc2d383">
+        <input type="text" name="feishu_chat_ids" class="mono" placeholder="例如 oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx">
       </label>
       <div class="field-label">
         <span>归属的代码仓库 <span class="hint">（可多选；公共基础库也支持被多个业务项目同时勾选）</span></span>
@@ -1341,7 +1341,7 @@
       </div>
       <div class="form-row-2">
         <label class="field-label">Skill 唯一标识（小写字母/数字/短横线）
-          <input type="text" name="id" class="mono" required pattern="^[a-z0-9][a-z0-9_-]{1,47}$" placeholder="例如 company-vue-rules">
+          <input type="text" name="id" class="mono" required pattern="^[a-z0-9][a-z0-9_\-]{1,47}$" placeholder="例如 company-vue-rules">
         </label>
         <label class="field-label">Skill 名称
           <input type="text" name="name" required maxlength="80" placeholder="例如 公司 Vue3 组件与表单规范">

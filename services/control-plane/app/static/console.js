@@ -156,7 +156,7 @@ function openFdeDialog(opts = {}) {
       window.setTimeout(() => {
         if (backdrop.isConnected) backdrop.remove();
         if (prevFocus && typeof prevFocus.focus === 'function' && prevFocus.isConnected) {
-          try { prevFocus.focus(); } catch (_) {}
+          try { prevFocus.focus(); } catch (_) { }
         }
       }, 110);
       resolve(result);
@@ -214,7 +214,7 @@ function openFdeDialog(opts = {}) {
       if (inputEl) {
         inputEl.focus();
         if (!opts.multiline && inputEl.type !== 'password' && inputEl.value) {
-          try { inputEl.select(); } catch (_) {}
+          try { inputEl.select(); } catch (_) { }
         }
       } else {
         okBtn.focus();
@@ -567,7 +567,7 @@ async function loadGitlabOAuthStatus() {
           : '请先在「系统与集成设置」配置 GitLab OAuth Client ID 与 Secret';
       }
     }
-  } catch (_) {}
+  } catch (_) { }
 }
 
 function startGitlabOAuthFlow() {
@@ -628,7 +628,7 @@ async function loadAuthStatus() {
   try {
     const auth = await apiGet('/api/product/auth/status');
     state.role = auth.role || (auth.is_admin === false ? 'member' : 'admin');
-  state.authUsername = auth.username || 'admin';
+    state.authUsername = auth.username || 'admin';
     state.isAdmin = state.role === 'admin';
     state.isQa = state.role === 'qa';
     state.authMode = auth.auth_mode || '';
@@ -666,7 +666,7 @@ async function loadAuthStatus() {
           : '研发 / 审核协同工作台';
     $('btn-logout').hidden = !auth.managed_product;
     applyRoleVisibility();
-  } catch (_) {}
+  } catch (_) { }
 }
 
 $('btn-logout').addEventListener('click', async () => {
@@ -782,7 +782,7 @@ async function loadOnboarding() {
       wrap.hidden = true;
       $('btn-toggle-onboarding').textContent = '展开清单';
     }
-  } catch (_) {}
+  } catch (_) { }
 }
 
 $('btn-toggle-onboarding').addEventListener('click', () => {
@@ -809,16 +809,16 @@ function renderMyTodos(data) {
   }
   const pills = state.isQa
     ? [
-        { label: '待部署 / 整平台测试中', val: counts.testing || 0, urgent: true },
-        { label: 'AI 后台修复中', val: counts.ai_working || 0, urgent: false },
-      ]
+      { label: '待部署 / 整平台测试中', val: counts.testing || 0, urgent: true },
+      { label: 'AI 后台修复中', val: counts.ai_working || 0, urgent: false },
+    ]
     : [
-        { label: '待确认接口契约', val: counts.contract_review || 0, urgent: true },
-        { label: '待我初审合 dev', val: counts.owner_review || 0, urgent: true },
-        { label: '待我终审合 main', val: counts.main_review || 0, urgent: true },
-        { label: '待测试 / 联调验收', val: counts.testing || 0, urgent: false },
-        { label: 'AI 后台执行中', val: counts.ai_working || 0, urgent: false },
-      ];
+      { label: '待确认接口契约', val: counts.contract_review || 0, urgent: true },
+      { label: '待我初审合 dev', val: counts.owner_review || 0, urgent: true },
+      { label: '待我终审合 main', val: counts.main_review || 0, urgent: true },
+      { label: '待测试 / 联调验收', val: counts.testing || 0, urgent: false },
+      { label: 'AI 后台执行中', val: counts.ai_working || 0, urgent: false },
+    ];
   kpiWrap.innerHTML = pills.map(p => {
     const cls = p.val > 0 ? (p.urgent ? 'todo-kpi-pill urgent' : 'todo-kpi-pill has-items') : 'todo-kpi-pill';
     return `<span class="${cls}"><span>${esc(p.label)}</span><strong class="num">${esc(p.val)}</strong></span>`;
@@ -1424,7 +1424,7 @@ $('pipe-task-picker').addEventListener('change', e => {
     const { parentId, requestId } = JSON.parse(e.target.value);
     $('pipe-parent-id').value = parentId || '';
     $('pipe-request-id').value = requestId || '';
-  } catch (_) {}
+  } catch (_) { }
 });
 
 document.querySelectorAll('[data-pipe]').forEach(btn => {
@@ -2871,7 +2871,7 @@ async function loadRequirementsCountBadge() {
     const d = await apiGet('/api/product/requirements?limit=1&hide_cancelled=true');
     const total = typeof d.total === 'number' ? d.total : (d.items || []).length;
     if ($('nav-reqs-count')) $('nav-reqs-count').textContent = String(total);
-  } catch (_) {}
+  } catch (_) { }
 }
 
 async function loadRequirements(skipAutoSelect = false, append = false) {
@@ -3039,7 +3039,7 @@ async function syncPollingFromDetail(detail) {
     try {
       const st = await apiGet(`/api/product/requirements/${encodeURIComponent(reqId)}/status`);
       state.lastReqFingerprint = st.fingerprint;
-    } catch (_) {}
+    } catch (_) { }
     scheduleReqHeartbeat(reqId);
   }
 }
@@ -3549,11 +3549,11 @@ function renderFriendlySpecCard(rawSpec) {
         <span class="pill pill-info pill-nodot">共 ${points.length} 条</span>
       </div>
       ${renderCollapsibleTail(
-        renderItems(headPts, 0),
-        morePts.length ? renderItems(morePts, visibleCount) : '',
-        `展开其余 ${morePts.length} 条开发与测试细则`,
-        `收起其余 ${morePts.length} 条`,
-      )}
+    renderItems(headPts, 0),
+    morePts.length ? renderItems(morePts, visibleCount) : '',
+    `展开其余 ${morePts.length} 条开发与测试细则`,
+    `收起其余 ${morePts.length} 条`,
+  )}
     </div>`;
 }
 
@@ -3730,20 +3730,20 @@ function renderRequirementDetail(detail) {
     const acBlock = acList.length ? `<div>
       <strong style="display:block;margin-bottom:8px;font-size:13px;">📋 业务验收条件清单（共 ${esc(acList.length)} 项）</strong>
       ${renderCollapsibleTail(
-        acList.slice(0, acLimit).map(renderAcItem).join(''),
-        acList.length > acLimit ? acList.slice(acLimit).map(renderAcItem).join('') : '',
-        `展开其余 ${acList.length - acLimit} 项验收条件`,
-        `收起其余 ${acList.length - acLimit} 项`,
-      )}
+      acList.slice(0, acLimit).map(renderAcItem).join(''),
+      acList.length > acLimit ? acList.slice(acLimit).map(renderAcItem).join('') : '',
+      `展开其余 ${acList.length - acLimit} 项验收条件`,
+      `收起其余 ${acList.length - acLimit} 项`,
+    )}
     </div>` : '';
     const assumpBlock = assumpList.length ? `<div>
       <strong style="display:block;margin-bottom:8px;font-size:13px;">💡 AI 自动拍板的默认假设（初审请顺手核对）</strong>
       ${renderCollapsibleTail(
-        assumpList.slice(0, assumpLimit).map(renderAssumpItem).join(''),
-        assumpList.length > assumpLimit ? assumpList.slice(assumpLimit).map(renderAssumpItem).join('') : '',
-        `展开其余 ${assumpList.length - assumpLimit} 项默认假设`,
-        `收起其余 ${assumpList.length - assumpLimit} 项`,
-      )}
+      assumpList.slice(0, assumpLimit).map(renderAssumpItem).join(''),
+      assumpList.length > assumpLimit ? assumpList.slice(assumpLimit).map(renderAssumpItem).join('') : '',
+      `展开其余 ${assumpList.length - assumpLimit} 项默认假设`,
+      `收起其余 ${assumpList.length - assumpLimit} 项`,
+    )}
     </div>` : '';
     const collapseWholeCard = ['qa_passed', 'release_pending', 'released', 'cancelled'].includes(req.status);
     const innerGrid = `<div class="${acList.length && assumpList.length ? 'panel-grid-2' : ''}" style="gap:14px;">${acBlock}${assumpBlock}</div>`;
@@ -3771,8 +3771,8 @@ function renderRequirementDetail(detail) {
     const qaBadge = isSignedMatch
       ? `<span class="pill pill-ok pill-nodot">✅ QA 已签收 C${esc(activeCand.candidate_no)}（可终审合 main）</span>`
       : (hasSuperseded
-          ? `<span class="pill pill-err pill-nodot">⚠️ 代码已更新为 C${esc(activeCand.candidate_no)}，早期 QA 签收已作废</span>`
-          : `<span class="pill pill-info pill-nodot">📦 候选版本 C${esc(activeCand.candidate_no)}（契约 v${esc(activeCand.contract_version || req.contract_version || 1)}）</span>`);
+        ? `<span class="pill pill-err pill-nodot">⚠️ 代码已更新为 C${esc(activeCand.candidate_no)}，早期 QA 签收已作废</span>`
+        : `<span class="pill pill-info pill-nodot">📦 候选版本 C${esc(activeCand.candidate_no)}（契约 v${esc(activeCand.contract_version || req.contract_version || 1)}）</span>`);
     candidateHtml = `
       <div class="v2-panel" style="padding:10px 14px;background:${isSignedMatch ? '#f6ffed' : (hasSuperseded ? '#fff7f6' : '#f8faff')};border-color:${isSignedMatch ? '#b7eb8f' : (hasSuperseded ? '#ffa39e' : '#d6e4ff')};">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
@@ -3802,15 +3802,15 @@ function renderRequirementDetail(detail) {
         <p class="card-sub" style="margin-bottom:8px;">${planFailed ? '跨仓强契约生成暂时超时，系统已自动暂停避免两端拿着空契约各写各的。点击下方「重新生成强契约并开工」即可按后端先行模式自动执行。' : '请核对或微调下方 JSON 接口契约，确认后系统将按「后端先行 → 前端对齐」顺序启动 AI 开发。'}</p>
         <textarea id="v2-contract-editor" rows="10" style="font-family:monospace;font-size:12px;">${esc(contractJson)}</textarea>
         ${canApproveContract ? (() => {
-          const rpRun = req.replan_running && req.replan_running.active ? req.replan_running : null;
-          const rpDis = rpRun ? 'disabled' : '';
-          const rpLabel = rpRun ? `⏳ AI 正在后台生成强契约（${Number(rpRun.elapsed_sec || 0)}s）...` : '🔁 重新生成强契约';
-          return `
+        const rpRun = req.replan_running && req.replan_running.active ? req.replan_running : null;
+        const rpDis = rpRun ? 'disabled' : '';
+        const rpLabel = rpRun ? `⏳ AI 正在后台生成强契约（${Number(rpRun.elapsed_sec || 0)}s）...` : '🔁 重新生成强契约';
+        return `
           <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:10px;">
             <button id="btn-v2-replan-only" type="button" class="btn btn-outline btn-sm" ${rpDis}>${rpLabel}</button>
             ${planFailed ? `<button id="btn-v2-replan-start" type="button" class="btn btn-primary btn-sm" ${rpDis}>${rpRun ? rpLabel : '🚀 重新生成强契约并开工'}</button>` : `<button id="btn-v2-approve-contract" type="button" class="btn btn-primary btn-sm" ${rpDis}>✓ 锁定接口契约并启动 AI 开发</button>`}
           </div>`;
-        })() : `<div class="card-sub" style="margin-top:8px;">请由研发负责人或管理员确认接口契约。</div>`}
+      })() : `<div class="card-sub" style="margin-top:8px;">请由研发负责人或管理员确认接口契约。</div>`}
       </div>`;
   } else {
     contractHtml = `
@@ -3880,11 +3880,11 @@ function renderRequirementDetail(detail) {
     const auditLimit = Math.max(3, blockerCount);
     const issueRows = sortedIssues.length
       ? renderCollapsibleTail(
-          sortedIssues.slice(0, auditLimit).map(renderAuditIssue).join(''),
-          sortedIssues.length > auditLimit ? sortedIssues.slice(auditLimit).map(renderAuditIssue).join('') : '',
-          `展开其余 ${sortedIssues.length - auditLimit} 条口径提醒`,
-          `收起其余 ${sortedIssues.length - auditLimit} 条`,
-        )
+        sortedIssues.slice(0, auditLimit).map(renderAuditIssue).join(''),
+        sortedIssues.length > auditLimit ? sortedIssues.slice(auditLimit).map(renderAuditIssue).join('') : '',
+        `展开其余 ${sortedIssues.length - auditLimit} 条口径提醒`,
+        `收起其余 ${sortedIssues.length - auditLimit} 条`,
+      )
       : '';
     const countPills = aIssues.length
       ? `${blockerCount ? `<span class="pill pill-err pill-nodot">阻塞 ${blockerCount}</span>` : ''}${warnCount ? `<span class="pill pill-warn pill-nodot">提醒 ${warnCount} 项（点击单条查看详情）</span>` : ''}`
@@ -3900,8 +3900,8 @@ function renderRequirementDetail(detail) {
     const crossAuditRunTip = aStatus === 'running'
       ? '交叉对账正在执行中'
       : (isTerminalReq
-          ? '需求已结束，无需重新对账'
-          : (!allSubsHaveCode ? '等待全部仓库完成本轮 AI 出码后才可执行交叉对账' : '对比前后端 Diff 与锁定接口契约'));
+        ? '需求已结束，无需重新对账'
+        : (!allSubsHaveCode ? '等待全部仓库完成本轮 AI 出码后才可执行交叉对账' : '对比前后端 Diff 与锁定接口契约'));
     const canFixBtn = !state.isQa && !isTerminalReq && allSubsHaveCode && aStatus === 'mismatch' && !audit.auto_reworked;
     crossAuditHtml = `
       <div class="v2-panel" style="border-color:${aStatus === 'mismatch' ? '#ffa39e' : (aStatus === 'passed' ? '#b7eb8f' : '#d6e4ff')};background:${aStatus === 'mismatch' ? '#fff9f9' : (aStatus === 'passed' ? '#f6ffed' : '#f8faff')};">
@@ -3954,10 +3954,10 @@ function renderRequirementDetail(detail) {
           <code class="mono">${esc(activeSub.human_drift.live_sha.slice(0, 8))}</code>：「${esc(activeSub.human_drift.commit_title)}」
         </div>
         ${!state.isQa ? (() => {
-          const shRun = activeSub.sync_human_running && activeSub.sync_human_running.active ? activeSub.sync_human_running : null;
-          const shLbl = shRun ? `⏳ 后台同步并跑沙盒单测中（${Number(shRun.elapsed_sec || 0)}s）...` : '🔄 同步提交并重跑沙盒测试';
-          return `<button id="btn-v2-sync-drift" type="button" class="btn btn-primary btn-sm" ${shRun ? 'disabled' : ''}>${shLbl}</button>`;
-        })() : ''}
+        const shRun = activeSub.sync_human_running && activeSub.sync_human_running.active ? activeSub.sync_human_running : null;
+        const shLbl = shRun ? `⏳ 后台同步并跑沙盒单测中（${Number(shRun.elapsed_sec || 0)}s）...` : '🔄 同步提交并重跑沙盒测试';
+        return `<button id="btn-v2-sync-drift" type="button" class="btn btn-primary btn-sm" ${shRun ? 'disabled' : ''}>${shLbl}</button>`;
+      })() : ''}
       </div>` : '';
 
     const devConf = activeSub.dev_conflict && activeSub.dev_conflict.has_conflicts ? activeSub.dev_conflict : null;
@@ -4019,8 +4019,8 @@ function renderRequirementDetail(detail) {
           </div>
           <div class="card-sub" style="margin-top:4px;color:${devMergeRunning ? '#166534' : '#991b1b'};">
             ${devMergeRunning
-              ? `✅ <strong>后端已加锁异步执行中</strong>（操作人 ${esc(devMergeRunning.actor_name || '研发')}）— 刷新页面、切换标签不会中断，跑通无网沙盒全量单测后将自动更新看板。`
-              : `🛑 <strong>切勿在 GitLab 把 <code>dev</code> 反向合并回当前分支</strong>（否则会把未验收需求污染进 <code>main</code>）。请点击下方按钮让 AI 仅在 <code>dev</code> 侧完成三方融合并跑通沙盒单测，当前功能分支保持 100% 干净。`}
+        ? `✅ <strong>后端已加锁异步执行中</strong>（操作人 ${esc(devMergeRunning.actor_name || '研发')}）— 刷新页面、切换标签不会中断，跑通无网沙盒全量单测后将自动更新看板。`
+        : `🛑 <strong>切勿在 GitLab 把 <code>dev</code> 反向合并回当前分支</strong>（否则会把未验收需求污染进 <code>main</code>）。请点击下方按钮让 AI 仅在 <code>dev</code> 侧完成三方融合并跑通沙盒单测，当前功能分支保持 100% 干净。`}
           </div>
           ${devMergeErrBox}
         </div>
@@ -4040,10 +4040,10 @@ function renderRequirementDetail(detail) {
         <pre id="v2-takeover-cli" class="code-box" style="margin:0 0 10px;">${esc(activeSub.takeover_commands)}</pre>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           ${(() => {
-            const shRun = activeSub.sync_human_running && activeSub.sync_human_running.active ? activeSub.sync_human_running : null;
-            const shLbl = shRun ? `⏳ 后台同步并跑沙盒单测中（${Number(shRun.elapsed_sec || 0)}s）...` : '🔄 同步我的最新提交并重跑沙盒测试';
-            return `<button id="btn-v2-sync-human" type="button" class="btn btn-primary btn-sm" ${shRun ? 'disabled' : ''}>${shLbl}</button>`;
-          })()}
+        const shRun = activeSub.sync_human_running && activeSub.sync_human_running.active ? activeSub.sync_human_running : null;
+        const shLbl = shRun ? `⏳ 后台同步并跑沙盒单测中（${Number(shRun.elapsed_sec || 0)}s）...` : '🔄 同步我的最新提交并重跑沙盒测试';
+        return `<button id="btn-v2-sync-human" type="button" class="btn btn-primary btn-sm" ${shRun ? 'disabled' : ''}>${shLbl}</button>`;
+      })()}
           <button id="btn-v2-handback-ai" type="button" class="btn btn-outline btn-sm">🤖 交回 AI 基于我的提交继续修</button>
         </div>
       </div>` : '';
@@ -4062,8 +4062,8 @@ function renderRequirementDetail(detail) {
         const approveTip = devMergeRunning
           ? '后台正在执行 dev 侧无污染融合，请等待本轮完成'
           : (hasDrift
-              ? '检测到人工新提交未复测，请先点击上方「同步提交并重跑沙盒测试」'
-              : (approveBlockedByConflict ? '与 dev 存在代码冲突，请点击上方红框中的「🤖 AI 在 dev 侧无污染融合」' : '初审通过并合入 dev 联调，保留源分支干净'));
+            ? '检测到人工新提交未复测，请先点击上方「同步提交并重跑沙盒测试」'
+            : (approveBlockedByConflict ? '与 dev 存在代码冲突，请点击上方红框中的「🤖 AI 在 dev 侧无污染融合」' : '初审通过并合入 dev 联调，保留源分支干净'));
         const busyActionTip = devMergeRunning ? '后台正在执行 dev 侧无污染融合，请等待本轮完成' : '';
         actionBarHtml = `
           <div class="v2-panel" style="background:#fafbff;">
@@ -4142,22 +4142,22 @@ function renderRequirementDetail(detail) {
     };
     const itersHtml = (activeSub.iterations || []).length
       ? activeSub.iterations.map(it => {
-          const parsed = parseSandboxReceipt(it.sandbox_summary || '', it.sandbox_passed);
-          const trigLabel = triggerLabelMap[it.trigger_type] || it.trigger_type || '迭代';
-          const testPill = parsed.totalTests !== null
-            ? `<span class="pill ${it.sandbox_passed ? 'pill-ok' : 'pill-err'} pill-nodot">🧪 ${parsed.passedTests}/${parsed.totalTests} 通过${parsed.durationSec ? ` (${parsed.durationSec}s)` : ''}</span>`
-            : '';
-          const sandboxPill = parsed.isNetworklessSandbox
-            ? '<span class="pill pill-info pill-nodot">🛡️ 无网容器沙盒</span>'
-            : '';
-          const shortAsset = parsed.fr001Asset ? stripNestedParens(parsed.fr001Asset) : '';
-          const assetPill = parsed.fr001Asset
-            ? `<span class="pill pill-nodot" title="${esc(parsed.fr001Asset)}">📦 ${esc(shortAsset || parsed.fr001Asset)}</span>`
-            : '';
-          const failSummaryLine = (!it.sandbox_passed && parsed.failedItems.length)
-            ? `<div class="card-sub" style="margin:4px 0 0;color:#b91c1c;">失败项：${parsed.failedItems.map(fi => `<code>${esc(fi.fileLabel)}</code> ${esc(fi.reason)}`).join('；')}</div>`
-            : '';
-          return `
+        const parsed = parseSandboxReceipt(it.sandbox_summary || '', it.sandbox_passed);
+        const trigLabel = triggerLabelMap[it.trigger_type] || it.trigger_type || '迭代';
+        const testPill = parsed.totalTests !== null
+          ? `<span class="pill ${it.sandbox_passed ? 'pill-ok' : 'pill-err'} pill-nodot">🧪 ${parsed.passedTests}/${parsed.totalTests} 通过${parsed.durationSec ? ` (${parsed.durationSec}s)` : ''}</span>`
+          : '';
+        const sandboxPill = parsed.isNetworklessSandbox
+          ? '<span class="pill pill-info pill-nodot">🛡️ 无网容器沙盒</span>'
+          : '';
+        const shortAsset = parsed.fr001Asset ? stripNestedParens(parsed.fr001Asset) : '';
+        const assetPill = parsed.fr001Asset
+          ? `<span class="pill pill-nodot" title="${esc(parsed.fr001Asset)}">📦 ${esc(shortAsset || parsed.fr001Asset)}</span>`
+          : '';
+        const failSummaryLine = (!it.sandbox_passed && parsed.failedItems.length)
+          ? `<div class="card-sub" style="margin:4px 0 0;color:#b91c1c;">失败项：${parsed.failedItems.map(fi => `<code>${esc(fi.fileLabel)}</code> ${esc(fi.reason)}`).join('；')}</div>`
+          : '';
+        return `
           <div class="v2-commit-row" style="flex-direction:column;align-items:stretch;gap:5px;padding:9px 11px;">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               <span><strong>第 ${esc(it.round_no)} 轮</strong> · <span class="pill pill-nodot">${esc(trigLabel)}</span> · ${esc(it.actor_name)}</span>
@@ -4171,7 +4171,7 @@ function renderRequirementDetail(detail) {
             ${failSummaryLine}
             ${it.sandbox_summary ? `<details class="fde-raw-details"><summary><span class="lbl-closed">▸ 查看原始沙盒终端输出 (${esc(String(it.head_sha || '').slice(0, 8))})</span><span class="lbl-open">▾ 收起原始沙盒终端输出</span></summary><pre class="code-box" style="margin-top:6px;max-height:180px;overflow:auto;font-size:11.5px;">${esc(it.sandbox_summary)}</pre></details>` : ''}
           </div>`;
-        }).join('')
+      }).join('')
       : '<div class="card-sub">暂无迭代记录</div>';
 
     const mrLinks = [
@@ -4233,12 +4233,12 @@ function renderRequirementDetail(detail) {
   const qaPassTip = canQaPass
     ? '测试环境验证通过且无遗留 Bug，生成全部仓库的 main 发布 MR'
     : (!['ready_for_test_deploy', 'testing'].includes(req.status)
-        ? '当前阶段不可执行 QA 签收'
-        : (!hasTestDeployed || req.status === 'ready_for_test_deploy'
-            ? '请先点击「🚀 部署测试环境 (dev)」完成部署验证'
-            : (needRedeployCand
-                ? `代码已更新为候选版本 C${activeCandNo}，请先重新部署测试环境后再签收`
-                : `尚有 ${unresolvedDefectsCount} 个未修复/未关闭的测试 Bug，请全部关闭后再申请合入 main`)));
+      ? '当前阶段不可执行 QA 签收'
+      : (!hasTestDeployed || req.status === 'ready_for_test_deploy'
+        ? '请先点击「🚀 部署测试环境 (dev)」完成部署验证'
+        : (needRedeployCand
+          ? `代码已更新为候选版本 C${activeCandNo}，请先重新部署测试环境后再签收`
+          : `尚有 ${unresolvedDefectsCount} 个未修复/未关闭的测试 Bug，请全部关闭后再申请合入 main`)));
   const deployJobs = Array.isArray(deployInfo.jobs) ? deployInfo.jobs : [];
   const previewUrls = [];
   for (const j of deployJobs) {
@@ -4308,12 +4308,12 @@ function renderRequirementDetail(detail) {
   const testBuildVerdictHtml = needRedeployCand
     ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#fff9eb;border:1px solid #ffe066;color:#92400e;font-size:12.5px;">⚠️ <strong>以上为历史候选版本 C${esc(deployedCandNo)} 的构建记录</strong>；代码已更新为 <strong>C${esc(activeCandNo)}</strong>，请先重新部署测试环境后再验收最新代码。</div>`
     : (allTestBuildsSuccess
-        ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#ebfbee;border:1px solid #b2f2bb;color:#2b8a3e;font-size:12.5px;">✅ <strong>本轮测试环境构建已全部成功</strong>，现在点击「打开测试环境」即可验收最新代码。</div>`
-        : (anyTestBuildFailed
-            ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#fff5f5;border:1px solid #ffc9c9;color:#c92a2a;font-size:12.5px;">🚨 <strong>部分测试环境 Jenkins 构建失败</strong>，请点击上方日志链接排查编译/部署异常后再验收。</div>`
-            : (anyTestBuildRunning && deployJobsNeedPolling(deployInfo)
-                ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#e7f5ff;border:1px solid #a5d8ff;color:#1864ab;font-size:12.5px;">🔨 <strong>Jenkins 正在构建部署测试环境</strong>，系统每 5 秒自动回查结果，请等待绿色「构建成功」后再开始测试。</div>`
-                : '')));
+      ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#ebfbee;border:1px solid #b2f2bb;color:#2b8a3e;font-size:12.5px;">✅ <strong>本轮测试环境构建已全部成功</strong>，现在点击「打开测试环境」即可验收最新代码。</div>`
+      : (anyTestBuildFailed
+        ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#fff5f5;border:1px solid #ffc9c9;color:#c92a2a;font-size:12.5px;">🚨 <strong>部分测试环境 Jenkins 构建失败</strong>，请点击上方日志链接排查编译/部署异常后再验收。</div>`
+        : (anyTestBuildRunning && deployJobsNeedPolling(deployInfo)
+          ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#e7f5ff;border:1px solid #a5d8ff;color:#1864ab;font-size:12.5px;">🔨 <strong>Jenkins 正在构建部署测试环境</strong>，系统每 5 秒自动回查结果，请等待绿色「构建成功」后再开始测试。</div>`
+          : '')));
   const deployJobsHtml = deployJobs.length
     ? `<div style="display:flex;flex-direction:column;gap:5px;margin-top:6px;">${deployJobs.map(j => renderJenkinsJobCard(j, false)).join('')}</div>${testBuildVerdictHtml}`
     : '';
@@ -4339,90 +4339,90 @@ function renderRequirementDetail(detail) {
   const sevLabelMap = { blocker: '阻塞', high: '高优', normal: '一般', low: '低优' };
   const defectsHtml = defects.length
     ? defects.map(d => {
-        const targetIds = Array.isArray(d.target_subtask_ids) ? d.target_subtask_ids.map(String) : [];
-        const targetSubs = targetIds.length
-          ? subs.filter(s => targetIds.includes(String(s.id)))
-          : [];
-        const targetLabels = targetSubs.map(s => s.project_label);
-        let stCls = 'pill-info';
-        let stTxt = d.status;
-        let stepIdx = 0; // 0: 待派发, 1: AI修复, 2: 初审合dev, 3: 部署测试, 4: QA复测, 5: 已关闭
-        let stepErr = false;
-        let jumpSub = null;
+      const targetIds = Array.isArray(d.target_subtask_ids) ? d.target_subtask_ids.map(String) : [];
+      const targetSubs = targetIds.length
+        ? subs.filter(s => targetIds.includes(String(s.id)))
+        : [];
+      const targetLabels = targetSubs.map(s => s.project_label);
+      let stCls = 'pill-info';
+      let stTxt = d.status;
+      let stepIdx = 0; // 0: 待派发, 1: AI修复, 2: 初审合dev, 3: 部署测试, 4: QA复测, 5: 已关闭
+      let stepErr = false;
+      let jumpSub = null;
 
-        if (d.status === 'closed') {
-          stCls = 'pill-ok';
-          stTxt = '🟢 已验收关闭';
-          stepIdx = 5;
-        } else if (d.status === 'resolved') {
-          stCls = 'pill-ok';
-          stTxt = '✅ 已发测试环境 · 待 QA 复测';
-          stepIdx = 4;
-        } else if (d.status === 'open') {
+      if (d.status === 'closed') {
+        stCls = 'pill-ok';
+        stTxt = '🟢 已验收关闭';
+        stepIdx = 5;
+      } else if (d.status === 'resolved') {
+        stCls = 'pill-ok';
+        stTxt = '✅ 已发测试环境 · 待 QA 复测';
+        stepIdx = 4;
+      } else if (d.status === 'open') {
+        stCls = 'pill-warn';
+        stTxt = '📦 待打包派发给 AI';
+        stepIdx = 0;
+      } else if (d.status === 'fixing') {
+        const triaging = String(d.triage_reason || '').includes('正在后台');
+        const anyWorking = targetSubs.some(s => ['ai_working', 'waiting_upstream'].includes(s.status));
+        const anyMerging = targetSubs.some(s => Boolean(s.dev_merge_running?.active));
+        const anyFailed = targetSubs.some(s => s.status === 'failed');
+        const reviewSub = targetSubs.find(s => ['owner_review', 'manual_takeover'].includes(s.status));
+        const allDevMerged = targetSubs.length > 0 && targetSubs.every(s => ['merged_to_dev', 'main_mr_open', 'merged_to_main'].includes(s.status));
+
+        if (triaging) {
+          stCls = 'pill-info';
+          stTxt = '⏳ AI 判责分派中';
+          stepIdx = 1;
+        } else if (anyWorking) {
+          stCls = 'pill-info';
+          stTxt = '🤖 AI 正在修复代码';
+          stepIdx = 1;
+        } else if (anyMerging) {
+          stCls = 'pill-info';
+          stTxt = '🔀 正在 dev 侧无污染融合';
+          stepIdx = 2;
+        } else if (anyFailed) {
+          stCls = 'pill-err';
+          stTxt = '❌ AI 修复异常 · 需介入重试';
+          stepIdx = 1;
+          stepErr = true;
+          jumpSub = targetSubs.find(s => s.status === 'failed') || targetSubs[0] || null;
+        } else if (reviewSub) {
           stCls = 'pill-warn';
-          stTxt = '📦 待打包派发给 AI';
-          stepIdx = 0;
-        } else if (d.status === 'fixing') {
-          const triaging = String(d.triage_reason || '').includes('正在后台');
-          const anyWorking = targetSubs.some(s => ['ai_working', 'waiting_upstream'].includes(s.status));
-          const anyMerging = targetSubs.some(s => Boolean(s.dev_merge_running?.active));
-          const anyFailed = targetSubs.some(s => s.status === 'failed');
-          const reviewSub = targetSubs.find(s => ['owner_review', 'manual_takeover'].includes(s.status));
-          const allDevMerged = targetSubs.length > 0 && targetSubs.every(s => ['merged_to_dev', 'main_mr_open', 'merged_to_main'].includes(s.status));
-
-          if (triaging) {
-            stCls = 'pill-info';
-            stTxt = '⏳ AI 判责分派中';
-            stepIdx = 1;
-          } else if (anyWorking) {
-            stCls = 'pill-info';
-            stTxt = '🤖 AI 正在修复代码';
-            stepIdx = 1;
-          } else if (anyMerging) {
-            stCls = 'pill-info';
-            stTxt = '🔀 正在 dev 侧无污染融合';
-            stepIdx = 2;
-          } else if (anyFailed) {
-            stCls = 'pill-err';
-            stTxt = '❌ AI 修复异常 · 需介入重试';
-            stepIdx = 1;
-            stepErr = true;
-            jumpSub = targetSubs.find(s => s.status === 'failed') || targetSubs[0] || null;
-          } else if (reviewSub) {
-            stCls = 'pill-warn';
-            stTxt = '👀 AI 已改完 · 待初审合 dev';
-            stepIdx = 2;
-            jumpSub = reviewSub;
-          } else if (allDevMerged) {
-            stCls = 'pill-info';
-            stTxt = '🚀 已合入 dev · 待部署测试环境';
-            stepIdx = 3;
-          } else {
-            stCls = 'pill-warn';
-            stTxt = '🔄 修复处理中';
-            stepIdx = 1;
-          }
+          stTxt = '👀 AI 已改完 · 待初审合 dev';
+          stepIdx = 2;
+          jumpSub = reviewSub;
+        } else if (allDevMerged) {
+          stCls = 'pill-info';
+          stTxt = '🚀 已合入 dev · 待部署测试环境';
+          stepIdx = 3;
+        } else {
+          stCls = 'pill-warn';
+          stTxt = '🔄 修复处理中';
+          stepIdx = 1;
         }
+      }
 
-        const miniSteps = [
-          { idx: 1, label: '1. AI 修复出码' },
-          { idx: 2, label: '2. 初审合 dev' },
-          { idx: 3, label: '3. 部署测试环境' },
-          { idx: 4, label: '4. QA 复测关闭' },
-        ];
-        const stepsStripHtml = d.status !== 'open' ? `
+      const miniSteps = [
+        { idx: 1, label: '1. AI 修复出码' },
+        { idx: 2, label: '2. 初审合 dev' },
+        { idx: 3, label: '3. 部署测试环境' },
+        { idx: 4, label: '4. QA 复测关闭' },
+      ];
+      const stepsStripHtml = d.status !== 'open' ? `
           <div class="fde-bug-steps">
             ${miniSteps.map((ms, i) => {
-              const cls = stepIdx > ms.idx ? 'done' : (stepIdx === ms.idx ? (stepErr ? 'err' : 'active') : '');
-              const icon = stepIdx > ms.idx ? '✓' : (stepIdx === ms.idx ? (stepErr ? '✕' : '●') : '○');
-              return `${i > 0 ? '<span class="fde-bug-arrow">→</span>' : ''}<span class="fde-bug-step ${cls}">${icon} ${ms.label}</span>`;
-            }).join('')}
+        const cls = stepIdx > ms.idx ? 'done' : (stepIdx === ms.idx ? (stepErr ? 'err' : 'active') : '');
+        const icon = stepIdx > ms.idx ? '✓' : (stepIdx === ms.idx ? (stepErr ? '✕' : '●') : '○');
+        return `${i > 0 ? '<span class="fde-bug-arrow">→</span>' : ''}<span class="fde-bug-step ${cls}">${icon} ${ms.label}</span>`;
+      }).join('')}
             ${targetLabels.length ? `<span style="margin-left:auto;color:var(--ink-muted);">归属：<strong>${esc(targetLabels.join('、'))}</strong></span>` : ''}
           </div>` : '';
 
-        const sevZh = sevLabelMap[d.severity] || d.severity || '一般';
-        const closeTip = d.status === 'fixing' ? '修复尚未重新部署到测试环境；仅在确认无需再修或已验证通过时关闭' : '确认该缺陷已解决并关闭';
-        return `<div class="v2-defect-item">
+      const sevZh = sevLabelMap[d.severity] || d.severity || '一般';
+      const closeTip = d.status === 'fixing' ? '修复尚未重新部署到测试环境；仅在确认无需再修或已验证通过时关闭' : '确认该缺陷已解决并关闭';
+      return `<div class="v2-defect-item">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               <span class="pill ${stCls} pill-nodot">${esc(stTxt)}</span>
@@ -4440,17 +4440,16 @@ function renderRequirementDetail(detail) {
           ${d.description && d.description.trim() !== d.title.trim() ? `<div class="card-sub" style="margin-top:6px;line-height:1.6;">${formatFriendlyInline(d.description)}</div>` : ''}
           ${d.triage_reason ? `<div class="card-sub" style="margin-top:5px;color:var(--lark-blue);line-height:1.6;"><strong>AI 判责归因：</strong>${formatFriendlyInline(d.triage_reason)}</div>` : ''}
         </div>`;
-      }).join('')
+    }).join('')
     : '<div class="card-sub">当前暂无测试 Bug 记录。</div>';
 
   const bugGateHint = (!canLogBugs && ['in_dev', 'ready_for_test_deploy', 'testing'].includes(req.status))
-    ? `<div class="card-sub" style="margin-bottom:10px;padding:7px 10px;border-radius:6px;background:#f8fafc;border:1px dashed #cbd5e1;">💡 ${
-        req.status === 'in_dev'
-          ? '当前处于开发/初审阶段：如发现代码问题请使用上方「驳回给 AI 自动重改」；全部仓库合入 <code>dev</code> 并部署测试环境后，此处将自动开放测试 Bug 登记与 QA 签收。'
-          : (needRedeployCand
-              ? `代码已更新为候选版本 <strong>C${esc(activeCandNo)}</strong>，请先点击右上角「🚀 重新部署测试环境 (dev)」后再继续验证与登记 Bug。`
-              : '全部仓库已合入 <code>dev</code>，请先点击右上角「🚀 部署测试环境 (dev)」，部署完成后自动开放 Bug 登记、独立验证与 QA 签收。')
-      }</div>`
+    ? `<div class="card-sub" style="margin-bottom:10px;padding:7px 10px;border-radius:6px;background:#f8fafc;border:1px dashed #cbd5e1;">💡 ${req.status === 'in_dev'
+      ? '当前处于开发/初审阶段：如发现代码问题请使用上方「驳回给 AI 自动重改」；全部仓库合入 <code>dev</code> 并部署测试环境后，此处将自动开放测试 Bug 登记与 QA 签收。'
+      : (needRedeployCand
+        ? `代码已更新为候选版本 <strong>C${esc(activeCandNo)}</strong>，请先点击右上角「🚀 重新部署测试环境 (dev)」后再继续验证与登记 Bug。`
+        : '全部仓库已合入 <code>dev</code>，请先点击右上角「🚀 部署测试环境 (dev)」，部署完成后自动开放 Bug 登记、独立验证与 QA 签收。')
+    }</div>`
     : '';
 
   const testPanelHtml = `
@@ -4549,14 +4548,14 @@ function renderRequirementDetail(detail) {
         </div>
       </div>
       ${prodDeployInfo.deployed_at
-        ? `<div style="padding:8px 10px;border:1px solid #b2f2bb;border-radius:8px;background:#fff;">
+      ? `<div style="padding:8px 10px;border:1px solid #b2f2bb;border-radius:8px;background:#fff;">
              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
                <div class="card-sub" style="margin:0;">最近正式环境发布：<strong>${esc(prodDeployInfo.deployed_by)}</strong> (${esc(prodDeployInfo.deployed_role || 'maintainer')}) · <span class="mono">${esc(fmtBjTime(prodDeployInfo.deployed_at))}</span></div>
                ${triggeredProdJobs.length ? `<button id="btn-v2-refresh-prod-status" type="button" class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:11.5px;">🔄 刷新构建状态</button>` : ''}
              </div>
              ${prodJobsHtml}
            </div>`
-        : `<div class="card-sub" style="margin:0;">${!allMergedMain ? `已有 ${mergedMainSubs.length}/${totalSubCount} 个仓库合入 <code>main</code>，待全部协同仓完成终审合入后自动解锁正式环境发布。` : `全部仓库已合入 <code>main</code>，尚未触发正式环境发布。${hasProdJob ? '可点击右上角按钮立即触发 Jenkins 部署至正式环境。' : '请先在「项目管理 → 编辑配置」中绑定生产环境 Jenkins Job。'}`}</div>`}
+      : `<div class="card-sub" style="margin:0;">${!allMergedMain ? `已有 ${mergedMainSubs.length}/${totalSubCount} 个仓库合入 <code>main</code>，待全部协同仓完成终审合入后自动解锁正式环境发布。` : `全部仓库已合入 <code>main</code>，尚未触发正式环境发布。${hasProdJob ? '可点击右上角按钮立即触发 Jenkins 部署至正式环境。' : '请先在「项目管理 → 编辑配置」中绑定生产环境 Jenkins Job。'}`}</div>`}
     </div>
   ` : '';
 
@@ -4615,8 +4614,8 @@ function renderRequirementDetail(detail) {
   const runVerifyTip = (latestVRun && latestVRun.status === 'running')
     ? '独立集成验证正在排队/执行中'
     : (!testReadyForQa
-        ? (needRedeployCand ? `代码已更新为候选版本 C${activeCandNo}，请先重新部署测试环境后再运行验证` : '请先点击上方「🚀 部署测试环境 (dev)」后再运行独立集成验证')
-        : '执行 Phase B 服务就绪探针、接口联调与 AC 覆盖率核验');
+      ? (needRedeployCand ? `代码已更新为候选版本 C${activeCandNo}，请先重新部署测试环境后再运行验证` : '请先点击上方「🚀 部署测试环境 (dev)」后再运行独立集成验证')
+      : '执行 Phase B 服务就绪探针、接口联调与 AC 覆盖率核验');
   const verifyPanelHtml = showVerifyPanel ? `
     <div class="v2-panel" style="background:#f5f9ff;border-color:#c5dcff;margin-top:12px;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
@@ -4667,9 +4666,9 @@ function renderRequirementDetail(detail) {
         </summary>
         <div style="margin-top:10px;display:flex;flex-direction:column;gap:6px;">
           ${stepTimings.map((st, idx) => {
-            const pct = Math.max(3, Math.round(((Number(st.duration_ms) || 0) / maxStepMs) * 100));
-            const color = st.status === 'failed' ? '#fa5252' : stepColorOf(st.step_key);
-            return `
+      const pct = Math.max(3, Math.round(((Number(st.duration_ms) || 0) / maxStepMs) * 100));
+      const color = st.status === 'failed' ? '#fa5252' : stepColorOf(st.step_key);
+      return `
               <div style="padding:7px 10px;border:1px solid #e5e7eb;border-radius:6px;background:#fff;font-size:12.5px;">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -4689,7 +4688,7 @@ function renderRequirementDetail(detail) {
                 </div>
                 ${st.detail ? `<div class="card-sub" style="margin:0;font-size:11.5px;">${esc(st.detail)}</div>` : ''}
               </div>`;
-          }).join('')}
+    }).join('')}
         </div>
       </details>
     `
@@ -4893,7 +4892,7 @@ function renderRequirementDetail(detail) {
           await navigator.clipboard.writeText(shareUrl);
           copied = true;
         }
-      } catch (_) {}
+      } catch (_) { }
       if (!copied) {
         try {
           const ta = document.createElement('textarea');
@@ -4903,7 +4902,7 @@ function renderRequirementDetail(detail) {
           ta.select();
           copied = document.execCommand('copy');
           document.body.removeChild(ta);
-        } catch (_) {}
+        } catch (_) { }
       }
       if (copied) {
         showToast(`已复制需求直达链接（${req.code}）`);
@@ -5749,7 +5748,7 @@ async function loadAppGroups() {
     }
     renderAppGroupsGrid();
     renderQaCreateGroupsBox();
-  } catch (_) {}
+  } catch (_) { }
 }
 
 function renderAppGroupsGrid() {
@@ -5881,7 +5880,7 @@ async function loadPersonDirectory() {
     state.personDirGitLabMembers = d.gitlab_members || [];
     state.personDirMap = Object.fromEntries(state.personDirectory.map(x => [Number(x.gitlab_user_id), x]));
     renderPersonDirectory();
-  } catch (_) {}
+  } catch (_) { }
 }
 
 function renderPersonDirectory() {

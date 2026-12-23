@@ -3903,6 +3903,13 @@ function renderRequirementDetail(detail) {
         ? '需求已结束，无需重新对账'
         : (!allSubsHaveCode ? '等待全部仓库完成本轮 AI 出码后才可执行交叉对账' : '对比前后端 Diff 与锁定接口契约'));
     const canFixBtn = !state.isQa && !isTerminalReq && allSubsHaveCode && aStatus === 'mismatch' && !audit.auto_reworked;
+    const safetyFactHtml = audit.safety_fact
+      ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:rgba(255,255,255,0.85);border:1px solid #d6e4ff;font-size:12.5px;line-height:1.55;"><strong>🛡️ 安全核心依据：</strong>${formatFriendlyInline(audit.safety_fact)}</div>`
+      : '';
+    const blastNotes = Array.isArray(audit.blast_radius_notes) ? audit.blast_radius_notes.filter(Boolean) : [];
+    const blastRadiusHtml = blastNotes.length
+      ? `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#fffdf5;border:1px solid #ffe066;font-size:12.5px;line-height:1.55;"><strong>🎯 初审重点盯防影响面：</strong><ul style="margin:4px 0 0 18px;padding:0;">${blastNotes.map(n => `<li>${formatFriendlyInline(n)}</li>`).join('')}</ul></div>`
+      : '';
     crossAuditHtml = `
       <div class="v2-panel" style="border-color:${aStatus === 'mismatch' ? '#ffa39e' : (aStatus === 'passed' ? '#b7eb8f' : '#d6e4ff')};background:${aStatus === 'mismatch' ? '#fff9f9' : (aStatus === 'passed' ? '#f6ffed' : '#f8faff')};">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
@@ -3918,6 +3925,8 @@ function renderRequirementDetail(detail) {
           </div>
         </div>
         ${audit.summary ? `<div class="card-sub" style="margin-top:6px;line-height:1.6;">${formatFriendlyInline(audit.summary)}</div>` : ''}
+        ${safetyFactHtml}
+        ${blastRadiusHtml}
         ${autoReworkNote}
         ${issueRows}
       </div>`;

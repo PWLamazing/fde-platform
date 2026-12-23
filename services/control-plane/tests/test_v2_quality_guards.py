@@ -124,6 +124,24 @@ const app = {
         self.assertIsNone(product_console._detect_image_ext(b"<svg onload=alert(1)></svg>"))
         self.assertIsNone(product_console._detect_image_ext(b"<html><body>not an image</body></html>"))
 
+    def test_builtin_pstack_discipline_skills_registered_and_assembled(self):
+        from app import engineering_assets
+        by_id = {s["id"]: s for s in engineering_assets.BUILTIN_SKILLS}
+        self.assertIn("root-cause-minimal-diff", by_id)
+        self.assertIn("查根因禁贴创可贴", by_id["root-cause-minimal-diff"]["instructions"])
+        self.assertIn("测行为不测实现", by_id["testing-reliability"]["instructions"])
+        ctx = engineering_assets.assemble_project_context(
+            project_cfg={},
+            project_label="Demo",
+            project_path="demo/app",
+            repo_files={},
+            requirement_text="修复登录校验报错 bug 并补充回归测试",
+            skill_library=engineering_assets.BUILTIN_SKILLS,
+        )
+        active_ids = {s["id"] for s in ctx["active_skills"]}
+        self.assertIn("root-cause-minimal-diff", active_ids)
+        self.assertIn("testing-reliability", active_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

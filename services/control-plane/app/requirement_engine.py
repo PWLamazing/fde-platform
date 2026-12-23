@@ -2379,7 +2379,12 @@ def run_subtask_ai_round(
                     "   - **新建文件**（例如新建 `tests/test_auto_*.py`）或局部替换遇到复杂重构/兜底时，放入 `files` 列表输出完整内容。\n"
                     "   - 严格返回合法 JSON（注意转义双引号与换行），顶层仅允许 `summary`、`edits`、`files` 三个字段（`edits` 和 `files` 至少提供一个）：\n"
                     '{"summary": "一句话改动说明", "edits": [{"path": "已有文件相对路径", "target": "原文唯一片段", "replacement": "替换后片段"}], "files": [{"path": "新建文件路径", "content": "完整UTF-8内容"}]}\n'
-                    "6. **【FR-001 规范约束与公共方法复用】**：必须严格遵守 `project_engineering_rules`、`project_business_rules` 与 `active_skills` 中的每一条规范；写代码前须先检索 `reusable_methods_catalog`，已有可复用函数/工具必须直接调用或平滑扩展，严禁在同仓重复造轮子！"
+                    "6. **【FR-001 规范约束与公共方法复用】**：必须严格遵守 `project_engineering_rules`、`project_business_rules` 与 `active_skills` 中的每一条规范；写代码前须先检索 `reusable_methods_catalog`，已有可复用函数/工具必须直接调用或平滑扩展，严禁在同仓重复造轮子！\n"
+                    "7. **【根因修复、最小 Diff 与质疑前提纪律】**：\n"
+                    "   - 必须从源头修复问题并用最小必要改动完成，严禁靠吞异常/无脑判空掩盖非法状态，严禁顺手修改与本需求无关的代码。\n"
+                    "   - 单测必须断言外部可观测行为（改坏业务必挂、整理内部仍过）；若 `trigger_type` 为 `defect_fix`（QA Bug 修复），必须优先在 `tests/test_auto_*.py` 补全能复现该 Bug 场景的回归用例再修复根因。\n"
+                    "   - 若 `premise_check_instruction` 存在（连续重试或第 2+ 轮仍卡在同一报错），**禁止沿用旧思路小修小补**，必须先推翻并重新核对隐含前提（如字段结构、调用时机、前后端状态流转）后再出根本修复。\n"
+                    "   - `summary` 须简明直白、去掉客套废话，直接写清改了什么以及根因是什么。"
                 )
                 usr_payload: dict[str, Any] = {
                     "requirement_code": row["req_code"],
@@ -2428,6 +2433,17 @@ def run_subtask_ai_round(
                             "上一轮你的修改已经应用到当前 `files` 中！请不要重写整份已经正确的代码，"
                             "只需用少量精准 `edits` 补丁修复上面单测报错的具体位置即可。"
                         )
+                    if attempt >= 1 or round_no >= 2:
+                        usr_payload["premise_check_instruction"] = (
+                            "【质疑前提门禁】本任务已经历前序失败仍未通过同一校验，禁止再顺着同一假设打小补丁！"
+                            "请先反思前一次修改默认相信的前提哪里错了（如真实数据结构、状态更新顺序、事件绑定位置或边界条件），"
+                            "找准真正的根因后再给出一版干净的最小改动。"
+                        )
+                elif trigger_type == "defect_fix":
+                    usr_payload["defect_fix_discipline"] = (
+                        "本次为 QA 测试缺陷修复：请先定位产生缺陷的最源头代码（禁止用兜底吞错掩盖），"
+                        "同时在 `tests/test_auto_*.py` 中补充能复现该缺陷并验证修复后正确行为的回归测试。"
+                    )
                 _req_id_for_cancel = str(row["requirement_id"])
                 _cancel_fn = lambda: _is_cancelled(_req_id_for_cancel, subtask_id)
                 if _is_cancelled(_req_id_for_cancel, subtask_id, check_db=True):
@@ -4093,7 +4109,7 @@ def ai_resolve_dev_conflict_cleanly(
                 "3. **严禁来回翻转业务代码（禁止乒乓循环）**：\n"
                 "   - 若报错是因为 `dev` 上的并行需求已经把某段模板/实现重构为等价的新写法（例如将内联模板 `共 {{ table.row_count }} 行 · {{ table.column_count }} 列` 重构为计算属性 `{{ tableStatsText }}`），而基于旧 `main` 编写的源码正则测试仍在死匹配旧写法：\n"
                 "   - **必须保留 `dev` 上已重构的新写法**（绝不可回退 `index.html`/`app.js` 导致另一并行需求的测试挂掉！），而是仅在 `dev` 侧将报错的旧正则测试改为**同时兼容新旧两种等价写法**（例如使用正则分支 `(?:旧模板写法|新计算属性写法)` 并可附带验证新计算属性实现正确）；\n"
-                "   - 若 `previous_repair_attempts` 显示上一轮改动业务代码导致其他原本通过的测试报错，绝对禁止重复反向回退，必须改为让测试兼容双方等价实现。\n"
+                "   - 若 `previous_repair_attempts` 显示上一轮改动业务代码导致其他原本通过的测试报错，绝对禁止重复反向回退，必须改为让测试兼容双方等价实现；若已经连续失败，**严禁继续沿用上一轮假设打小补丁**，必须重新核对合并后代码的真实结构（如重复定义、初始化顺序、共享状态覆盖）从根源修干净。\n"
                 "4. 若报错来自测试文件因并行需求（例如新增表单输入项、函数签名新增可选参数）导致的旧假设冲突：\n"
                 "   - 允许在 `dev` 侧调整该测试的定位方式或兼容断言（如按 `name=\"name\"` 精准定位 `<input>` 而非取最后一个 `<input>`、兼容多参数签名）；\n"
                 "   - **严禁删除测试用例、严禁新增 skip/skipTest、严禁减少断言总数或放宽核心业务校验**（系统会运行 AST 硬门禁自动拦截）。\n"
@@ -4935,7 +4951,10 @@ def _triage_bug_subtasks(req: dict[str, Any], subs: list[dict[str, Any]], bug_ti
     try:
         sys_prompt = (
             "你是资深全栈测试与研发归因专家。根据测试 Bug 描述、前后端接口契约以及各仓库信息，判断应由哪个（或哪些）仓库修复该 Bug。\n"
-            '严格输出 JSON：{"subtask_ids": ["uuid1"], "reason": "简明归因说明"}'
+            "纪律要求：\n"
+            "1. 只依据接口契约与各仓库实际职责链条归因，不因页面报错就盲目甩锅前端，也不因无把握就默认全选。\n"
+            "2. 归因文案必须直白紧凑（去掉 AI 客套废话，2~3 句说清），明确区分「确认事实（现象/契约/代码职责）」与「推测原因（若尚未证实须标注“推测”）」。\n"
+            '严格输出 JSON：{"subtask_ids": ["uuid1"], "reason": "【确认事实】...；【推测归因】..."}'
         )
         usr_prompt = json.dumps(
             {
@@ -7094,10 +7113,15 @@ def run_cross_repo_audit(
             "严重级别定义：\n"
             "- blocker：会导致联调失败、接口报错、边界校验矛盾（例如前端允许的值后端拒绝或反之）、字段名/类型不匹配；\n"
             "- warning：不影响主流程联调，但存在注释/默认值/轻微口径差异，建议提醒负责人确认。\n\n"
+            "额外审查要求（帮助研发 10 秒判断风险，去掉 AI 客套废话）：\n"
+            "- `safety_fact`：用 1 句大白话说清“本次多仓改动之所以大概率安全的 1 个核心依据”（例如未改动既有路由/鉴权/老字段，且新增逻辑隔离在独立接口中）；若存在阻塞不一致则说明核心缺口。\n"
+            "- `blast_radius_notes`：列出最多 3 条“最容易波及、建议研发初审重点盯一眼的跨边界影响面”（例如既有页面按钮联动、老数据缺省值兼容、异步竞态/重复提交）；没有则输出空数组 `[]`。\n\n"
             "严格输出 JSON 对象，格式如下：\n"
             "{\n"
             '  "status": "passed" | "warning" | "mismatch",\n'
-            '  "summary": "一句简明对账结论",\n'
+            '  "summary": "一句简明直白的对账结论（去套话）",\n'
+            '  "safety_fact": "本次改动之所以安全的核心依据（或核心阻塞缺口）",\n'
+            '  "blast_radius_notes": ["研发初审建议重点核对的跨边界影响点（最多3条）"],\n'
             '  "issues": [\n'
             '    {\n'
             '      "severity": "blocker" | "warning",\n'
@@ -7159,6 +7183,9 @@ def run_cross_repo_audit(
                 "前后端接口契约与代码 Diff 完全一致" if final_status == "passed"
                 else f"检测到 {sum(1 for i in issues if i['severity']=='blocker')} 处严重不一致、{sum(1 for i in issues if i['severity']=='warning')} 处口径提醒"
             ))[:400]
+            safety_fact = str(llm_res.get("safety_fact") or "").strip()[:320]
+            raw_blast = llm_res.get("blast_radius_notes") if isinstance(llm_res.get("blast_radius_notes"), list) else []
+            blast_radius_notes = [str(x).strip()[:240] for x in raw_blast if str(x or "").strip()][:3]
             _record_step_timing(
                 req_id,
                 step_key="cross_repo_audit",
@@ -7244,6 +7271,8 @@ def run_cross_repo_audit(
             "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "checked_shas": current_shas,
             "summary": summary,
+            "safety_fact": safety_fact,
+            "blast_radius_notes": blast_radius_notes,
             "issues": issues,
             "auto_reworked": auto_reworked,
             "reworked_repos": reworked_sub_labels,

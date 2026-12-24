@@ -1160,6 +1160,10 @@ class SystemSettingsModel(BaseModel):
     model_reasoning_effort: str = Field(default="", max_length=40)
     model_api_style: str = Field(default="auto", max_length=32)
     model_api_key: str = Field(default="", max_length=240)
+    fast_model_base_url: str = Field(default="", max_length=240)
+    fast_model_name: str = Field(default="", max_length=120)
+    fast_model_reasoning_effort: str = Field(default="low", max_length=40)
+    fast_model_api_key: str = Field(default="", max_length=240)
     ai_semantic_routing_enabled: bool = True
     require_contract_approval: bool = False
     auto_rework_on_cross_repo_mismatch: bool = False
@@ -1180,7 +1184,7 @@ class SystemSettingsModel(BaseModel):
 
 SECRET_SETTINGS = (
     "gitlab_read_token", "gitlab_oauth_client_secret", "jenkins_api_token",
-    "feishu_app_secret", "model_api_key",
+    "feishu_app_secret", "model_api_key", "fast_model_api_key",
 )
 
 
@@ -3683,3 +3687,12 @@ def v2_durable_queue_status():
     """Expose PostgreSQL durable v2 worker queue metrics & recent jobs (FR-002)."""
     from . import v2_queue
     return v2_queue.queue_stats()
+
+
+@router.get("/llm-usage")
+def product_llm_usage(
+    days: int = Query(default=7, ge=1, le=90),
+    requirement_id: str | None = Query(default=None),
+):
+    """Return aggregated LLM token consumption, cache hit rate, model tier split, and recent calls."""
+    return requirement_engine.get_llm_usage_summary(days=days, requirement_id=requirement_id)

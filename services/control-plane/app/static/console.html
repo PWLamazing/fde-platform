@@ -7,8 +7,8 @@
   <title>Feishu-Driven Engineering · 全网页化产品总控台</title>
   <link rel="icon" type="image/svg+xml"
     href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%233370ff'/%3E%3Cpath d='M6 10.5L16 5l10 5.5v11L16 27 6 21.5v-11z' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linejoin='round'/%3E%3Cpath d='M12 16l3 3 5.5-5.5' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/console.css?v=20261224a">
-  <script src="/static/console.js?v=20261224a" defer></script>
+  <link rel="stylesheet" href="/static/console.css?v=20261224b">
+  <script src="/static/console.js?v=20261224b" defer></script>
 </head>
 
 <body>
@@ -1030,6 +1030,35 @@
                   <label class="field-label">模型 API Key
                     <input type="password" name="model_api_key" autocomplete="off" placeholder="sk-...（保持 **** 不修改）">
                   </label>
+                  <div style="margin-top:12px;padding:12px;border-radius:10px;background:var(--bg-subtle);border:1px dashed var(--border-card);">
+                    <div style="font-weight:600;font-size:13px;margin-bottom:4px;">⚡ 轻量辅助模型分流（可选，省 Token 与降延迟）</div>
+                    <p class="card-sub" style="margin:0 0 10px 0;">
+                      专门用于<strong>飞书群只读问答、语义路由、大仓侦察选文件（Scout）、QA 缺陷归因</strong>；写代码、拆需求、解冲突与审计始终使用上方主模型。留空则全部沿用主模型；仅填模型名将自动复用主接口地址与 Key，出错自动回退主模型。
+                    </p>
+                    <div class="form-row-2">
+                      <label class="field-label">轻量模型名称（留空=不启用分流）
+                        <input type="text" name="fast_model_name"
+                          placeholder="例如 deepseek-flash / deepseek-chat / gpt-4o-mini / gemini-2.5-flash">
+                      </label>
+                      <label class="field-label">轻量模型推理强度
+                        <select name="fast_model_reasoning_effort">
+                          <option value="none">none（关闭思考，极速）</option>
+                          <option value="low" selected>low（轻量，推荐）</option>
+                          <option value="">跟随接口默认</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div class="form-row-2" style="margin-top:8px;">
+                      <label class="field-label">轻量模型 Base URL（可选，留空复用主地址）
+                        <input type="url" name="fast_model_base_url"
+                          placeholder="留空自动复用上方主模型 Base URL">
+                      </label>
+                      <label class="field-label">轻量模型 API Key（可选，留空复用主 Key）
+                        <input type="password" name="fast_model_api_key" autocomplete="off"
+                          placeholder="留空复用主 Key（保持 **** 不修改）">
+                      </label>
+                    </div>
+                  </div>
                   <div class="toggle-row" style="margin-top:8px;">
                     <div class="toggle-info">
                       <strong>启用 AI 语义模块路由（飞书大白话提单自动找负责人）</strong>
@@ -1145,6 +1174,29 @@
             </div>
 
             <div class="stack-form">
+              <div class="card" id="llm-usage-card">
+                <div class="card-header">
+                  <div>
+                    <h3>📊 AI 模型分流与 Token 消耗统计</h3>
+                    <p id="llm-usage-sub" class="card-sub">实时追踪规划、选文件、编码、融合、审计与群问答各阶段的 Token 与缓存命中率</p>
+                  </div>
+                  <div style="display:flex;gap:6px;align-items:center;">
+                    <select id="llm-usage-days" class="btn btn-outline btn-sm" style="padding:4px 8px;">
+                      <option value="1">近 24 小时</option>
+                      <option value="7" selected>近 7 天</option>
+                      <option value="30">近 30 天</option>
+                    </select>
+                    <button id="btn-reload-llm-usage" class="btn btn-outline btn-sm" type="button">刷新</button>
+                  </div>
+                </div>
+                <div id="llm-usage-kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-bottom:12px;"></div>
+                <div id="llm-usage-stages" style="margin-bottom:12px;"></div>
+                <details id="llm-usage-recent-drawer" class="dev-drawer">
+                  <summary>查看最近调用明细（含输入/输出/缓存命中与耗时）</summary>
+                  <div id="llm-usage-recent" style="margin-top:8px;overflow-x:auto;"></div>
+                </details>
+              </div>
+
               <div class="card">
                 <div class="card-header">
                   <div>

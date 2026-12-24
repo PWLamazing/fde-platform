@@ -35,7 +35,7 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
-from . import engineering_assets, product_runtime, static_contract_checker, v2_queue
+from . import engineering_assets, product_runtime, repo_context, static_contract_checker, v2_queue
 from .module_router import resolve_mr_assignment
 from .resident_policy import EditMatchError, materialize_candidate_files, validate_candidate
 
@@ -162,7 +162,7 @@ def _load_step_timings(conn, req_id: str) -> tuple[list[dict[str, Any]], dict[st
     ).fetchall()
     items: list[dict[str, Any]] = []
     totals = {"total_recorded_ms": 0, "ai_ms": 0, "sandbox_ms": 0, "git_ms": 0, "deploy_ms": 0, "step_count": 0}
-    ai_keys = {"feishu_classify", "plan_contract", "subtask_llm_gen", "cross_repo_audit", "dev_clean_merge"}
+    ai_keys = {"feishu_classify", "plan_contract", "subtask_context_scout", "subtask_llm_gen", "cross_repo_audit", "dev_clean_merge"}
     sandbox_keys = {"subtask_sandbox_test"}
     git_keys = {"subtask_git_fetch", "subtask_git_commit"}
     deploy_keys = {"deploy_test", "deploy_prod", "verify_candidate"}
@@ -517,6 +517,260 @@ def _strip_json_response(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
+def _record_llm_usage(
+    *,
+    stage: str,
+    model_tier: str,
+    model_name: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cache_hit_tokens: int,
+    duration_ms: int,
+    success: bool = True,
+    estimated: bool = False,
+    error_brief: str = "",
+    usage_ctx: dict[str, Any] | None = None,
+) -> None:
+    """Best-effort append-only LLM token & latency telemetry stored in audit_logs (zero schema migration)."""
+    try:
+        ctx = usage_ctx or {}
+        p_tok = max(0, int(prompt_tokens or 0))
+        c_tok = max(0, int(completion_tokens or 0))
+        ch_tok = max(0, min(p_tok, int(cache_hit_tokens or 0)))
+        payload: dict[str, Any] = {
+            "stage": str(stage or "general")[:48],
+            "model_tier": "fast" if str(model_tier) == "fast" else "primary",
+            "model_name": str(model_name or "")[:120],
+            "requirement_id": str(ctx.get("requirement_id") or "")[:64],
+            "requirement_code": str(ctx.get("requirement_code") or "")[:64],
+            "subtask_id": str(ctx.get("subtask_id") or "")[:64],
+            "project_id": int(ctx["project_id"]) if ctx.get("project_id") else None,
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "cache_hit_tokens": ch_tok,
+            "total_tokens": p_tok + c_tok,
+            "estimated": bool(estimated),
+            "duration_ms": max(0, int(duration_ms or 0)),
+            "success": bool(success),
+            "error_brief": str(error_brief or "")[:200],
+        }
+        pid = int(ctx["project_id"]) if ctx.get("project_id") else 1
+        with _db("control") as conn:
+            conn.execute(
+                "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) VALUES(0,'fde-llm-meter',%s,'v2.llm_usage',%s,%s)",
+                (pid, "ok" if success else "error", Jsonb(payload)),
+            )
+    except Exception:
+        pass
+
+
+_LLM_STAGE_LABELS: dict[str, str] = {
+    "plan_contract": "需求拆解与契约规划",
+    "code_scout": "大仓侦察选文件 (Scout)",
+    "code_gen": "AI 编码与自愈修复",
+    "dev_merge": "dev 侧三方无污染融合",
+    "dev_merge_fix": "dev 融合测试兼容修复",
+    "cross_repo_audit": "跨仓契约安全审计",
+    "defect_triage": "QA 缺陷归因分派",
+    "feishu_route": "飞书语义路由选仓",
+    "feishu_qa": "飞书群只读研发问答",
+    "general": "其他 AI 调用",
+}
+
+
+def get_llm_usage_summary(*, days: int = 7, requirement_id: str | None = None) -> dict[str, Any]:
+    """Aggregate LLM token usage, cache hit rate, model tier split, and recent calls."""
+    safe_days = max(1, min(90, int(days or 7)))
+    with _db("console") as conn:
+        if requirement_id:
+            rows = conn.execute(
+                """
+                SELECT id, created_at, result, data
+                FROM audit_logs
+                WHERE action = 'v2.llm_usage' AND data->>'requirement_id' = %s
+                ORDER BY id DESC
+                LIMIT 300
+                """,
+                (str(requirement_id),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, created_at, result, data
+                FROM audit_logs
+                WHERE action = 'v2.llm_usage' AND created_at >= now() - (%s || ' days')::interval
+                ORDER BY id DESC
+                LIMIT 1000
+                """,
+                (str(safe_days),),
+            ).fetchall()
+
+    totals = {
+        "calls": 0,
+        "success_calls": 0,
+        "fast_tier_calls": 0,
+        "primary_tier_calls": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cache_hit_tokens": 0,
+        "total_tokens": 0,
+        "total_duration_ms": 0,
+        "cache_hit_rate": 0.0,
+    }
+    by_stage: dict[str, dict[str, Any]] = {}
+    by_model: dict[str, dict[str, Any]] = {}
+    recent: list[dict[str, Any]] = []
+
+    for r in rows:
+        d = r.get("data") if isinstance(r.get("data"), dict) else {}
+        p_tok = max(0, int(d.get("prompt_tokens") or 0))
+        c_tok = max(0, int(d.get("completion_tokens") or 0))
+        ch_tok = max(0, min(p_tok, int(d.get("cache_hit_tokens") or 0)))
+        tot_tok = max(p_tok + c_tok, int(d.get("total_tokens") or 0))
+        dur = max(0, int(d.get("duration_ms") or 0))
+        ok = bool(d.get("success", r.get("result") == "ok"))
+        tier = "fast" if d.get("model_tier") == "fast" else "primary"
+        stage = str(d.get("stage") or "general")
+        mname = str(d.get("model_name") or "unknown")
+
+        totals["calls"] += 1
+        if ok:
+            totals["success_calls"] += 1
+        if tier == "fast":
+            totals["fast_tier_calls"] += 1
+        else:
+            totals["primary_tier_calls"] += 1
+        totals["prompt_tokens"] += p_tok
+        totals["completion_tokens"] += c_tok
+        totals["cache_hit_tokens"] += ch_tok
+        totals["total_tokens"] += tot_tok
+        totals["total_duration_ms"] += dur
+
+        st_agg = by_stage.setdefault(
+            stage,
+            {
+                "stage": stage,
+                "label": _LLM_STAGE_LABELS.get(stage, stage),
+                "calls": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cache_hit_tokens": 0,
+                "total_tokens": 0,
+                "duration_ms": 0,
+            },
+        )
+        st_agg["calls"] += 1
+        st_agg["prompt_tokens"] += p_tok
+        st_agg["completion_tokens"] += c_tok
+        st_agg["cache_hit_tokens"] += ch_tok
+        st_agg["total_tokens"] += tot_tok
+        st_agg["duration_ms"] += dur
+
+        m_key = f"{tier}:{mname}"
+        m_agg = by_model.setdefault(
+            m_key,
+            {
+                "model_name": mname,
+                "model_tier": tier,
+                "calls": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cache_hit_tokens": 0,
+                "total_tokens": 0,
+                "duration_ms": 0,
+            },
+        )
+        m_agg["calls"] += 1
+        m_agg["prompt_tokens"] += p_tok
+        m_agg["completion_tokens"] += c_tok
+        m_agg["cache_hit_tokens"] += ch_tok
+        m_agg["total_tokens"] += tot_tok
+        m_agg["duration_ms"] += dur
+
+        if len(recent) < 30:
+            recent.append({
+                "id": int(r["id"]),
+                "created_at": str(r.get("created_at") or ""),
+                "stage": stage,
+                "stage_label": _LLM_STAGE_LABELS.get(stage, stage),
+                "model_tier": tier,
+                "model_name": mname,
+                "requirement_id": str(d.get("requirement_id") or ""),
+                "requirement_code": str(d.get("requirement_code") or ""),
+                "prompt_tokens": p_tok,
+                "completion_tokens": c_tok,
+                "cache_hit_tokens": ch_tok,
+                "total_tokens": tot_tok,
+                "estimated": bool(d.get("estimated")),
+                "duration_ms": dur,
+                "success": ok,
+                "error_brief": str(d.get("error_brief") or ""),
+            })
+
+    if totals["prompt_tokens"] > 0:
+        totals["cache_hit_rate"] = round(totals["cache_hit_tokens"] * 100.0 / totals["prompt_tokens"], 1)
+
+    settings = _load_settings()
+    fast_configured = bool(str(settings.get("fast_model_name") or "").strip())
+    return {
+        "days": safe_days,
+        "requirement_id": requirement_id or "",
+        "active_primary_model": str(settings.get("model_name") or ""),
+        "active_fast_model": str(settings.get("fast_model_name") or "") if fast_configured else "",
+        "fast_tier_enabled": fast_configured,
+        "totals": totals,
+        "by_stage": sorted(by_stage.values(), key=lambda x: -x["total_tokens"]),
+        "by_model": sorted(by_model.values(), key=lambda x: -x["total_tokens"]),
+        "recent": recent,
+    }
+
+
+def _resolve_llm_target(
+    settings: dict[str, Any],
+    *,
+    model_tier: str = "primary",
+    reasoning_effort: str | None = None,
+) -> tuple[str, str, str, str, str]:
+    """Resolve (base_url, model_name, api_key, effort, actual_tier) with safe fallback to primary model."""
+    p_base = str(settings.get("model_base_url") or "").strip().rstrip("/")
+    p_model = str(settings.get("model_name") or "").strip()
+    p_key = str(settings.get("model_api_key") or "").strip()
+    p_eff = str(settings.get("model_reasoning_effort") or "").strip().lower()
+
+    f_model = str(settings.get("fast_model_name") or "").strip()
+    if str(model_tier) == "fast" and f_model:
+        f_base = str(settings.get("fast_model_base_url") or "").strip().rstrip("/") or p_base
+        f_key = str(settings.get("fast_model_api_key") or "").strip() or p_key
+        f_eff = str(
+            reasoning_effort if reasoning_effort is not None
+            else (settings.get("fast_model_reasoning_effort") or "low")
+        ).strip().lower()
+        return f_base, f_model, f_key, f_eff, "fast"
+
+    eff = str(reasoning_effort if reasoning_effort is not None else p_eff).strip().lower()
+    return p_base, p_model, p_key, eff, "primary"
+
+
+def _extract_usage_tokens(usage_obj: dict[str, Any] | None) -> tuple[int, int, int] | None:
+    """Extract (prompt_tokens, completion_tokens, cache_hit_tokens) from OpenAI/DeepSeek usage payloads."""
+    if not isinstance(usage_obj, dict):
+        return None
+    p = usage_obj.get("prompt_tokens")
+    c = usage_obj.get("completion_tokens")
+    if p is None and c is None:
+        return None
+    prompt_t = max(0, int(p or 0))
+    comp_t = max(0, int(c or 0))
+    cache_t = 0
+    if usage_obj.get("prompt_cache_hit_tokens") is not None:
+        cache_t = max(0, int(usage_obj.get("prompt_cache_hit_tokens") or 0))
+    elif isinstance(usage_obj.get("prompt_tokens_details"), dict):
+        cache_t = max(0, int((usage_obj["prompt_tokens_details"]).get("cached_tokens") or 0))
+    elif usage_obj.get("cached_tokens") is not None:
+        cache_t = max(0, int(usage_obj.get("cached_tokens") or 0))
+    return prompt_t, comp_t, min(prompt_t, cache_t)
+
+
 def _call_llm_json(
     system_prompt: str,
     user_prompt: str,
@@ -526,10 +780,17 @@ def _call_llm_json(
     max_stream_bytes: int = 524288,
     reasoning_effort: str | None = None,
     cancel_check: Any = None,
+    model_tier: str = "primary",
+    stage: str = "general",
+    usage_ctx: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Call OpenAI-compatible LLM with SSE streaming, 120s per-chunk guard, and 1 auto-retry on transient infra blips."""
+    """Call OpenAI-compatible LLM with dual-model routing, fast->primary fallback, and token telemetry."""
     attempts = 2 if float(timeout) >= 30.0 else 1
     last_exc: Exception | None = None
+    settings = _load_settings()
+    has_distinct_fast = (str(model_tier) == "fast") and bool(str(settings.get("fast_model_name") or "").strip())
+    cur_tier = "fast" if has_distinct_fast else "primary"
+
     for idx in range(attempts):
         if cancel_check and cancel_check():
             raise CancelledExecutionError("任务已被用户取消或暂停")
@@ -542,11 +803,31 @@ def _call_llm_json(
                 max_stream_bytes=max_stream_bytes,
                 reasoning_effort=reasoning_effort,
                 cancel_check=cancel_check,
+                model_tier=cur_tier,
+                stage=stage,
+                usage_ctx=usage_ctx,
             )
         except CancelledExecutionError:
             raise
         except Exception as exc:
             last_exc = exc
+            # If the optional fast model fails for any reason, transparently fall back to the primary model once!
+            if cur_tier == "fast":
+                cur_tier = "primary"
+                if idx + 1 >= attempts:
+                    return _call_llm_json_once(
+                        system_prompt,
+                        user_prompt,
+                        timeout=timeout,
+                        stream=stream,
+                        max_stream_bytes=max_stream_bytes,
+                        reasoning_effort=reasoning_effort,
+                        cancel_check=cancel_check,
+                        model_tier="primary",
+                        stage=stage,
+                        usage_ctx=usage_ctx,
+                    )
+                continue
             # Never blindly re-run another 270s after a full wall-clock timeout! Only retry fast transient network/5xx/429 errors.
             is_wall_timeout = isinstance(exc, TimeoutError) or "超过总时限" in str(exc)
             if idx + 1 < attempts and not is_wall_timeout and _classify_failure_kind(exc) == "infra":
@@ -566,15 +847,17 @@ def _call_llm_json_once(
     max_stream_bytes: int = 524288,
     reasoning_effort: str | None = None,
     cancel_check: Any = None,
+    model_tier: str = "primary",
+    stage: str = "general",
+    usage_ctx: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     settings = _load_settings()
-    base_url = str(settings.get("model_base_url") or "").strip().rstrip("/")
-    model_name = str(settings.get("model_name") or "").strip()
-    api_key = str(settings.get("model_api_key") or "").strip()
+    base_url, model_name, api_key, effort, actual_tier = _resolve_llm_target(
+        settings, model_tier=model_tier, reasoning_effort=reasoning_effort
+    )
     if not base_url or not model_name:
         raise RuntimeError("系统尚未配置 AI 大模型接口或模型名称")
     url = base_url + "/chat/completions"
-    effort = str(reasoning_effort if reasoning_effort is not None else (settings.get("model_reasoning_effort") or "")).strip().lower()
     body: dict[str, Any] = {
         "model": model_name,
         "temperature": 0.1,
@@ -590,6 +873,7 @@ def _call_llm_json_once(
         body["reasoning_effort"] = effort
     if stream:
         body["stream"] = True
+        body["stream_options"] = {"include_usage": True}
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream, application/json" if stream else "application/json",
@@ -599,94 +883,138 @@ def _call_llm_json_once(
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     # Four guards: TTFT/chunk socket timeout (up to 120s for slow reasoning models), content/reasoning 512KB caps, wall-clock cap
     per_read_timeout = min(120.0, max(15.0, float(timeout))) if stream else float(timeout)
-    deadline = time.monotonic() + float(timeout)
-    req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+    t0 = time.monotonic()
+    deadline = t0 + float(timeout)
+    observed_usage: tuple[int, int, int] | None = None
+    content_chars = 0
+    reasoning_chars = 0
+    call_ok = False
+    err_brief = ""
     try:
-        resp_cm = opener.open(req, timeout=per_read_timeout)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 400 and ("reasoning_effort" in body or "thinking" in body):
-            body.pop("reasoning_effort", None)
-            body.pop("thinking", None)
-            req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+        req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+        try:
             resp_cm = opener.open(req, timeout=per_read_timeout)
-        else:
-            raise
-    with resp_cm as resp:
-        ctype = (resp.headers.get("Content-Type") or "").lower()
-        if not stream or "application/json" in ctype:
-            raw_body = resp.read().decode("utf-8", errors="replace")
-            data = json.loads(raw_body)
-            choices = data.get("choices") or []
-            if not choices or not isinstance(choices[0], dict):
-                raise RuntimeError("AI 模型返回为空")
-            content = (choices[0].get("message") or {}).get("content") or ""
-            return _strip_json_response(content)
-
-        # Consume OpenAI-compatible SSE stream with bounded content/reasoning size & wall-clock deadline
-        parts: list[str] = []
-        raw_fallback: list[str] = []
-        total_wire_bytes = 0
-        content_chars = 0
-        reasoning_chars = 0
-        max_wire_bytes = 32 * 1024 * 1024  # 32MB wire cap (SSE framing adds ~240B/token and is discarded line-by-line)
-        max_reasoning_chars = 524288
-        while True:
-            if cancel_check and cancel_check():
-                raise CancelledExecutionError("任务已被用户取消或暂停")
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"AI 模型流式生成超过总时限 ({int(timeout)}s)")
-            raw_line = resp.readline(262144)
-            if not raw_line:
-                break
-            total_wire_bytes += len(raw_line)
-            if total_wire_bytes > max_wire_bytes:
-                raise RuntimeError("AI 流式传输超过 32MB 底层安全上限，已中止")
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line:
-                continue
-            if line.startswith("data:"):
-                payload_str = line[5:].strip()
-                if payload_str == "[DONE]":
-                    break
-                try:
-                    evt = json.loads(payload_str)
-                except ValueError:
-                    continue
-                choices = evt.get("choices") or []
-                if choices and isinstance(choices[0], dict):
-                    delta = choices[0].get("delta") or {}
-                    rchunk = delta.get("reasoning_content") or delta.get("reasoning")
-                    if isinstance(rchunk, str) and rchunk:
-                        reasoning_chars += len(rchunk)
-                        if reasoning_chars > max_reasoning_chars:
-                            raise RuntimeError("AI 思考过程超过 512KB 安全上限，已中止")
-                    chunk = delta.get("content")
-                    if isinstance(chunk, str) and chunk:
-                        parts.append(chunk)
-                        content_chars += len(chunk)
-                        if content_chars > max_stream_bytes:
-                            raise RuntimeError("AI 输出正文超过 512KB 安全上限，已中止")
-                    elif isinstance(choices[0].get("message"), dict):
-                        msg_c = choices[0]["message"].get("content")
-                        if isinstance(msg_c, str) and msg_c:
-                            parts.append(msg_c)
-                            content_chars += len(msg_c)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400 and ("stream_options" in body or "reasoning_effort" in body or "thinking" in body):
+                body.pop("stream_options", None)
+                body.pop("reasoning_effort", None)
+                body.pop("thinking", None)
+                req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+                resp_cm = opener.open(req, timeout=per_read_timeout)
             else:
-                raw_fallback.append(line)
-
-        content = "".join(parts).strip()
-        if not content and raw_fallback:
-            joined = "\n".join(raw_fallback)
-            try:
-                data = json.loads(joined)
+                raise
+        with resp_cm as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if not stream or "application/json" in ctype:
+                raw_body = resp.read().decode("utf-8", errors="replace")
+                data = json.loads(raw_body)
+                observed_usage = _extract_usage_tokens(data.get("usage"))
                 choices = data.get("choices") or []
-                if choices and isinstance(choices[0], dict):
-                    content = (choices[0].get("message") or {}).get("content") or ""
-            except ValueError:
-                content = joined
-        if not content:
-            raise RuntimeError("AI 模型流式返回内容为空")
-        return _strip_json_response(content)
+                if not choices or not isinstance(choices[0], dict):
+                    raise RuntimeError("AI 模型返回为空")
+                content = (choices[0].get("message") or {}).get("content") or ""
+                content_chars = len(content)
+                parsed = _strip_json_response(content)
+                call_ok = True
+                return parsed
+
+            # Consume OpenAI-compatible SSE stream with bounded content/reasoning size & wall-clock deadline
+            parts: list[str] = []
+            raw_fallback: list[str] = []
+            total_wire_bytes = 0
+            max_wire_bytes = 32 * 1024 * 1024
+            max_reasoning_chars = 524288
+            while True:
+                if cancel_check and cancel_check():
+                    raise CancelledExecutionError("任务已被用户取消或暂停")
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"AI 模型流式生成超过总时限 ({int(timeout)}s)")
+                raw_line = resp.readline(262144)
+                if not raw_line:
+                    break
+                total_wire_bytes += len(raw_line)
+                if total_wire_bytes > max_wire_bytes:
+                    raise RuntimeError("AI 流式传输超过 32MB 底层安全上限，已中止")
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                if line.startswith("data:"):
+                    payload_str = line[5:].strip()
+                    if payload_str == "[DONE]":
+                        break
+                    try:
+                        evt = json.loads(payload_str)
+                    except ValueError:
+                        continue
+                    u_evt = _extract_usage_tokens(evt.get("usage"))
+                    if u_evt is not None:
+                        observed_usage = u_evt
+                    choices = evt.get("choices") or []
+                    if choices and isinstance(choices[0], dict):
+                        delta = choices[0].get("delta") or {}
+                        rchunk = delta.get("reasoning_content") or delta.get("reasoning")
+                        if isinstance(rchunk, str) and rchunk:
+                            reasoning_chars += len(rchunk)
+                            if reasoning_chars > max_reasoning_chars:
+                                raise RuntimeError("AI 思考过程超过 512KB 安全上限，已中止")
+                        chunk = delta.get("content")
+                        if isinstance(chunk, str) and chunk:
+                            parts.append(chunk)
+                            content_chars += len(chunk)
+                            if content_chars > max_stream_bytes:
+                                raise RuntimeError("AI 输出正文超过 512KB 安全上限，已中止")
+                        elif isinstance(choices[0].get("message"), dict):
+                            msg_c = choices[0]["message"].get("content")
+                            if isinstance(msg_c, str) and msg_c:
+                                parts.append(msg_c)
+                                content_chars += len(msg_c)
+                else:
+                    raw_fallback.append(line)
+
+            content = "".join(parts).strip()
+            if not content and raw_fallback:
+                joined = "\n".join(raw_fallback)
+                try:
+                    data = json.loads(joined)
+                    u_fb = _extract_usage_tokens(data.get("usage"))
+                    if u_fb is not None:
+                        observed_usage = u_fb
+                    choices = data.get("choices") or []
+                    if choices and isinstance(choices[0], dict):
+                        content = (choices[0].get("message") or {}).get("content") or ""
+                except ValueError:
+                    content = joined
+            if not content:
+                raise RuntimeError("AI 模型流式返回内容为空")
+            parsed = _strip_json_response(content)
+            call_ok = True
+            return parsed
+    except Exception as exc:
+        err_brief = str(exc)[:200]
+        raise
+    finally:
+        dur_ms = int((time.monotonic() - t0) * 1000)
+        if observed_usage is not None:
+            p_tok, c_tok, ch_tok = observed_usage
+            est = False
+        else:
+            p_tok = max(1, (len(system_prompt) + len(user_prompt)) // 3)
+            c_tok = max(0, (content_chars + reasoning_chars) // 3)
+            ch_tok = 0
+            est = True
+        _record_llm_usage(
+            stage=stage,
+            model_tier=actual_tier,
+            model_name=model_name,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            cache_hit_tokens=ch_tok,
+            duration_ms=dur_ms,
+            success=call_ok,
+            estimated=est,
+            error_brief=err_brief,
+            usage_ctx=usage_ctx,
+        )
 
 
 def _call_llm_text(
@@ -696,12 +1024,51 @@ def _call_llm_text(
     timeout: float = 55.0,
     reasoning_effort: str = "low",
     max_stream_bytes: int = 131072,
+    model_tier: str = "fast",
+    stage: str = "feishu_qa",
+    usage_ctx: dict[str, Any] | None = None,
 ) -> str:
-    """Read-only plain-text streaming LLM call (used for Feishu project Q&A)."""
+    """Read-only plain-text streaming LLM call (prefers fast tier with transparent primary fallback)."""
     settings = _load_settings()
-    base_url = str(settings.get("model_base_url") or "").strip().rstrip("/")
-    model_name = str(settings.get("model_name") or "").strip()
-    api_key = str(settings.get("model_api_key") or "").strip()
+    has_distinct_fast = (str(model_tier) == "fast") and bool(str(settings.get("fast_model_name") or "").strip())
+    tiers_to_try = ["fast", "primary"] if has_distinct_fast else ["primary"]
+    last_exc: Exception | None = None
+    for try_tier in tiers_to_try:
+        try:
+            return _call_llm_text_once(
+                system_prompt,
+                user_prompt,
+                timeout=timeout,
+                reasoning_effort=reasoning_effort,
+                max_stream_bytes=max_stream_bytes,
+                model_tier=try_tier,
+                stage=stage,
+                usage_ctx=usage_ctx,
+            )
+        except Exception as exc:
+            last_exc = exc
+            if try_tier == "fast":
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def _call_llm_text_once(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    timeout: float = 55.0,
+    reasoning_effort: str = "low",
+    max_stream_bytes: int = 131072,
+    model_tier: str = "fast",
+    stage: str = "feishu_qa",
+    usage_ctx: dict[str, Any] | None = None,
+) -> str:
+    settings = _load_settings()
+    base_url, model_name, api_key, eff, actual_tier = _resolve_llm_target(
+        settings, model_tier=model_tier, reasoning_effort=reasoning_effort
+    )
     if not base_url or not model_name:
         raise RuntimeError("系统尚未配置 AI 大模型接口或模型名称")
     url = base_url + "/chat/completions"
@@ -709,12 +1076,12 @@ def _call_llm_text(
         "model": model_name,
         "temperature": 0.2,
         "stream": True,
+        "stream_options": {"include_usage": True},
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
     }
-    eff = (reasoning_effort or str(settings.get("model_reasoning_effort") or "")).strip().lower()
     if eff in ("none", "low", "medium", "high", "xhigh"):
         body["reasoning_effort"] = eff
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json"}
@@ -722,61 +1089,101 @@ def _call_llm_text(
         headers["Authorization"] = f"Bearer {api_key}"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     per_read_timeout = min(45.0, max(12.0, float(timeout)))
-    deadline = time.monotonic() + float(timeout)
-    req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+    t0 = time.monotonic()
+    deadline = t0 + float(timeout)
+    observed_usage: tuple[int, int, int] | None = None
+    content_chars = 0
+    reasoning_chars = 0
+    call_ok = False
+    err_brief = ""
     try:
-        resp_cm = opener.open(req, timeout=per_read_timeout)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 400 and "reasoning_effort" in body:
-            body.pop("reasoning_effort", None)
-            req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+        req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+        try:
             resp_cm = opener.open(req, timeout=per_read_timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400 and ("stream_options" in body or "reasoning_effort" in body):
+                body.pop("stream_options", None)
+                body.pop("reasoning_effort", None)
+                req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+                resp_cm = opener.open(req, timeout=per_read_timeout)
+            else:
+                raise
+        with resp_cm as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "application/json" in ctype:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                observed_usage = _extract_usage_tokens(data.get("usage"))
+                choices = data.get("choices") or []
+                raw = (choices[0].get("message") or {}).get("content") or "" if choices and isinstance(choices[0], dict) else ""
+                content_chars = len(str(raw))
+                text = re.sub(r"<think>.*?</think>", "", str(raw), flags=re.DOTALL).strip()
+                call_ok = True
+                return text
+            parts: list[str] = []
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"只读问答流式生成超过时限 ({int(timeout)}s)")
+                raw_line = resp.readline(131072)
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                payload_str = line[5:].strip()
+                if payload_str == "[DONE]":
+                    break
+                try:
+                    evt = json.loads(payload_str)
+                except ValueError:
+                    continue
+                u_evt = _extract_usage_tokens(evt.get("usage"))
+                if u_evt is not None:
+                    observed_usage = u_evt
+                choices = evt.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    delta = choices[0].get("delta") or {}
+                    rchunk = delta.get("reasoning_content") or delta.get("reasoning")
+                    if isinstance(rchunk, str) and rchunk:
+                        reasoning_chars += len(rchunk)
+                        if reasoning_chars > 262144:
+                            break
+                    chunk = delta.get("content")
+                    if isinstance(chunk, str) and chunk:
+                        parts.append(chunk)
+                        content_chars += len(chunk)
+                        if content_chars > max_stream_bytes:
+                            break
+            text = re.sub(r"<think>.*?</think>", "", "".join(parts), flags=re.DOTALL).strip()
+            if not text:
+                raise RuntimeError("AI 模型返回内容为空")
+            call_ok = True
+            return text
+    except Exception as exc:
+        err_brief = str(exc)[:200]
+        raise
+    finally:
+        dur_ms = int((time.monotonic() - t0) * 1000)
+        if observed_usage is not None:
+            p_tok, c_tok, ch_tok = observed_usage
+            est = False
         else:
-            raise
-    with resp_cm as resp:
-        ctype = (resp.headers.get("Content-Type") or "").lower()
-        if "application/json" in ctype:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            choices = data.get("choices") or []
-            raw = (choices[0].get("message") or {}).get("content") or "" if choices and isinstance(choices[0], dict) else ""
-            return re.sub(r"<think>.*?</think>", "", str(raw), flags=re.DOTALL).strip()
-        parts: list[str] = []
-        content_chars = 0
-        reasoning_chars = 0
-        while True:
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"只读问答流式生成超过时限 ({int(timeout)}s)")
-            raw_line = resp.readline(131072)
-            if not raw_line:
-                break
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line or not line.startswith("data:"):
-                continue
-            payload_str = line[5:].strip()
-            if payload_str == "[DONE]":
-                break
-            try:
-                evt = json.loads(payload_str)
-            except ValueError:
-                continue
-            choices = evt.get("choices") or []
-            if choices and isinstance(choices[0], dict):
-                delta = choices[0].get("delta") or {}
-                rchunk = delta.get("reasoning_content") or delta.get("reasoning")
-                if isinstance(rchunk, str) and rchunk:
-                    reasoning_chars += len(rchunk)
-                    if reasoning_chars > 262144:
-                        break
-                chunk = delta.get("content")
-                if isinstance(chunk, str) and chunk:
-                    parts.append(chunk)
-                    content_chars += len(chunk)
-                    if content_chars > max_stream_bytes:
-                        break
-        text = re.sub(r"<think>.*?</think>", "", "".join(parts), flags=re.DOTALL).strip()
-        if not text:
-            raise RuntimeError("AI 模型返回内容为空")
-        return text
+            p_tok = max(1, (len(system_prompt) + len(user_prompt)) // 3)
+            c_tok = max(0, (content_chars + reasoning_chars) // 3)
+            ch_tok = 0
+            est = True
+        _record_llm_usage(
+            stage=stage,
+            model_tier=actual_tier,
+            model_name=model_name,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            cache_hit_tokens=ch_tok,
+            duration_ms=dur_ms,
+            success=call_ok,
+            estimated=est,
+            error_brief=err_brief,
+            usage_ctx=usage_ctx,
+        )
 
 
 def _feishu_notify(chat_id: str, text: str, mentions: list[tuple[str, str]] | None = None) -> None:
@@ -1431,8 +1838,8 @@ def _plan_with_llm(
     repo_summaries = []
     for p in projects:
         cfg = p.get("current_config") or {}
-        files = _gitlab_repo_files(int(p["gitlab_project_id"]), cfg.get("default_branch") or "main", allowed_paths=cfg.get("allowed_paths") or [])
-        impl_files = [(k, v) for k, v in files.items() if not k.startswith("tests/")][:4]
+        raw_files = _gitlab_repo_files(int(p["gitlab_project_id"]), cfg.get("default_branch") or "main", allowed_paths=cfg.get("allowed_paths") or [])
+        files, omitted_assets = repo_context.filter_prompt_files(raw_files, hint_text=req_full_text)
         eng_ctx = engineering_assets.assemble_project_context(
             project_cfg=cfg,
             project_label=str(p["label"]),
@@ -1446,8 +1853,10 @@ def _plan_with_llm(
             "path": p["path"],
             "label": p["label"],
             "allowed_paths": cfg.get("allowed_paths") or [],
-            "files": list(files.keys())[:25],
-            "snippets": {k: v[:1200] for k, v in impl_files},
+            "files": list(files.keys())[:200],
+            "omitted_static_assets_count": len(omitted_assets),
+            "repo_map": repo_context.build_repo_map(files, max_chars=8000),
+            "snippets": repo_context.select_planner_snippets(files, hint_text=req_full_text, max_files=6, per_file_chars=1200),
         }
         if eng_ctx["engineering_rules"]:
             entry["engineering_rules"] = eng_ctx["engineering_rules"][:2000]
@@ -1517,7 +1926,15 @@ def _plan_with_llm(
     last_exc: Exception | None = None
     for _attempt in range(2):
         try:
-            plan = _call_llm_json(system_prompt, user_prompt, timeout=210.0, stream=True, cancel_check=cancel_check)
+            plan = _call_llm_json(
+                system_prompt,
+                user_prompt,
+                timeout=210.0,
+                stream=True,
+                cancel_check=cancel_check,
+                model_tier="primary",
+                stage="plan_contract",
+            )
             valid_pids = {int(p["id"]) for p in projects}
             raw_subs = plan.get("subtasks") or []
             subs = []
@@ -2343,25 +2760,145 @@ def run_subtask_ai_round(
                 if not (k.startswith("tests/test_auto_") and k not in main_test_paths)
             }
             test_runs = 0
-            for attempt in range(3):
+            scout_selected_paths: list[str] | None = None
+            extra_requested_paths: list[str] = []
+            more_files_reads_used = 0
+            _usage_ctx_base = {
+                "requirement_id": _req_id_str,
+                "requirement_code": str(row.get("req_code") or ""),
+                "subtask_id": str(subtask_id),
+                "project_id": _pid_int,
+            }
+            attempt = 0
+            while attempt < 4:
                 if test_runs >= 2:
                     break
-                # On incremental self-heal retry, include all files already touched in attempt 1 + any failing branch auto-tests
-                attempt_files = {
-                    k: v for k, v in working_editable_files.items()
+                # Adaptive Context Engine (Aider Repo Map + Claude Code Scout + static asset filter)
+                _hint_blob = "\n".join([
+                    str(row.get("req_title") or ""),
+                    str(row.get("req_description") or ""),
+                    str(row.get("subtask_spec") or ""),
+                    str(feedback_text or ""),
+                    str(last_test_error or ""),
+                    str(last_edit_error or ""),
+                ])
+                filtered_working, omitted_static_assets = repo_context.filter_prompt_files(
+                    working_editable_files, hint_text=_hint_blob
+                )
+                candidate_pool = {
+                    k: v for k, v in filtered_working.items()
                     if (not k.startswith("tests/test_auto_")) or (k in cumulative_touched)
                 }
                 if last_test_error or last_edit_error:
                     err_probe = f"{last_test_error}\n{last_edit_error}"
                     for tp in auto_test_paths:
-                        if tp in working_editable_files and (tp.rsplit("/", 1)[-1].replace(".py", "") in err_probe or len(auto_test_paths) <= 3):
-                            attempt_files[tp] = working_editable_files[tp]
+                        if tp in filtered_working and (tp.rsplit("/", 1)[-1].replace(".py", "") in err_probe or len(auto_test_paths) <= 3):
+                            candidate_pool[tp] = filtered_working[tp]
                 elif active_audit_issues:
                     for tp in auto_test_paths:
-                        if tp in working_editable_files and len(working_editable_files[tp]) <= 12000:
-                            attempt_files[tp] = working_editable_files[tp]
+                        if tp in filtered_working and len(filtered_working[tp]) <= 12000:
+                            candidate_pool[tp] = filtered_working[tp]
+
+                total_pool_chars = sum(len(v) for v in candidate_pool.values())
+                repo_map_other = ""
+                if total_pool_chars <= repo_context.SMALL_REPO_DIRECT_CHAR_THRESHOLD:
+                    # Small repo direct fast path: zero extra Scout latency!
+                    attempt_files = candidate_pool
+                else:
+                    # Medium/large repo (e.g. VFA 100+ files): run Scout ONCE (fast model) + union mentioned/touched/requested files
+                    if scout_selected_paths is None:
+                        _t_sc0 = time.monotonic()
+                        _t_sc_started = _iso_now()
+                        full_repo_map = repo_context.build_repo_map(candidate_pool, max_chars=24000)
+                        scout_sys = (
+                            "你是代码库侦察专家（Scout）。请根据需求说明、接口契约与全仓符号骨架地图（repo_map），"
+                            "精准挑出本轮编写/修改代码与单测必须阅读全文的 5~16 个文件相对路径。\n"
+                            "原则：\n"
+                            "1. 必选直接要修改的页面/组件/路由/控制器/配置/样式文件；\n"
+                            "2. 必选需要参照其导出签名或公共方法的关键依赖文件（如 api/index、store、settings、crud、models、AppProvider、已有基线测试）；\n"
+                            "3. 严禁胡乱全选无关模块文件；仅从给定 `available_files` 中选择。\n"
+                            '严格输出 JSON：{"selected_files": ["path/a", "path/b"], "reason": "一句话说明选仓思路"}'
+                        )
+                        scout_usr = json.dumps(
+                            {
+                                "requirement_title": row["req_title"],
+                                "requirement_description": row["req_description"],
+                                "subtask_spec": row.get("subtask_spec") or "",
+                                "api_contract_summary": (row.get("api_contract") or {}).get("summary") or "",
+                                "feedback_from_human": feedback_text,
+                                "available_files": sorted(candidate_pool.keys()),
+                                "repo_map": full_repo_map,
+                            },
+                            ensure_ascii=False,
+                        )
+                        try:
+                            sc_res = _call_llm_json(
+                                scout_sys,
+                                scout_usr,
+                                timeout=45.0,
+                                stream=True,
+                                reasoning_effort="low",
+                                cancel_check=lambda: _is_cancelled(_req_id_str, subtask_id),
+                                model_tier="fast",
+                                stage="code_scout",
+                                usage_ctx=_usage_ctx_base,
+                            )
+                            scout_selected_paths = [
+                                str(x).strip()
+                                for x in (sc_res.get("selected_files") or [])
+                                if isinstance(x, str) and str(x).strip() in candidate_pool
+                            ]
+                        except CancelledExecutionError:
+                            raise
+                        except Exception:
+                            scout_selected_paths = []
+                        _sc_ms = int((time.monotonic() - _t_sc0) * 1000)
+                    else:
+                        _sc_ms = 0
+
+                    must_include: list[str] = []
+                    for p in cumulative_touched + extra_requested_paths + sorted(main_test_paths):
+                        if p in candidate_pool and p not in must_include:
+                            must_include.append(p)
+                    for p in repo_context.extract_mentioned_paths(candidate_pool, _hint_blob):
+                        if p not in must_include:
+                            must_include.append(p)
+                    attempt_files, map_only_paths = repo_context.build_bounded_coder_selection(
+                        candidate_pool,
+                        scout_paths=scout_selected_paths,
+                        must_include_paths=must_include,
+                        hint_text=_hint_blob,
+                        max_chars=repo_context.MAX_CODER_FULL_CONTEXT_CHARS,
+                    )
+                    if map_only_paths:
+                        repo_map_other = repo_context.build_repo_map(
+                            candidate_pool,
+                            exclude_paths=set(attempt_files.keys()),
+                            max_chars=20000,
+                        )
+                    if attempt == 0 and _sc_ms > 0:
+                        raw_total = max(1, sum(len(v) for v in working_editable_files.values()))
+                        kept_total = sum(len(v) for v in attempt_files.values())
+                        saved_pct = max(0, int(round((1.0 - kept_total / raw_total) * 100)))
+                        _record_step_timing(
+                            _req_id_str,
+                            step_key="subtask_context_scout",
+                            label="大仓骨架侦察与精准选文件",
+                            duration_ms=_sc_ms,
+                            project_id=_pid_int,
+                            repo_label=_repo_lbl,
+                            round_no=round_no,
+                            detail=f"精选 {len(attempt_files)}/{len(candidate_pool)} 个源码全文 · 过滤 {len(omitted_static_assets)} 个静态资源 · 上下文压缩 {saved_pct}%",
+                            started_at=_t_sc_started,
+                        )
 
                 is_incremental_fix = bool(last_test_error and cumulative_touched)
+                need_more_clause = (
+                    "   - **按需追读兜底**：如果 `repo_map_other_files` 中有你必须阅读完整源码才能准确修改的文件（当前未提供全文），"
+                    '可返回 `{"summary": "需补充阅读依赖文件", "need_more_files": ["相对路径1", "相对路径2"]}`，系统将立刻补齐原文并再次调用你（每轮最多 1 次）。\n'
+                    if (repo_map_other and more_files_reads_used < 1)
+                    else ""
+                )
                 sys_prompt = (
                     "你是 FDE 企业级自动研发工程师。请严格按业务需求、验收条件（acceptance_criteria）、锁定版强契约（api_contract 及 boundary_cases）、"
                     "兄弟仓已落地的真实代码快照（peer_repos_implemented_snapshot，如有）、跨仓对账问题（如有）和当前最新代码生成精准代码补丁。\n"
@@ -2377,7 +2914,8 @@ def run_subtask_ai_round(
                     "5. **【FR-004 局部补丁输出协议 — 极速省 Token】**：\n"
                     "   - 修改**已有文件**时，**优先使用 `edits` 局部精准替换**（严禁把未改动的几百行原样重写！），每条 `edit` 包含 `path`、`target`（当前文件中**逐字一致且唯一出现**的原始片段，带 2~3 行上下文确保唯一）、`replacement`（替换后的代码片段）；同一文件可写多条顺序 `edits`。\n"
                     "   - **新建文件**（例如新建 `tests/test_auto_*.py`）或局部替换遇到复杂重构/兜底时，放入 `files` 列表输出完整内容。\n"
-                    "   - 严格返回合法 JSON（注意转义双引号与换行），顶层仅允许 `summary`、`edits`、`files` 三个字段（`edits` 和 `files` 至少提供一个）：\n"
+                    + need_more_clause
+                    + "   - 严格返回合法 JSON（注意转义双引号与换行），顶层仅允许 `summary`、`edits`、`files`（或 `need_more_files`）字段：\n"
                     '{"summary": "一句话改动说明", "edits": [{"path": "已有文件相对路径", "target": "原文唯一片段", "replacement": "替换后片段"}], "files": [{"path": "新建文件路径", "content": "完整UTF-8内容"}]}\n'
                     "6. **【FR-001 规范约束与公共方法复用】**：必须严格遵守 `project_engineering_rules`、`project_business_rules` 与 `active_skills` 中的每一条规范；写代码前须先检索 `reusable_methods_catalog`，已有可复用函数/工具必须直接调用或平滑扩展，严禁在同仓重复造轮子！\n"
                     "7. **【根因修复、最小 Diff 与质疑前提纪律】**：\n"
@@ -2407,6 +2945,10 @@ def run_subtask_ai_round(
                     "existing_branch_auto_tests_ast_summary": auto_test_skeletons,
                     "files": attempt_files,
                 }
+                if repo_map_other:
+                    usr_payload["repo_map_other_files"] = repo_map_other
+                if omitted_static_assets:
+                    usr_payload["omitted_static_assets"] = omitted_static_assets[:80]
                 if eng_ctx["engineering_rules"]:
                     usr_payload["project_engineering_rules"] = eng_ctx["engineering_rules"]
                 if eng_ctx["business_rules"]:
@@ -2456,8 +2998,42 @@ def run_subtask_ai_round(
                     timeout=270.0,
                     stream=True,
                     cancel_check=_cancel_fn,
+                    model_tier="primary",
+                    stage="code_gen",
+                    usage_ctx=_usage_ctx_base,
                 )
                 _llm_ms = int((time.monotonic() - _t_llm0) * 1000)
+
+                # Claude-Code-style on-demand follow-up read (at most 1 extra read per round, without burning attempt budget)
+                req_more = llm_obj.get("need_more_files")
+                if (
+                    isinstance(req_more, list)
+                    and req_more
+                    and more_files_reads_used < 1
+                    and not llm_obj.get("edits")
+                    and not llm_obj.get("files")
+                ):
+                    added_more = [
+                        str(p).strip() for p in req_more[:8]
+                        if isinstance(p, str) and str(p).strip() in working_editable_files and str(p).strip() not in extra_requested_paths
+                    ]
+                    if added_more:
+                        extra_requested_paths.extend(added_more)
+                        more_files_reads_used += 1
+                        _record_step_timing(
+                            _req_id_str,
+                            step_key="subtask_context_scout",
+                            label="AI 按需追读依赖文件",
+                            duration_ms=_llm_ms,
+                            project_id=_pid_int,
+                            repo_label=_repo_lbl,
+                            round_no=round_no,
+                            detail=f"补读 {len(added_more)} 个文件：{', '.join(added_more[:4])}",
+                            started_at=_t_llm_started,
+                        )
+                        continue
+
+                attempt += 1
                 normalized_out: dict[str, Any] = {
                     "summary": str(llm_obj.get("summary") or cumulative_summary or f"{row['req_code']} Round {round_no}")[:1800],
                 }
@@ -3982,6 +4558,14 @@ def ai_resolve_dev_conflict_cleanly(
                 timeout=180.0,
                 stream=True,
                 reasoning_effort="low",
+                model_tier="primary",
+                stage="dev_merge",
+                usage_ctx={
+                    "requirement_id": str(row.get("requirement_id") or ""),
+                    "requirement_code": str(row.get("req_code") or ""),
+                    "subtask_id": str(subtask_id),
+                    "project_id": int(row["project_id"]),
+                },
             )
         except TimeoutError:
             err_msg = "AI 在 dev 侧三方融合超时（模型响应过慢），已中止写入 dev，源分支保持干净未动，请稍后重试"
@@ -4141,6 +4725,14 @@ def ai_resolve_dev_conflict_cleanly(
                     timeout=round_timeout,
                     stream=True,
                     reasoning_effort=round_effort,
+                    model_tier="primary",
+                    stage="dev_merge_fix",
+                    usage_ctx={
+                        "requirement_id": str(row.get("requirement_id") or ""),
+                        "requirement_code": str(row.get("req_code") or ""),
+                        "subtask_id": str(subtask_id),
+                        "project_id": int(row["project_id"]),
+                    },
                 )
             except TimeoutError:
                 err_msg = "AI 在 dev 侧测试兼容修复阶段超时（模型响应过慢），已中止写入 dev，源分支保持干净未动，请稍后重试"
@@ -4969,7 +5561,14 @@ def _triage_bug_subtasks(req: dict[str, Any], subs: list[dict[str, Any]], bug_ti
             },
             ensure_ascii=False,
         )
-        res = _call_llm_json(sys_prompt, usr_prompt, timeout=45.0)
+        res = _call_llm_json(
+            sys_prompt,
+            usr_prompt,
+            timeout=45.0,
+            model_tier="fast",
+            stage="defect_triage",
+            usage_ctx={"requirement_id": str(req.get("id") or ""), "requirement_code": str(req.get("code") or "")},
+        )
         picked = [str(x) for x in (res.get("subtask_ids") or []) if str(x) in valid]
         if picked:
             return picked, str(res.get("reason") or "AI 自动判责归因")
@@ -6238,7 +6837,7 @@ def _fast_classify_projects(
         ensure_ascii=False,
     )
     try:
-        res = _call_llm_json(sys_prompt, usr_prompt, timeout=6.5)
+        res = _call_llm_json(sys_prompt, usr_prompt, timeout=8.0, model_tier="fast", stage="feishu_route")
         picked = []
         for x in (res.get("project_ids") or []):
             if isinstance(x, int) and x in valid_ids and x not in picked:
@@ -6873,18 +7472,24 @@ def _build_readonly_qa_context(chat_id: str = "") -> str:
         except Exception:
             files = {}
         if files and used_code < total_code_budget:
+            filtered_qa_files, _ = repo_context.filter_prompt_files(files)
+            qa_repo_map = repo_context.build_repo_map(filtered_qa_files, max_chars=4500)
+            file_blocks: list[str] = []
+            if qa_repo_map and used_code + len(qa_repo_map) + 80 <= total_code_budget:
+                map_block = f"#### 仓库符号骨架地图 `{p['path']}` ({chosen_ref})\n```\n{qa_repo_map}\n```"
+                file_blocks.append(map_block)
+                used_code += len(map_block)
             # Prioritize main source/config files before tests
             ordered_paths = sorted(
-                files.keys(),
+                filtered_qa_files.keys(),
                 key=lambda fp: (1 if fp.lower().startswith("tests/") or "test_" in fp.lower() else 0, len(fp), fp),
             )
-            file_blocks: list[str] = []
             for fp in ordered_paths:
                 if used_code >= total_code_budget:
                     break
-                content = str(files[fp] or "")
-                if len(content) > 6000:
-                    content = content[:6000] + "\n...<已截断>"
+                content = str(filtered_qa_files[fp] or "")
+                if len(content) > 4000:
+                    content = content[:4000] + "\n...<已截断>"
                 block = f"#### 文件 `{p['path']}` ({chosen_ref}) : `{fp}`\n```\n{content}\n```"
                 if used_code + len(block) > total_code_budget:
                     continue
@@ -6976,7 +7581,7 @@ def answer_project_question_readonly(
         f"========== 当前项目只读上下文 ==========\n"
         f"{context_snapshot}"
     )
-    answer = _call_llm_text(sys_prompt, usr_prompt, timeout=50.0, reasoning_effort="low")
+    answer = _call_llm_text(sys_prompt, usr_prompt, timeout=50.0, reasoning_effort="low", model_tier="fast", stage="feishu_qa")
     return {"mode": "read-only-qa", "answer": answer}
 
 
@@ -7154,7 +7759,14 @@ def run_cross_repo_audit(
         _aud_t0 = time.monotonic()
         _aud_started = _iso_now()
         try:
-            llm_res = _call_llm_json(sys_prompt, usr_prompt, timeout=120.0)
+            llm_res = _call_llm_json(
+                sys_prompt,
+                usr_prompt,
+                timeout=120.0,
+                model_tier="primary",
+                stage="cross_repo_audit",
+                usage_ctx={"requirement_id": str(req.get("id") or ""), "requirement_code": str(req.get("code") or "")},
+            )
             raw_issues = llm_res.get("issues") if isinstance(llm_res.get("issues"), list) else []
             valid_pids = {int(s["project_id"]) for s in subs}
             issues = []

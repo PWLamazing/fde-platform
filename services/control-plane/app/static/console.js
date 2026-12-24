@@ -2702,10 +2702,110 @@ async function loadSettings() {
     $('input-resident-creator-name').value = sr.resident_creator_name || '';
 
     renderSshKeyCards(d.ssh_public_keys || {});
+    loadLlmUsage();
   } catch (e) {
     showToast('加载系统配置失败: ' + e.message, true);
   }
 }
+
+function formatTokenCount(n) {
+  const num = Number(n || 0);
+  if (num >= 1000000) return (num / 1000000).toFixed(2) + 'M';
+  if (num >= 1000) return (num / 1000).toFixed(1) + 'K';
+  return String(num);
+}
+
+async function loadLlmUsage() {
+  const kpiWrap = $('llm-usage-kpis');
+  const stageWrap = $('llm-usage-stages');
+  const recentWrap = $('llm-usage-recent');
+  const subEl = $('llm-usage-sub');
+  if (!kpiWrap || !stageWrap || !recentWrap) return;
+  const days = Number($('llm-usage-days')?.value || 7);
+  try {
+    const d = await apiGet(`/api/product/llm-usage?days=${days}`);
+    const t = d.totals || {};
+    if (subEl) {
+      const fastText = d.fast_tier_enabled
+        ? `双模型分流已开启（主模型 ${d.active_primary_model || '-'} · 轻量模型 ${d.active_fast_model}）`
+        : `当前单模型模式（主模型 ${d.active_primary_model || '-'} · 可在左侧配置轻量模型分流）`;
+      subEl.textContent = fastText;
+    }
+    kpiWrap.innerHTML = `
+      <div style="padding:10px;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border-card);">
+        <div style="font-size:11px;color:var(--text-muted);">总消耗 Token</div>
+        <div class="num" style="font-size:18px;font-weight:700;margin-top:2px;">${formatTokenCount(t.total_tokens)}</div>
+        <div style="font-size:11px;color:var(--text-muted);">入 ${formatTokenCount(t.prompt_tokens)} · 出 ${formatTokenCount(t.completion_tokens)}</div>
+      </div>
+      <div style="padding:10px;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border-card);">
+        <div style="font-size:11px;color:var(--text-muted);">缓存命中率</div>
+        <div class="num" style="font-size:18px;font-weight:700;margin-top:2px;color:#16a34a;">${Number(t.cache_hit_rate || 0).toFixed(1)}%</div>
+        <div style="font-size:11px;color:var(--text-muted);">命中 ${formatTokenCount(t.cache_hit_tokens)}</div>
+      </div>
+      <div style="padding:10px;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border-card);">
+        <div style="font-size:11px;color:var(--text-muted);">总调用次数</div>
+        <div class="num" style="font-size:18px;font-weight:700;margin-top:2px;">${Number(t.calls || 0)}</div>
+        <div style="font-size:11px;color:var(--text-muted);">主 ${Number(t.primary_tier_calls || 0)} · 轻 ${Number(t.fast_tier_calls || 0)}</div>
+      </div>
+      <div style="padding:10px;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border-card);">
+        <div style="font-size:11px;color:var(--text-muted);">累计耗时</div>
+        <div class="num" style="font-size:18px;font-weight:700;margin-top:2px;">${((Number(t.total_duration_ms || 0)) / 1000).toFixed(1)}s</div>
+        <div style="font-size:11px;color:var(--text-muted);">成功 ${Number(t.success_calls || 0)} / ${Number(t.calls || 0)}</div>
+      </div>
+    `;
+    const stages = d.by_stage || [];
+    if (!stages.length) {
+      stageWrap.innerHTML = '<div class="card-sub">当前时间范围内暂无 AI 调用记录，触发任意需求拆解、编码或群问答后将自动统计。</div>';
+    } else {
+      stageWrap.innerHTML = `
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>调用阶段</th><th>次数</th><th>输入</th><th>输出</th><th>缓存命中</th><th>合计</th></tr></thead>
+            <tbody>
+              ${stages.map(s => `
+                <tr>
+                  <td>${esc(s.label || s.stage)}</td>
+                  <td class="num">${Number(s.calls || 0)}</td>
+                  <td class="num">${formatTokenCount(s.prompt_tokens)}</td>
+                  <td class="num">${formatTokenCount(s.completion_tokens)}</td>
+                  <td class="num" style="color:#16a34a;">${formatTokenCount(s.cache_hit_tokens)}</td>
+                  <td class="num"><strong>${formatTokenCount(s.total_tokens)}</strong></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+    const recent = d.recent || [];
+    if (!recent.length) {
+      recentWrap.innerHTML = '<div class="card-sub">暂无明细记录</div>';
+    } else {
+      recentWrap.innerHTML = `
+        <table style="font-size:12px;">
+          <thead><tr><th>阶段</th><th>模型/档位</th><th>需求</th><th>Token（入/出）</th><th>耗时</th><th>结果</th></tr></thead>
+          <tbody>
+            ${recent.slice(0, 20).map(item => `
+              <tr>
+                <td>${esc(item.stage_label || item.stage)}</td>
+                <td><span class="pill ${item.model_tier === 'fast' ? 'pill-info' : 'pill-muted'} pill-nodot">${item.model_tier === 'fast' ? '轻' : '主'}</span> ${esc(item.model_name)}</td>
+                <td class="mono">${esc(item.requirement_code || '-')}</td>
+                <td class="num">${formatTokenCount(item.prompt_tokens)} / ${formatTokenCount(item.completion_tokens)}${item.estimated ? ' <span title="接口未返回 usage，按字符估算">~</span>' : ''}</td>
+                <td class="num">${((Number(item.duration_ms || 0)) / 1000).toFixed(1)}s</td>
+                <td>${item.success ? '<span style="color:#16a34a;">✓</span>' : `<span style="color:#dc2626;" title="${esc(item.error_brief || '')}">✗</span>`}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      `;
+    }
+  } catch (e) {
+    kpiWrap.innerHTML = `<div class="card-sub">加载 Token 统计失败：${esc(e.message)}</div>`;
+  }
+}
+
+$('btn-reload-llm-usage')?.addEventListener('click', () => loadLlmUsage());
+$('llm-usage-days')?.addEventListener('change', () => loadLlmUsage());
 
 $('settings-form').addEventListener('submit', async e => {
   e.preventDefault();

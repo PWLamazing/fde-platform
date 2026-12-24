@@ -7,8 +7,8 @@
   <title>Feishu-Driven Engineering · 全网页化产品总控台</title>
   <link rel="icon" type="image/svg+xml"
     href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%233370ff'/%3E%3Cpath d='M6 10.5L16 5l10 5.5v11L16 27 6 21.5v-11z' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linejoin='round'/%3E%3Cpath d='M12 16l3 3 5.5-5.5' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/console.css?v=20261223a">
-  <script src="/static/console.js?v=20261223a" defer></script>
+  <link rel="stylesheet" href="/static/console.css?v=20261224a">
+  <script src="/static/console.js?v=20261224a" defer></script>
 </head>
 
 <body>
@@ -145,11 +145,13 @@
         </a>
       </div>
     </aside>
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
 
     <!-- MAIN WORKSPACE -->
     <div class="main-area">
       <header class="topbar">
         <div class="topbar-left">
+          <button id="btn-mobile-menu" class="mobile-menu-btn" type="button" aria-label="打开导航菜单" title="打开导航菜单">☰</button>
           <h1 id="topbar-page-title" class="page-title">工作台概览</h1>
           <span id="runtime-mode-chip" class="mode-chip">检测运行模式...</span>
         </div>
@@ -474,7 +476,8 @@
                   <h3 style="margin:0;">业务项目工作区（多项目并行 · 飞书群与仓库路由隔离）</h3>
                 </div>
                 <p class="card-sub">将同一业务系统的多个前后端仓库打包为一个业务项目并绑定飞书群 ID。不同业务群 @机器人 提单与只读问答将严格隔离在各自项目仓库内，需求号自动带项目代号前缀（如
-                  <code class="mono">CRM-20261209-001</code>）。</p>
+                  <code class="mono">CRM-20261209-001</code>）。
+                </p>
               </div>
               <button id="btn-new-app-group" type="button" class="btn btn-primary btn-sm">＋ 新建业务项目</button>
             </div>
@@ -699,7 +702,8 @@
                 <p class="card-sub">
                   为每个代码仓库沉淀<strong>项目工程规范</strong>、<strong>业务域规范</strong>与<strong>可复用公共方法目录</strong>，并挂载精选 Skill；AI
                   跨仓规划、改代码与对账前会自动注入这些资产，优先复用已有方法、严禁重复造轮子。（同时自动合并仓库内可选的 <code class="mono">.fde/project-rules.md</code> /
-                  <code class="mono">business-rules.md</code>）</p>
+                  <code class="mono">business-rules.md</code>）
+                </p>
               </div>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                 <select id="standards-project-select" style="width:240px;"></select>
@@ -922,7 +926,8 @@
                         MR）</div>
                       <pre id="gitlab-oauth-callback-hint">正在计算回调地址...</pre>
                       <div class="card-sub">在 GitLab「管理中心 → 应用」创建 OAuth 应用时勾选权限：<code>api</code> 与
-                        <code>read_user</code></div>
+                        <code>read_user</code>
+                      </div>
                     </div>
                     <button type="button" class="btn btn-outline btn-sm"
                       data-copy-target="gitlab-oauth-callback-hint">复制</button>

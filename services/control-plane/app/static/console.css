@@ -448,9 +448,47 @@ body {
 /* ---------------- Content Container ---------------- */
 .content-wrap {
   width: 100%;
-  max-width: 1460px;
+  max-width: 1760px;
+  min-width: 0;
   margin: 0 auto;
   padding: 20px 24px 48px;
+}
+
+html,
+body {
+  overflow-x: clip;
+}
+
+.mobile-menu-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 6px;
+  border: 1px solid var(--border-line);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.mobile-menu-btn:hover {
+  background: var(--bg-hover);
+}
+
+.sidebar-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.42);
+  backdrop-filter: blur(2px);
+  z-index: 45;
+}
+
+.sidebar-backdrop[hidden] {
+  display: none !important;
 }
 
 .tab-panel {
@@ -884,13 +922,11 @@ body {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 18px;
+  align-items: start;
 }
 
 .panel-grid-equal>* {
   min-width: 0;
-}
-
-align-items: start;
 }
 
 /* ---------------- Onboarding Checklist Card ---------------- */
@@ -1078,15 +1114,21 @@ tbody tr:hover td {
 
 .master-detail {
   display: grid;
-  grid-template-columns: 380px 1fr;
+  grid-template-columns: clamp(260px, 24vw, 340px) minmax(0, 1fr);
   gap: 18px;
   align-items: start;
+  min-width: 0;
+}
+
+.master-detail>* {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .master-detail>.card:first-child {
   position: sticky;
-  top: 16px;
-  max-height: calc(100vh - 96px);
+  top: calc(var(--topbar-h) + 16px);
+  max-height: calc(100vh - var(--topbar-h) - 32px);
   display: flex;
   flex-direction: column;
 }
@@ -1247,7 +1289,7 @@ tbody tr:hover td {
 }
 
 .diff-body {
-  overflow-x: auto;
+  overflow-x: hidden;
   max-height: 360px;
   overflow-y: auto;
   font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
@@ -1257,8 +1299,15 @@ tbody tr:hover td {
 
 .diff-line {
   display: flex;
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   padding: 0 12px;
+}
+
+.diff-line>span:last-child {
+  min-width: 0;
+  flex: 1;
 }
 
 .diff-line.hunk {
@@ -1705,7 +1754,7 @@ dialog.modal {
   border: 1px solid var(--border-line);
   border-radius: 12px;
   width: 560px;
-  max-width: 92vw;
+  max-width: calc(100vw - 24px) !important;
   padding: 22px 24px;
   box-shadow: var(--shadow-pop);
 }
@@ -1843,6 +1892,28 @@ details.dev-drawer summary {
   border: 1px solid #adc6ff;
 }
 
+@media (max-width: 1440px) {
+  #v2-req-detail .panel-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 1280px) {
+  #runtime-mode-chip,
+  #btn-topbar-new-task {
+    display: none;
+  }
+
+  .topbar {
+    padding: 0 16px;
+    gap: 10px;
+  }
+
+  .content-wrap {
+    padding: 16px 18px 40px;
+  }
+}
+
 @media (max-width: 1200px) {
   .onboarding-steps {
     grid-template-columns: repeat(2, 1fr);
@@ -1857,17 +1928,80 @@ details.dev-drawer summary {
   .panel-grid-2,
   .panel-grid-equal,
   .master-detail {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .master-detail>.card:first-child {
+    position: static;
+    top: auto;
+    max-height: 340px;
+  }
+
+  .toolbar-left input[type="search"],
+  .toolbar-left select {
+    flex: 1 1 160px;
+    width: auto !important;
+    min-width: 140px;
+  }
+}
+
+@media (max-width: 960px) {
+  #health-pill {
+    display: none;
   }
 }
 
 @media (max-width: 780px) {
+  .mobile-menu-btn {
+    display: inline-flex;
+  }
+
   .sidebar {
     transform: translateX(-100%);
+    z-index: 60;
+    box-shadow: 0 12px 32px rgba(15, 23, 42, 0.2);
+  }
+
+  body.mobile-nav-open .sidebar {
+    transform: translateX(0);
   }
 
   .main-area {
     margin-left: 0 !important;
+  }
+
+  .topbar {
+    padding: 0 12px;
+    gap: 8px;
+  }
+
+  .topbar-right {
+    gap: 6px;
+  }
+
+  #btn-refresh-all,
+  #btn-gitlab-identity {
+    display: none;
+  }
+
+  .content-wrap {
+    padding: 14px 12px 36px;
+  }
+
+  .card {
+    padding: 14px;
+  }
+
+  .todo-item-row {
+    flex-wrap: wrap;
+  }
+
+  .v2-stepper {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  dialog.modal {
+    padding: 16px;
   }
 
   .kpi-grid,
@@ -1975,6 +2109,9 @@ details.dev-drawer summary {
   padding: 14px 16px;
   background: #fff;
   margin-bottom: 14px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
 }
 
 .v2-commit-row {

@@ -3695,4 +3695,5 @@ def product_llm_usage(
     requirement_id: str | None = Query(default=None),
 ):
     """Return aggregated LLM token consumption, cache hit rate, model tier split, and recent calls."""
+    from . import requirement_engine
     return requirement_engine.get_llm_usage_summary(days=days, requirement_id=requirement_id)

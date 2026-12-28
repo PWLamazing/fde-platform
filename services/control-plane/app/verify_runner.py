@@ -13,6 +13,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import datetime
 import json
+import os
+from pathlib import Path
 import re
 import threading
 import time
@@ -23,6 +25,8 @@ import urllib.request
 from uuid import uuid4
 
 from psycopg.types.json import Jsonb
+
+from . import product_runtime
 
 
 # Single-concurrency verification queue to protect low-CPU control plane hosts
@@ -83,6 +87,7 @@ def build_verification_plan(
     readiness_probes: list[dict[str, Any]] = []
     api_checks: list[dict[str, Any]] = []
     e2e_checks: list[dict[str, Any]] = []
+    browser_ui_checks: list[dict[str, Any]] = []
     config_sources: list[str] = []
 
     # 1. Load declared version-controlled `.fde/verify.yaml` / `.fde/verify.json` first
@@ -121,6 +126,15 @@ def build_verification_plan(
                     "ac_id": str(e2e.get("ac_id") or ""),
                     "jenkins_job": str(e2e.get("jenkins_job") or "").strip(),
                     "url": str(e2e.get("url") or "").strip(),
+                    "source": src_label,
+                })
+        for bui in (vcfg.get("browser_ui_checks") or []):
+            if isinstance(bui, dict) and bui.get("url"):
+                browser_ui_checks.append({
+                    "name": str(bui.get("name") or f"浏览器渲染与控制台自检 ({src_label})"),
+                    "url": str(bui["url"]).strip(),
+                    "expect_text": str(bui.get("expect_text") or ""),
+                    "ac_id": str(bui.get("ac_id") or ""),
                     "source": src_label,
                 })
 
@@ -238,12 +252,181 @@ def build_verification_plan(
         ],
     }
 
+    if not browser_ui_checks:
+        for lbl, purl in preview_urls:
+            browser_ui_checks.append({
+                "name": f"{lbl} 真实浏览器渲染与控制台自检",
+                "url": purl,
+                "expect_text": "",
+                "ac_id": "",
+                "source": "auto_synthesized",
+            })
+
     return {
         "config_sources": config_sources or ["auto_synthesized (未检出 .fde/verify.yaml，按项目配置与锁定契约自动推导)"],
         "readiness_probes": readiness_probes,
         "api_checks": api_checks,
         "e2e_checks": e2e_checks,
+        "browser_ui_checks": browser_ui_checks,
         "delivery_manifest": delivery_manifest,
+    }
+
+
+def _attachments_dir() -> Path:
+    if product_runtime.enabled():
+        d = Path("/etc/fde/console/attachments")
+    else:
+        d = Path(__file__).resolve().parents[1] / "attachments"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _run_browser_ui_check(
+    url: str,
+    *,
+    name: str,
+    expect_text: str = "",
+    ac_id: str = "",
+    source: str = "",
+    timeout_ms: int = 18000,
+) -> dict[str, Any]:
+    """FR-008: Open live frontend URL in headless Chromium, detect blank page / JS console errors / failed HTTP, and save screenshot."""
+    t0 = time.monotonic()
+    base_res = {
+        "name": name,
+        "url": url,
+        "ac_id": ac_id,
+        "source": source,
+        "passed": True,
+        "skipped": False,
+        "page_title": "",
+        "latency_ms": 0,
+        "console_errors": [],
+        "page_errors": [],
+        "failed_requests": [],
+        "screenshot_url": "",
+        "error": "",
+    }
+    try:
+        from playwright.sync_api import sync_playwright  # type: ignore
+    except Exception:
+        return {
+            **base_res,
+            "skipped": True,
+            "error": "当前容器未安装 Playwright，已跳过浏览器视觉巡检",
+        }
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    failed_requests: list[str] = []
+    screenshot_url = ""
+    page_title = ""
+    body_text_len = 0
+    err_msg = ""
+
+    try:
+        with sync_playwright() as pw:
+            pw_home = Path("/tmp/fde-chromium-home")
+            (pw_home / ".config").mkdir(parents=True, exist_ok=True)
+            (pw_home / ".cache").mkdir(parents=True, exist_ok=True)
+            launch_kwargs: dict[str, Any] = {
+                "headless": True,
+                "args": [
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--disable-crash-reporter",
+                ],
+                "env": {
+                    **os.environ,
+                    "HOME": str(pw_home),
+                    "XDG_CONFIG_HOME": str(pw_home / ".config"),
+                    "XDG_CACHE_HOME": str(pw_home / ".cache"),
+                },
+            }
+            for cand in (
+                os.getenv("FDE_CHROMIUM_PATH", "").strip(),
+                "/usr/bin/chromium",
+                "/usr/bin/chromium-browser",
+                "/usr/bin/google-chrome",
+            ):
+                if cand and Path(cand).is_file():
+                    launch_kwargs["executable_path"] = cand
+                    break
+            browser = pw.chromium.launch(**launch_kwargs)
+            try:
+                context = browser.new_context(viewport={"width": 1280, "height": 800}, ignore_https_errors=True)
+                page = context.new_page()
+                page.on(
+                    "console",
+                    lambda msg: console_errors.append(str(msg.text)[:240])
+                    if msg.type == "error" and len(console_errors) < 10
+                    else None,
+                )
+                page.on(
+                    "pageerror",
+                    lambda exc: page_errors.append(str(exc)[:240])
+                    if len(page_errors) < 10
+                    else None,
+                )
+                page.on(
+                    "response",
+                    lambda resp: failed_requests.append(f"HTTP {resp.status} {resp.url[:160]}")
+                    if resp.status >= 400
+                    and not resp.url.rstrip("/").endswith("/favicon.ico")
+                    and len(failed_requests) < 10
+                    else None,
+                )
+                try:
+                    page.goto(url, wait_until="networkidle", timeout=timeout_ms)
+                except Exception:
+                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    page.wait_for_timeout(1500)
+                page.wait_for_timeout(600)
+                page_title = str(page.title() or "").strip()
+                try:
+                    body_text = str(page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText.trim() : ''") or "")
+                except Exception:
+                    body_text = ""
+                body_text_len = len(body_text)
+
+                # Capture crisp hero screenshot into FDE attachments dir
+                try:
+                    fname = f"{uuid4().hex}.png"
+                    target = _attachments_dir() / fname
+                    page.screenshot(path=str(target), full_page=False)
+                    if target.is_file() and target.stat().st_size > 0:
+                        screenshot_url = f"/api/product/attachments/{fname}"
+                except Exception:
+                    screenshot_url = ""
+
+                if body_text_len == 0:
+                    err_msg = "页面渲染为空白（document.body.innerText 为空，疑似白屏或前端入口崩溃）"
+                elif expect_text and expect_text.lower() not in body_text.lower():
+                    err_msg = f"渲染后的页面文本未包含期望内容 `{expect_text}`"
+                elif page_errors:
+                    err_msg = f"捕获 {len(page_errors)} 条未处理 JS 异常：{page_errors[0]}"
+                elif console_errors:
+                    err_msg = f"捕获 {len(console_errors)} 条浏览器控制台报错：{console_errors[0]}"
+                elif failed_requests:
+                    err_msg = f"捕获 {len(failed_requests)} 条失败请求：{failed_requests[0]}"
+            finally:
+                browser.close()
+    except Exception as exc:
+        err_msg = f"浏览器巡检执行失败：{type(exc).__name__}: {exc}"
+
+    return {
+        **base_res,
+        "passed": not bool(err_msg),
+        "page_title": page_title,
+        "body_text_len": body_text_len,
+        "latency_ms": int((time.monotonic() - t0) * 1000),
+        "console_errors": console_errors,
+        "page_errors": page_errors,
+        "failed_requests": failed_requests,
+        "screenshot_url": screenshot_url,
+        "error": err_msg,
     }
 
 
@@ -503,6 +686,20 @@ def _execute_verification_run(
                     "error": "" if jres.get("triggered") else str(jres.get("message") or "E2E 流水线触发失败"),
                 })
 
+        # Stage 3b: FR-008 Headless Browser Visual Rendering & Console/Network Self-Check
+        browser_ui_results: list[dict[str, Any]] = []
+        for bui in (plan.get("browser_ui_checks") or [])[:3]:
+            browser_ui_results.append(
+                _run_browser_ui_check(
+                    bui["url"],
+                    name=bui["name"],
+                    expect_text=str(bui.get("expect_text") or ""),
+                    ac_id=str(bui.get("ac_id") or ""),
+                    source=str(bui.get("source") or ""),
+                )
+            )
+        active_browser_ui = [b for b in browser_ui_results if not b.get("skipped")]
+
         # Stage 4: Build Explicit AC <-> Verification Matrix (Anti-Relaxation Gate)
         ac_list = req.get("acceptance_criteria") if isinstance(req.get("acceptance_criteria"), list) else []
         ac_matrix: list[dict[str, Any]] = []
@@ -535,18 +732,19 @@ def _execute_verification_run(
                 "evidence": evidence[:300],
             })
 
-        total_checks = len(probe_results) + len(api_results) + len(e2e_results)
+        total_checks = len(probe_results) + len(api_results) + len(e2e_results) + len(active_browser_ui)
         failed_checks = (
             [p for p in probe_results if not p["passed"]]
             + [a for a in api_results if not a["passed"]]
             + [e for e in e2e_results if not e["passed"]]
+            + [b for b in active_browser_ui if not b["passed"]]
         )
         overall_passed = total_checks > 0 and len(failed_checks) == 0
         final_status = "passed" if overall_passed else ("warning" if total_checks == 0 else "failed")
         duration_ms = int((time.monotonic() - t0) * 1000)
 
         summary = (
-            f"Phase B 独立集成验证全部通过（{total_checks}/{total_checks} 项探针与接口联调通过，耗时 {duration_ms}ms）"
+            f"Phase B 独立集成验证全部通过（{total_checks}/{total_checks} 项探针、接口与浏览器视觉巡检通过，耗时 {duration_ms}ms）"
             if final_status == "passed"
             else (
                 "未配置测试环境预览地址或 .fde/verify.yaml，仅生成验收条件矩阵"
@@ -571,6 +769,7 @@ def _execute_verification_run(
             "probes": probe_results,
             "api_checks": api_results,
             "e2e_checks": e2e_results,
+            "browser_ui_checks": browser_ui_results,
             "ac_matrix": ac_matrix,
             "failed_count": len(failed_checks),
             "total_checks": total_checks,
@@ -680,15 +879,26 @@ def remediate_failed_verification(req_id: str, *, actor_name: str) -> dict[str, 
     failed_probes = [p for p in (latest.get("probes") or []) if not p.get("passed")]
     failed_apis = [a for a in (latest.get("api_checks") or []) if not a.get("passed")]
     failed_e2es = [e for e in (latest.get("e2e_checks") or []) if not e.get("passed")]
+    failed_browser = [b for b in (latest.get("browser_ui_checks") or []) if not b.get("skipped") and not b.get("passed")]
 
     lines = [
-        f"[FR-003 Phase B 独立集成验证失败 · 带运行态证据自愈] (Run {str(latest.get('run_id') or '')[:8]})",
+        f"[FR-003/FR-008 Phase B 独立集成与浏览器巡检失败 · 带运行态证据自愈] (Run {str(latest.get('run_id') or '')[:8]})",
         "以下是在真实运行态集成环境中捕获的失败证据，请据此定位根因、修复代码并补充回归单测：",
     ]
     for p in failed_probes:
         lines.append(f"- [就绪探针失败] {p.get('name')} ({p.get('url')}): {p.get('error')} | HTTP {p.get('http_status')} | 片段: {str(p.get('response_excerpt') or '')[:160]}")
     for a in failed_apis:
         lines.append(f"- [接口联调失败 {a.get('ac_id') or ''}] {a.get('method')} {a.get('url')}: {a.get('error')} | HTTP {a.get('http_status')} | 响应: {str(a.get('response_excerpt') or '')[:180]}")
+    for b in failed_browser:
+        lines.append(f"- [真实浏览器渲染失败] {b.get('name')} ({b.get('url')}): {b.get('error')}")
+        if b.get("page_errors"):
+            lines.append("  JS PageErrors: " + " | ".join(b["page_errors"][:3]))
+        if b.get("console_errors"):
+            lines.append("  ConsoleErrors: " + " | ".join(b["console_errors"][:3]))
+        if b.get("failed_requests"):
+            lines.append("  FailedRequests: " + " | ".join(b["failed_requests"][:3]))
+        if b.get("screenshot_url"):
+            lines.append(f"  ![浏览器报错截图]({b['screenshot_url']})")
     for e in failed_e2es:
         lines.append(f"- [E2E 失败] {e.get('name')}: {e.get('error')}")
     evidence_text = "\n".join(lines)
@@ -710,7 +920,7 @@ def remediate_failed_verification(req_id: str, *, actor_name: str) -> dict[str, 
     # Route evidence to backend if API checks failed, frontend if only frontend probes failed, else all
     target_subs: list[dict[str, Any]] = []
     need_back = bool(failed_apis) or any(p.get("target_role") == "backend" for p in failed_probes)
-    need_front = bool(failed_e2es) or any(p.get("target_role") == "frontend" for p in failed_probes)
+    need_front = bool(failed_e2es) or bool(failed_browser) or any(p.get("target_role") == "frontend" for p in failed_probes)
     for s in subs:
         hint = f"{s['project_label']} {s['project_path']}".lower()
         is_back = any(k in hint for k in ("back", "api", "server", "后端"))
@@ -737,5 +947,5 @@ def remediate_failed_verification(req_id: str, *, actor_name: str) -> dict[str, 
     return {
         "ok": True,
         "remediated_repos": [s["project_label"] for s in target_subs],
-        "evidence_summary": f"已将 {len(failed_probes) + len(failed_apis) + len(failed_e2es)} 条运行态失败证据回传给 {', '.join(s['project_label'] for s in target_subs)} 启动 AI 自愈修复",
+        "evidence_summary": f"已将 {len(failed_probes) + len(failed_apis) + len(failed_browser) + len(failed_e2es)} 条运行态失败证据回传给 {', '.join(s['project_label'] for s in target_subs)} 启动 AI 自愈修复",
     }

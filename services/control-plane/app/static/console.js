@@ -4717,6 +4717,29 @@ function renderRequirementDetail(detail) {
           <span class="pill ${a.passed ? 'pill-ok' : 'pill-err'} pill-nodot">${a.passed ? '通过' : esc(a.error || '失败')}</span>
         </div>
       </div>`).join('');
+    const browserUiHtml = (latestVRun.browser_ui_checks || []).map(b => {
+      const bBorder = b.skipped ? '#e2e8f0' : (b.passed ? '#b2f2bb' : '#ffa8a8');
+      const bPill = b.skipped ? 'pill-muted' : (b.passed ? 'pill-ok' : 'pill-err');
+      const bLabel = b.skipped ? '已跳过' : (b.passed ? '渲染与零报错通过' : esc(b.error || '异常'));
+      const shotHtml = b.screenshot_url
+        ? `<div style="margin-top:8px;"><a href="${esc(b.screenshot_url)}" target="_blank" rel="noopener" title="点击放大查看完整运行态截图"><img src="${esc(b.screenshot_url)}" alt="浏览器巡检截图" style="max-width:100%;max-height:220px;border-radius:6px;border:1px solid #cbd5e1;display:block;object-fit:contain;background:#f8fafc;"></a></div>`
+        : '';
+      const errLines = [...(b.page_errors || []), ...(b.console_errors || []), ...(b.failed_requests || [])].slice(0, 4);
+      const errBox = errLines.length
+        ? `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:#fff5f5;border:1px solid #ffc9c9;font-family:monospace;font-size:11.5px;color:#c92a2a;white-space:pre-wrap;overflow-wrap:anywhere;">${errLines.map(e => esc(e)).join('\n')}</div>`
+        : '';
+      return `
+        <div style="padding:8px 10px;border:1px solid ${bBorder};border-radius:8px;background:#fff;font-size:12px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <div>🖥️ <strong>${esc(b.name)}</strong> ${b.page_title ? `<span class="pill pill-info pill-nodot">${esc(b.page_title)}</span>` : ''} <code class="mono" style="color:var(--ink-muted);">${esc(b.url)}</code></div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              ${b.latency_ms ? `<span class="mono">${esc(b.latency_ms)}ms</span>` : ''}
+              <span class="pill ${bPill} pill-nodot">${bLabel}</span>
+            </div>
+          </div>
+          ${errBox}${shotHtml}
+        </div>`;
+    }).join('');
     const acRowsHtml = (latestVRun.ac_matrix || []).map(ac => {
       const acPill = ac.status === 'passed' ? 'pill-ok' : (ac.status === 'failed' || ac.status === 'blocked' ? 'pill-err' : 'pill-warn');
       const acLbl = ac.status === 'passed' ? '自动通过' : (ac.status === 'failed' ? '自动失败' : (ac.status === 'blocked' ? '探针阻塞' : '待 QA 复核'));
@@ -4732,7 +4755,7 @@ function renderRequirementDetail(detail) {
         <div class="card-sub" style="margin:0;">${esc(latestVRun.summary || '')} · 操作人：<strong>${esc(latestVRun.actor_name || '')}</strong> · <span class="mono">${esc(fmtBjTime(latestVRun.ended_at || latestVRun.started_at))}</span></div>
         <div class="card-sub" style="margin:0;">配置来源：${esc((latestVRun.config_sources || []).join(' / '))}</div>
       </div>
-      ${probesHtml || apisHtml ? `<div style="display:flex;flex-direction:column;gap:5px;margin-bottom:8px;">${probesHtml}${apisHtml}</div>` : ''}
+      ${probesHtml || apisHtml || browserUiHtml ? `<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px;">${probesHtml}${apisHtml}${browserUiHtml}</div>` : ''}
       ${acRowsHtml ? `<details style="margin-top:6px;"><summary class="card-sub" style="cursor:pointer;font-weight:600;">📋 验收条件（AC）绑定核验矩阵（${(latestVRun.ac_matrix || []).length} 项）</summary><div style="margin-top:6px;background:#fff;border:1px solid #e2e8f0;border-radius:6px;">${acRowsHtml}</div></details>` : ''}
       ${rollbackHtml ? `<details style="margin-top:6px;"><summary class="card-sub" style="cursor:pointer;font-weight:600;">📦 候选版本交付与回退编排清单${manifest.candidate_no ? ` (C${esc(manifest.candidate_no)})` : ''}</summary><ol style="margin:6px 0 0 18px;font-size:12px;color:var(--ink-secondary);">${rollbackHtml}</ol></details>` : ''}
     `;

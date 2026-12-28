@@ -7,8 +7,8 @@
   <title>Feishu-Driven Engineering · 全网页化产品总控台</title>
   <link rel="icon" type="image/svg+xml"
     href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%233370ff'/%3E%3Cpath d='M6 10.5L16 5l10 5.5v11L16 27 6 21.5v-11z' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linejoin='round'/%3E%3Cpath d='M12 16l3 3 5.5-5.5' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/console.css?v=20261224b">
-  <script src="/static/console.js?v=20261224b" defer></script>
+  <link rel="stylesheet" href="/static/console.css?v=20261228a">
+  <script src="/static/console.js?v=20261228a" defer></script>
 </head>
 
 <body>
@@ -1283,13 +1283,15 @@
       </label>
       <label class="field-label">需求详细说明与验收标准
         <textarea id="req-new-desc" name="description" rows="5"
-          placeholder="描述业务背景、交互预期、边界条件等（无需区分前后端技术细节，AI 会自动生成接口契约并拆单）"></textarea>
+          placeholder="描述业务背景、交互预期、边界条件等；可直接粘贴飞书云文档/知识库 PRD 链接（feishu.cn/docx 或 /wiki）以及截图（Ctrl+V），AI 会自动读取正文与图片。"></textarea>
       </label>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:-4px;">
         <button type="button" id="btn-req-new-attach" class="btn btn-outline btn-sm">📎 上传截图</button>
+        <button type="button" id="btn-req-preview-feishu-doc" class="btn btn-outline btn-sm">📄 预检飞书文档链接</button>
         <input type="file" id="req-new-attach-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
-        <span class="hint">支持 PNG/JPG/WEBP（≤5MB），或在输入框直接 Ctrl+V 粘贴截图</span>
+        <span class="hint">支持 Ctrl+V 粘贴截图（AI 视觉直读）与飞书 PRD 链接自动解析</span>
       </div>
+      <div id="req-feishu-doc-preview" style="display:none;padding:8px 10px;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border-card);font-size:12px;"></div>
       <div id="req-new-attach-strip" style="display:flex;gap:8px;flex-wrap:wrap;"></div>
       <div class="field-label">
         <span>涉及仓库范围 <span class="hint">（不勾选则由 AI 自动分析判断单仓还是前后端联动）</span></span>

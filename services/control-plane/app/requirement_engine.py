@@ -35,7 +35,7 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
-from . import engineering_assets, product_runtime, repo_context, static_contract_checker, v2_queue
+from . import engineering_assets, feishu_multimodal, product_runtime, repo_context, static_contract_checker, v2_queue
 from .module_router import resolve_mr_assignment
 from .resident_policy import EditMatchError, materialize_candidate_files, validate_candidate
 
@@ -783,8 +783,9 @@ def _call_llm_json(
     model_tier: str = "primary",
     stage: str = "general",
     usage_ctx: dict[str, Any] | None = None,
+    images: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Call OpenAI-compatible LLM with dual-model routing, fast->primary fallback, and token telemetry."""
+    """Call OpenAI-compatible LLM with dual-model routing, fast->primary fallback, multimodal images, and token telemetry."""
     attempts = 2 if float(timeout) >= 30.0 else 1
     last_exc: Exception | None = None
     settings = _load_settings()
@@ -806,6 +807,7 @@ def _call_llm_json(
                 model_tier=cur_tier,
                 stage=stage,
                 usage_ctx=usage_ctx,
+                images=images,
             )
         except CancelledExecutionError:
             raise
@@ -826,6 +828,7 @@ def _call_llm_json(
                         model_tier="primary",
                         stage=stage,
                         usage_ctx=usage_ctx,
+                        images=images,
                     )
                 continue
             # Never blindly re-run another 270s after a full wall-clock timeout! Only retry fast transient network/5xx/429 errors.
@@ -850,6 +853,7 @@ def _call_llm_json_once(
     model_tier: str = "primary",
     stage: str = "general",
     usage_ctx: dict[str, Any] | None = None,
+    images: list[str] | None = None,
 ) -> dict[str, Any]:
     settings = _load_settings()
     base_url, model_name, api_key, effort, actual_tier = _resolve_llm_target(
@@ -858,12 +862,13 @@ def _call_llm_json_once(
     if not base_url or not model_name:
         raise RuntimeError("系统尚未配置 AI 大模型接口或模型名称")
     url = base_url + "/chat/completions"
+    user_content = feishu_multimodal.build_multimodal_user_content(user_prompt, images)
     body: dict[str, Any] = {
         "model": model_name,
         "temperature": 0.1,
         "messages": [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
+            {"role": "user", "content": user_content},
         ],
     }
     is_deepseek = ("deepseek" in base_url.lower()) or ("deepseek" in model_name.lower())
@@ -895,10 +900,13 @@ def _call_llm_json_once(
         try:
             resp_cm = opener.open(req, timeout=per_read_timeout)
         except urllib.error.HTTPError as exc:
-            if exc.code == 400 and ("stream_options" in body or "reasoning_effort" in body or "thinking" in body):
+            has_multimodal = isinstance(body["messages"][1]["content"], list)
+            if exc.code in (400, 422) and (has_multimodal or "stream_options" in body or "reasoning_effort" in body or "thinking" in body):
                 body.pop("stream_options", None)
                 body.pop("reasoning_effort", None)
                 body.pop("thinking", None)
+                if has_multimodal:
+                    body["messages"][1]["content"] = user_prompt
                 req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
                 resp_cm = opener.open(req, timeout=per_read_timeout)
             else:
@@ -1027,6 +1035,7 @@ def _call_llm_text(
     model_tier: str = "fast",
     stage: str = "feishu_qa",
     usage_ctx: dict[str, Any] | None = None,
+    images: list[str] | None = None,
 ) -> str:
     """Read-only plain-text streaming LLM call (prefers fast tier with transparent primary fallback)."""
     settings = _load_settings()
@@ -1044,6 +1053,7 @@ def _call_llm_text(
                 model_tier=try_tier,
                 stage=stage,
                 usage_ctx=usage_ctx,
+                images=images,
             )
         except Exception as exc:
             last_exc = exc
@@ -1064,6 +1074,7 @@ def _call_llm_text_once(
     model_tier: str = "fast",
     stage: str = "feishu_qa",
     usage_ctx: dict[str, Any] | None = None,
+    images: list[str] | None = None,
 ) -> str:
     settings = _load_settings()
     base_url, model_name, api_key, eff, actual_tier = _resolve_llm_target(
@@ -1072,6 +1083,7 @@ def _call_llm_text_once(
     if not base_url or not model_name:
         raise RuntimeError("系统尚未配置 AI 大模型接口或模型名称")
     url = base_url + "/chat/completions"
+    user_content = feishu_multimodal.build_multimodal_user_content(user_prompt, images)
     body: dict[str, Any] = {
         "model": model_name,
         "temperature": 0.2,
@@ -1079,7 +1091,7 @@ def _call_llm_text_once(
         "stream_options": {"include_usage": True},
         "messages": [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
+            {"role": "user", "content": user_content},
         ],
     }
     if eff in ("none", "low", "medium", "high", "xhigh"):
@@ -1101,9 +1113,12 @@ def _call_llm_text_once(
         try:
             resp_cm = opener.open(req, timeout=per_read_timeout)
         except urllib.error.HTTPError as exc:
-            if exc.code == 400 and ("stream_options" in body or "reasoning_effort" in body):
+            has_multimodal = isinstance(body["messages"][1]["content"], list)
+            if exc.code in (400, 422) and (has_multimodal or "stream_options" in body or "reasoning_effort" in body):
                 body.pop("stream_options", None)
                 body.pop("reasoning_effort", None)
+                if has_multimodal:
+                    body["messages"][1]["content"] = user_prompt
                 req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
                 resp_cm = opener.open(req, timeout=per_read_timeout)
             else:
@@ -1835,6 +1850,9 @@ def _plan_with_llm(
     """Use streaming LLM to split requirement into repo subtasks, strong api_contract, acceptance_criteria & assumptions."""
     skill_library = engineering_assets.load_skill_library()
     req_full_text = f"{title}\n{description}"
+    mm_ctx = feishu_multimodal.enrich_context(req_full_text, _load_settings())
+    if mm_ctx["ok_docs"]:
+        req_full_text = req_full_text + "\n" + "\n".join(d["content"][:3000] for d in mm_ctx["ok_docs"])
     repo_summaries = []
     for p in projects:
         cfg = p.get("current_config") or {}
@@ -1914,15 +1932,20 @@ def _plan_with_llm(
         "  ]\n"
         "}"
     )
-    user_prompt = json.dumps(
-        {
-            "requirement_title": title,
-            "requirement_description": description,
-            "instruction": target_hint,
-            "registered_projects": repo_summaries,
-        },
-        ensure_ascii=False,
-    )
+    plan_usr_obj: dict[str, Any] = {
+        "requirement_title": title,
+        "requirement_description": description,
+        "instruction": target_hint,
+        "registered_projects": repo_summaries,
+    }
+    if mm_ctx["ok_docs"]:
+        plan_usr_obj["feishu_prd_docs"] = [
+            {"title": d["title"], "url": d["url"], "content": d["content"]}
+            for d in mm_ctx["ok_docs"]
+        ]
+    if mm_ctx["doc_warnings"]:
+        plan_usr_obj["feishu_doc_warnings"] = mm_ctx["doc_warnings"]
+    user_prompt = json.dumps(plan_usr_obj, ensure_ascii=False)
     last_exc: Exception | None = None
     for _attempt in range(2):
         try:
@@ -1934,6 +1957,7 @@ def _plan_with_llm(
                 cancel_check=cancel_check,
                 model_tier="primary",
                 stage="plan_contract",
+                images=mm_ctx["image_data_urls"] or None,
             )
             valid_pids = {int(p["id"]) for p in projects}
             raw_subs = plan.get("subtasks") or []
@@ -2717,6 +2741,10 @@ def run_subtask_ai_round(
             cross_audit = row.get("cross_repo_audit") if isinstance(row.get("cross_repo_audit"), dict) else {}
             active_audit_issues = cross_audit.get("issues") if cross_audit.get("status") in ("mismatch", "warning") else []
             peer_snapshots = _collect_peer_repo_snapshots(_req_id_str, subtask_id)
+            mm_coder = feishu_multimodal.enrich_context(
+                f"{row['req_title']}\n{row['req_description']}\n{row.get('subtask_spec') or ''}\n{feedback_text}",
+                _load_settings(),
+            )
             eng_ctx = engineering_assets.assemble_project_context(
                 project_cfg=project_cfg,
                 project_label=_repo_lbl,
@@ -2733,7 +2761,10 @@ def run_subtask_ai_round(
                 project_id=_pid_int,
                 repo_label=_repo_lbl,
                 round_no=round_no,
-                detail=f"{len(editable_files)} 个可编辑文件" + (f" · 携带 {len(peer_snapshots)} 个兄弟仓快照" if peer_snapshots else "") + f" · {eng_ctx['summary_badge']}",
+                detail=f"{len(editable_files)} 个可编辑文件"
+                + (f" · 携带 {len(peer_snapshots)} 个兄弟仓快照" if peer_snapshots else "")
+                + (f" · {mm_coder['summary_badge']}" if mm_coder.get("summary_badge") else "")
+                + f" · {eng_ctx['summary_badge']}",
                 started_at=_t_git_started,
             )
 
@@ -2949,6 +2980,11 @@ def run_subtask_ai_round(
                     usr_payload["repo_map_other_files"] = repo_map_other
                 if omitted_static_assets:
                     usr_payload["omitted_static_assets"] = omitted_static_assets[:80]
+                if mm_coder["ok_docs"]:
+                    usr_payload["feishu_prd_docs"] = [
+                        {"title": d["title"], "url": d["url"], "content": d["content"]}
+                        for d in mm_coder["ok_docs"]
+                    ]
                 if eng_ctx["engineering_rules"]:
                     usr_payload["project_engineering_rules"] = eng_ctx["engineering_rules"]
                 if eng_ctx["business_rules"]:
@@ -3001,6 +3037,7 @@ def run_subtask_ai_round(
                     model_tier="primary",
                     stage="code_gen",
                     usage_ctx=_usage_ctx_base,
+                    images=mm_coder["image_data_urls"] or None,
                 )
                 _llm_ms = int((time.monotonic() - _t_llm0) * 1000)
 
@@ -5548,19 +5585,20 @@ def _triage_bug_subtasks(req: dict[str, Any], subs: list[dict[str, Any]], bug_ti
             "2. 归因文案必须直白紧凑（去掉 AI 客套废话，2~3 句说清），明确区分「确认事实（现象/契约/代码职责）」与「推测原因（若尚未证实须标注“推测”）」。\n"
             '严格输出 JSON：{"subtask_ids": ["uuid1"], "reason": "【确认事实】...；【推测归因】..."}'
         )
-        usr_prompt = json.dumps(
-            {
-                "requirement_title": req["title"],
-                "api_contract": req.get("api_contract") or {},
-                "bug_title": bug_title,
-                "bug_description": bug_desc,
-                "subtasks": [
-                    {"subtask_id": str(s["id"]), "project_label": s["project_label"], "project_path": s["project_path"], "spec": s["subtask_spec"]}
-                    for s in subs
-                ],
-            },
-            ensure_ascii=False,
-        )
+        mm_bug = feishu_multimodal.enrich_context(f"{bug_title}\n{bug_desc}", _load_settings())
+        triage_obj: dict[str, Any] = {
+            "requirement_title": req["title"],
+            "api_contract": req.get("api_contract") or {},
+            "bug_title": bug_title,
+            "bug_description": bug_desc,
+            "subtasks": [
+                {"subtask_id": str(s["id"]), "project_label": s["project_label"], "project_path": s["project_path"], "spec": s["subtask_spec"]}
+                for s in subs
+            ],
+        }
+        if mm_bug["ok_docs"]:
+            triage_obj["feishu_prd_docs"] = [{"title": d["title"], "content": d["content"][:6000]} for d in mm_bug["ok_docs"]]
+        usr_prompt = json.dumps(triage_obj, ensure_ascii=False)
         res = _call_llm_json(
             sys_prompt,
             usr_prompt,
@@ -5568,6 +5606,7 @@ def _triage_bug_subtasks(req: dict[str, Any], subs: list[dict[str, Any]], bug_ti
             model_tier="fast",
             stage="defect_triage",
             usage_ctx={"requirement_id": str(req.get("id") or ""), "requirement_code": str(req.get("code") or "")},
+            images=mm_bug["image_data_urls"] or None,
         )
         picked = [str(x) for x in (res.get("subtask_ids") or []) if str(x) in valid]
         if picked:
@@ -7575,13 +7614,29 @@ def answer_project_question_readonly(
         "5. 【改代码引导】如果用户的问题涉及代码缺陷或需要改动代码，请在回答最后另起一行附上：\n"
         "💡 以上为只读分析，未修改代码。如需 AI 实际修改，请 @我 发送「FDE 创建缺陷 FDE-AUTO <需求或修复说明>」或在 FDE 需求看板登记测试 Bug。"
     )
+    mm_qa = feishu_multimodal.enrich_context(q, _load_settings())
+    doc_section = ""
+    if mm_qa["ok_docs"]:
+        doc_section = "\n\n========== 关联飞书云文档正文 ==========\n" + "\n\n".join(
+            f"### {d['title']} ({d['url']})\n{d['content'][:8000]}" for d in mm_qa["ok_docs"]
+        )
+    elif mm_qa["doc_warnings"]:
+        doc_section = "\n\n[飞书文档读取提示] " + "；".join(mm_qa["doc_warnings"])
     usr_prompt = (
         f"提问人：{sender_name or '群成员'}\n"
-        f"群提问内容：\n{q}\n\n"
+        f"群提问内容：\n{q}{doc_section}\n\n"
         f"========== 当前项目只读上下文 ==========\n"
         f"{context_snapshot}"
     )
-    answer = _call_llm_text(sys_prompt, usr_prompt, timeout=50.0, reasoning_effort="low", model_tier="fast", stage="feishu_qa")
+    answer = _call_llm_text(
+        sys_prompt,
+        usr_prompt,
+        timeout=50.0,
+        reasoning_effort="low",
+        model_tier="fast",
+        stage="feishu_qa",
+        images=mm_qa["image_data_urls"] or None,
+    )
     return {"mode": "read-only-qa", "answer": answer}
 
 

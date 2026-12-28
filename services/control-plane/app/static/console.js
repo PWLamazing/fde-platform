@@ -5669,6 +5669,31 @@ if ($('form-new-req')) {
     fileInputEl: $('req-new-attach-input'),
     triggerBtnEl: $('btn-req-new-attach'),
   });
+  $('btn-req-preview-feishu-doc')?.addEventListener('click', async () => {
+    const txt = String($('req-new-desc')?.value || '').trim();
+    const box = $('req-feishu-doc-preview');
+    if (!box) return;
+    if (!txt) {
+      showToast('请先在需求说明中粘贴飞书云文档或知识库链接', true);
+      return;
+    }
+    box.style.display = 'block';
+    box.textContent = '正在调用飞书开放接口预检文档...';
+    try {
+      const res = await apiPost('/api/product/feishu-doc/preview', { text: txt });
+      const docs = res.docs || [];
+      if (!docs.length) {
+        box.innerHTML = `<span style="color:var(--text-muted);">${esc(res.message || '未检测到飞书文档链接')}</span>`;
+        return;
+      }
+      box.innerHTML = docs.map(d => d.ok
+        ? `<div style="margin-bottom:4px;"><span style="color:#16a34a;font-weight:600;">✅ 已读取：${esc(d.title || '飞书文档')}</span>（${Number(d.chars || 0)} 字）<div style="color:var(--text-muted);margin-top:2px;">${esc((d.preview || '').slice(0, 140))}...</div></div>`
+        : `<div style="color:#dc2626;">⚠️ ${esc(d.url || '')}：${esc(d.error || '读取失败')}</div>`
+      ).join('');
+    } catch (err) {
+      box.innerHTML = `<span style="color:#dc2626;">预检失败：${esc(err.message)}</span>`;
+    }
+  });
   $('form-new-req').addEventListener('submit', async e => {
     e.preventDefault();
     const btn = $('btn-submit-new-req');

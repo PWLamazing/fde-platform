@@ -3697,3 +3697,35 @@ def product_llm_usage(
     """Return aggregated LLM token consumption, cache hit rate, model tier split, and recent calls."""
     from . import requirement_engine
     return requirement_engine.get_llm_usage_summary(days=days, requirement_id=requirement_id)
+
+
+class FeishuDocPreviewPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=20000)
+
+
+@router.post("/feishu-doc/preview")
+def product_feishu_doc_preview(body: FeishuDocPreviewPayload):
+    """FR-007: Preview Feishu Cloud Doc / Wiki links detected in text before creating a requirement."""
+    from . import feishu_multimodal
+    settings = _load_system_settings()
+    refs = feishu_multimodal.extract_feishu_doc_refs(body.text)
+    if not refs:
+        return {"ok": True, "docs": [], "message": "未在输入中检测到飞书云文档或知识库链接（feishu.cn/docx 或 /wiki）"}
+    docs = [feishu_multimodal.fetch_feishu_doc(ref, settings) for ref in refs]
+    ok_cnt = sum(1 for d in docs if d.get("ok"))
+    return {
+        "ok": ok_cnt > 0,
+        "docs": [
+            {
+                "url": d.get("url"),
+                "title": d.get("title"),
+                "ok": bool(d.get("ok")),
+                "chars": int(d.get("chars") or 0),
+                "preview": str(d.get("content") or "")[:300],
+                "error": str(d.get("error") or ""),
+            }
+            for d in docs
+        ],
+        "message": f"成功读取 {ok_cnt}/{len(docs)} 篇飞书文档" if ok_cnt else (docs[0].get("error") or "飞书文档读取失败"),
+    }

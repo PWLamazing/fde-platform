@@ -11,11 +11,20 @@ from typing import Any
 
 
 _PY_ROUTE_PATTERNS = [
-    re.compile(r"""@(?:app|router)\.(get|post|put|delete|patch)\(\s*['"]([^'"]+)['"]""", re.IGNORECASE),
+    re.compile(r"""@(?:app|router|\w+_router)\.(get|post|put|delete|patch)\(\s*['"]([^'"]+)['"]""", re.IGNORECASE),
     re.compile(r"""path\s*==\s*['"](/api/[^'"\s]+)['"]"""),
     re.compile(r"""path\.startswith\(\s*['"](/api/[^'"\s]+)['"]"""),
     re.compile(r"""['"](/api/[A-Za-z0-9_./{}-]+)['"]"""),
 ]
+
+_PY_INCLUDE_PREFIX_RE = re.compile(
+    r"""include_router\(\s*[A-Za-z0-9_.]+\s*,[^)]*prefix\s*=\s*['"]([^'"]+)['"]""",
+    re.IGNORECASE | re.DOTALL,
+)
+_PY_DECORATOR_ROUTE_RE = re.compile(
+    r"""@(?:app|router|\w+_router)\.(?:get|post|put|delete|patch)\(\s*['"]([^'"]+)['"]""",
+    re.IGNORECASE,
+)
 
 _JS_API_PATTERNS = [
     re.compile(r"""(?:fetch|buildUrl|apiGet|apiPost|apiPut|apiDelete)\(\s*['"`]((?:/api/|https?://[^'"`]+/api/)[^'"`?$\s]+)['"`]"""),
@@ -29,12 +38,16 @@ def _normalize_route(raw: str) -> str:
     if "://" in p:
         idx = p.find("/api/")
         p = p[idx:] if idx >= 0 else p
-    p = p.split("?", 1)[0].rstrip("/")
+    p = p.split("?", 1)[0]
+    p = re.sub(r"/{2,}", "/", p).rstrip("/")
     return p or "/"
 
 
 def extract_backend_routes(files: dict[str, str]) -> set[str]:
     routes: set[str] = set()
+    include_prefixes: set[str] = set()
+    relative_routes: set[str] = set()
+
     for path, content in (files or {}).items():
         low = path.lower()
         if low.startswith("tests/") or "/tests/" in low or not low.endswith(".py"):
@@ -45,6 +58,31 @@ def extract_backend_routes(files: dict[str, str]) -> set[str]:
                 raw = m.group(2) if m.lastindex and m.lastindex >= 2 else m.group(1)
                 if raw.startswith("/api/"):
                     routes.add(_normalize_route(raw))
+        for m in _PY_INCLUDE_PREFIX_RE.finditer(txt):
+            pref = _normalize_route(m.group(1))
+            if pref.startswith("/"):
+                include_prefixes.add(pref)
+        for m in _PY_DECORATOR_ROUTE_RE.finditer(txt):
+            sub = str(m.group(1) or "").strip()
+            if sub.startswith("/") and not sub.startswith("/api/"):
+                relative_routes.add(sub)
+
+    # Combine modular FastAPI/Flask router prefixes (e.g. prefix="/api" + @router.get("/list") -> "/api/list")
+    if include_prefixes and relative_routes:
+        api_prefixes = {p for p in include_prefixes if p == "/api" or p.startswith("/api/")}
+        v1_prefixes = {p for p in include_prefixes if p.startswith("/v")}
+        for pref in include_prefixes:
+            for sub in relative_routes:
+                combined = _normalize_route(f"{pref}/{sub.lstrip('/')}")
+                if combined.startswith("/api/"):
+                    routes.add(combined)
+                for ap in api_prefixes:
+                    routes.add(_normalize_route(f"{ap}/{pref.lstrip('/')}/{sub.lstrip('/')}"))
+                    for vp in v1_prefixes:
+                        routes.add(_normalize_route(f"{ap}/{vp.lstrip('/')}/{pref.lstrip('/')}/{sub.lstrip('/')}"))
+        for ap in api_prefixes:
+            for sub in relative_routes:
+                routes.add(_normalize_route(f"{ap}/{sub.lstrip('/')}"))
     return routes
 
 

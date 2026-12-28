@@ -379,11 +379,18 @@ def _run_browser_ui_check(
                     else None,
                 )
                 try:
-                    page.goto(url, wait_until="networkidle", timeout=timeout_ms)
+                    page.goto(url, wait_until="load", timeout=timeout_ms)
                 except Exception:
                     page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-                    page.wait_for_timeout(1500)
-                page.wait_for_timeout(600)
+                # Wait for SPA hydration (Vue/React mount) instead of failing early on empty root div
+                try:
+                    page.wait_for_function(
+                        "() => document.body && document.body.innerText && document.body.innerText.trim().length > 0",
+                        timeout=8000,
+                    )
+                except Exception:
+                    pass
+                page.wait_for_timeout(800)
                 page_title = str(page.title() or "").strip()
                 try:
                     body_text = str(page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText.trim() : ''") or "")

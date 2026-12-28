@@ -208,7 +208,7 @@ services:
     volumes:
       - setup:/etc/fde/setup:ro
       - control-config:/etc/fde/control:ro
-      - console-config:/etc/fde/console:ro
+      - console-config:/etc/fde/console:rw
       - broker-config:/etc/fde/broker:ro
       - supervisor-config:/etc/fde/supervisor:ro
       - feishu-config:/etc/fde/feishu:ro

@@ -7,8 +7,8 @@
   <title>Feishu-Driven Engineering · 全网页化产品总控台</title>
   <link rel="icon" type="image/svg+xml"
     href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%233370ff'/%3E%3Cpath d='M6 10.5L16 5l10 5.5v11L16 27 6 21.5v-11z' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linejoin='round'/%3E%3Cpath d='M12 16l3 3 5.5-5.5' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/console.css?v=20261228a">
-  <script src="/static/console.js?v=20261228a" defer></script>
+  <link rel="stylesheet" href="/static/console.css?v=20261228b">
+  <script src="/static/console.js?v=20261228b" defer></script>
 </head>
 
 <body>
@@ -544,16 +544,29 @@
 
             <div id="registered-projects-grid" class="managed-proj-grid"></div>
 
-            <!-- Collapsible New Project Registration Panel -->
+            <!-- Collapsible New Project Registration Panel (FR-009 One-Click Onboarding Wizard) -->
             <div id="new-project-panel" class="new-project-drawer" hidden>
               <div class="card-header" style="margin-bottom:12px;">
                 <div>
-                  <h4 style="margin:0;font-size:15px;">接入新 GitLab 项目</h4>
-                  <p class="card-sub">在线校验 GitLab 仓库与受保护分支；白名单支持子目录（如 <code class="mono">src/</code>）或根目录具体文件名（如 <code
-                      class="mono">server.py</code>、<code class="mono">index.html</code>），<strong>请勿填 /</strong>。</p>
+                  <h4 style="margin:0;font-size:15px;">🚀 一键接入新 GitLab 项目向导</h4>
+                  <p class="card-sub">选择 GitLab 仓库后自动识别技术栈、白名单目录、沙盒测试命令、成员 UID 与默认镜像摘要，可一次性完成启用与业务项目绑定。</p>
                 </div>
                 <button id="btn-close-new-project" type="button" class="btn btn-ghost btn-sm">收起</button>
               </div>
+
+              <!-- FR-009 Smart GitLab Repo Picker Bar -->
+              <div style="margin-bottom:14px;padding:12px 14px;background:var(--surface-sub);border:1px solid var(--border-card);border-radius:10px;">
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                  <span style="font-weight:600;font-size:13px;">🔍 第一步：从 GitLab 选择仓库</span>
+                  <select id="reg-gitlab-picker" style="flex:1;min-width:240px;">
+                    <option value="">点击右侧「刷新 GitLab 列表」加载可接入仓库...</option>
+                  </select>
+                  <button id="btn-reg-discover" type="button" class="btn btn-outline btn-sm">刷新 GitLab 列表</button>
+                  <button id="btn-reg-inspect" type="button" class="btn btn-primary btn-sm">✨ 自动识别填充</button>
+                </div>
+                <div id="reg-detect-banner" class="card-sub" style="margin-top:8px;" hidden></div>
+              </div>
+
               <div class="panel-grid-equal">
                 <form id="register-form" class="stack-form">
                   <div class="form-row-2">
@@ -574,7 +587,7 @@
                   </div>
 
                   <div class="field-label">
-                    <span>允许 AI 修改的白名单目录/文件 <span class="hint">（输入如 src/、tests/、server.py 后按回车添加，严禁填 /）</span></span>
+                    <span>允许 AI 修改的白名单目录/文件 <span class="hint">（自动识别填充，可按回车补充，严禁填 /）</span></span>
                     <div id="reg-paths-editor" class="chip-editor"></div>
                     <input type="hidden" name="allowed_paths" value="src/">
                   </div>
@@ -585,7 +598,9 @@
                       <button type="button" class="btn btn-outline btn-sm" data-cmd-preset="npm run build">Vue /
                         Node</button>
                       <button type="button" class="btn btn-outline btn-sm"
-                        data-cmd-preset="python3 -m unittest discover -s . -p test_*.py">Python 单测</button>
+                        data-cmd-preset="python3 -m pytest -p no:cacheprovider -W ignore::DeprecationWarning -q tests">Python Pytest</button>
+                      <button type="button" class="btn btn-outline btn-sm"
+                        data-cmd-preset="python3 -m unittest discover -s . -p test_*.py">Python Unittest</button>
                       <button type="button" class="btn btn-outline btn-sm" data-cmd-preset="go test ./...">Go</button>
                       <button type="button" class="btn btn-outline btn-sm" data-cmd-preset="mvn test">Java
                         Maven</button>
@@ -595,35 +610,64 @@
 
                   <div class="form-row-2">
                     <label class="field-label">默认负责人 GitLab UID (Owner, Developer 30+)
-                      <input type="number" name="owner_id" min="1" required placeholder="例如 42">
+                      <input type="number" name="owner_id" min="1" required placeholder="自动识别或手动输入">
+                      <select id="reg-owner-pick" style="margin-top:4px;font-size:12px;" hidden></select>
                     </label>
                     <label class="field-label">默认审核人 GitLab UID (Reviewer, Maintainer 40+)
-                      <input type="number" name="reviewer_id" min="1" required placeholder="例如 41">
+                      <input type="number" name="reviewer_id" min="1" required placeholder="自动识别或手动输入">
+                      <select id="reg-reviewer-pick" style="margin-top:4px;font-size:12px;" hidden></select>
                     </label>
                   </div>
 
-                  <label id="register-image-label" class="field-label" hidden>独立测试容器镜像摘要 (SHA-256)
-                    <input type="text" name="test_image_digest" class="mono" placeholder="sha256:64位十六进制镜像摘要">
+                  <div class="form-row-2">
+                    <label class="field-label">归属业务项目（可选，登记后自动加入该前后端项目组）
+                      <select id="reg-app-group-select" name="app_group_id">
+                        <option value="">暂不绑定业务项目</option>
+                      </select>
+                    </label>
+                    <label class="field-label">GitLab 项目写权限 Token（可选，自动写入 Broker，不回显）
+                      <input type="password" name="publication_token" autocomplete="off" placeholder="glpat-...（留空则沿用已有配置）">
+                    </label>
+                  </div>
+
+                  <div class="form-row-2">
+                    <label class="field-label">测试环境 Jenkins Job（可选）
+                      <input type="text" name="test_jenkins_job" placeholder="例如 vfa-front-test-deploy">
+                    </label>
+                    <label class="field-label">测试环境预览地址（可选，供 Phase B 浏览器巡检）
+                      <input type="url" name="test_preview_url" placeholder="http://192.168.22.206:18580/">
+                    </label>
+                  </div>
+
+                  <label id="register-image-label" class="field-label" hidden>独立测试容器镜像摘要 (SHA-256，留空自动使用平台默认沙盒镜像)
+                    <input type="text" name="test_image_digest" class="mono" placeholder="自动读取平台默认沙盒镜像 SHA-256">
                   </label>
 
                   <label class="field-label">登记说明
-                    <input type="text" name="reason" value="通过 FDE 管理后台接入项目并配置目录边界" required>
+                    <input type="text" name="reason" value="通过 FDE 一键接入向导接入项目并配置目录边界" required>
+                  </label>
+
+                  <input type="hidden" name="enabled_skill_ids" value="">
+
+                  <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;padding:8px 10px;border-radius:8px;background:var(--surface-sub);border:1px solid var(--border-card);">
+                    <input type="checkbox" name="enable_immediately" checked style="width:auto;margin:0;">
+                    <span><strong>登记后立即启用 FDE v2</strong>（自动装配推荐 Skill 并扫描仓库公共方法库）</span>
                   </label>
 
                   <div style="display:flex;gap:10px;flex-wrap:wrap;">
                     <button type="submit" class="btn btn-primary">执行 GitLab 连通性预检</button>
                     <button type="submit" id="register-apply" value="apply" class="btn btn-secondary"
-                      hidden>正式登记项目（默认禁用自动执行）</button>
+                      hidden>🚀 一键正式登记并生效</button>
                   </div>
                 </form>
 
                 <div class="form-section" style="margin:0;">
-                  <h4 class="form-section-title">预检核验报告与三角色 SSH 隔离方案</h4>
+                  <h4 class="form-section-title">预检核验报告与一键接入摘要</h4>
                   <p class="card-sub" style="margin-top:-4px;">遵循最小权限原则：Worker / Supervisor 只读，Broker 仅负责推送草稿分支</p>
                   <div id="register-summary-wrap">
                     <div class="empty-state" style="padding:36px 16px;">
-                      <h4>等待执行项目预检</h4>
-                      <p>填写左侧项目信息并点击「执行 GitLab 连通性预检」，系统将实时校验仓库路径、受保护分支与白名单合规性。</p>
+                      <h4>等待选择仓库或执行预检</h4>
+                      <p>在上方下拉框选择 GitLab 仓库并点击「✨ 自动识别填充」，系统将自动分析目录结构、技术栈、测试命令与项目成员，零配置接入。</p>
                     </div>
                   </div>
                   <details class="dev-drawer" style="margin-top:12px;">

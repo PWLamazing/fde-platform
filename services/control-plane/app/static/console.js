@@ -1860,7 +1860,13 @@ $('btn-toggle-new-project')?.addEventListener('click', () => {
   const panel = $('new-project-panel');
   if (!panel) return;
   panel.hidden = !panel.hidden;
-  if (!panel.hidden) panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  if (!panel.hidden) {
+    populateRegisterAppGroupSelect();
+    if (!state.gitlabDiscoveredLoaded) {
+      discoverGitLabRepos();
+    }
+    panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
 });
 $('btn-close-new-project')?.addEventListener('click', () => {
   const panel = $('new-project-panel');
@@ -2026,7 +2032,146 @@ $('btn-run-route-sim').addEventListener('click', async () => {
   }
 });
 
-// ---------------- Tab 4: Project Registration Wizard ----------------
+// ---------------- Tab 4: Project Registration Wizard (FR-009 One-Click Onboarding) ----------------
+state.gitlabDiscoveredLoaded = false;
+state.gitlabDiscoveredRepos = [];
+
+function populateRegisterAppGroupSelect() {
+  const sel = $('reg-app-group-select');
+  if (!sel) return;
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">暂不绑定业务项目</option>' +
+    (state.appGroups || []).map(g =>
+      `<option value="${esc(g.id)}">${esc(g.name)} (${esc(g.code)}) · ${esc((g.project_ids || []).length)} 个仓库</option>`
+    ).join('');
+  if (cur) sel.value = cur;
+}
+
+async function discoverGitLabRepos() {
+  const sel = $('reg-gitlab-picker');
+  const btn = $('btn-reg-discover');
+  if (!sel) return;
+  if (btn) { btn.disabled = true; btn.textContent = '加载中...'; }
+  sel.innerHTML = '<option value="">正在从 GitLab 拉取仓库列表...</option>';
+  try {
+    const res = await apiGet('/api/product/gitlab/discover');
+    const items = res.items || [];
+    state.gitlabDiscoveredRepos = items;
+    state.gitlabDiscoveredLoaded = true;
+    if (!items.length) {
+      sel.innerHTML = '<option value="">未发现可访问的 GitLab 仓库（请检查系统设置中的 GitLab Token）</option>';
+      return;
+    }
+    const unregistered = items.filter(x => !x.already_registered);
+    const registered = items.filter(x => x.already_registered);
+    let html = '<option value="">-- 请选择要接入的 GitLab 仓库 --</option>';
+    if (unregistered.length) {
+      html += '<optgroup label="可接入的新仓库">' + unregistered.map(r =>
+        `<option value="${esc(r.id)}">[#${esc(r.id)}] ${esc(r.path_with_namespace)} (默认分支: ${esc(r.default_branch)})</option>`
+      ).join('') + '</optgroup>';
+    }
+    if (registered.length) {
+      html += '<optgroup label="已接入 FDE 的仓库（可用于技术栈预检参考）">' + registered.map(r =>
+        `<option value="${esc(r.id)}">[已接入 #${esc(r.id)}] ${esc(r.path_with_namespace)} · ${esc(r.fde_label)}</option>`
+      ).join('') + '</optgroup>';
+    }
+    sel.innerHTML = html;
+    showToast(`已发现 ${items.length} 个 GitLab 仓库（其中 ${unregistered.length} 个未接入）`);
+  } catch (err) {
+    sel.innerHTML = '<option value="">读取 GitLab 仓库失败，请稍后重试或手动填写</option>';
+    showToast('读取 GitLab 仓库列表失败: ' + err.message, true);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '刷新 GitLab 列表'; }
+  }
+}
+
+async function inspectSelectedGitLabRepo() {
+  const sel = $('reg-gitlab-picker');
+  const gpid = Number(sel?.value || 0);
+  if (!gpid) {
+    showToast('请先在下拉框选择一个 GitLab 仓库', true);
+    return;
+  }
+  const btn = $('btn-reg-inspect');
+  const banner = $('reg-detect-banner');
+  if (btn) { btn.disabled = true; btn.textContent = '识别中...'; }
+  try {
+    const d = await apiGet(`/api/product/gitlab/inspect/${encodeURIComponent(gpid)}`);
+    const form = $('register-form');
+    const det = d.detected || {};
+    form.elements.gitlab_project_id.value = d.gitlab_project_id;
+    form.elements.repository.value = d.repository || '';
+    form.elements.default_branch.value = d.default_branch || 'main';
+    form.elements.label.value = d.name || (d.repository || '').split('/').pop() || '';
+    const recPaths = det.recommended_allowed_paths || ['src/'];
+    state.chipEditors.regPaths.setValues(recPaths.join(','));
+    const recCmd = Array.isArray(det.recommended_command) ? det.recommended_command.join(' ') : 'npm run build';
+    form.elements.command.value = recCmd;
+    if (d.recommended_owner_id) form.elements.owner_id.value = d.recommended_owner_id;
+    if (d.recommended_reviewer_id) form.elements.reviewer_id.value = d.recommended_reviewer_id;
+    if (form.elements.test_image_digest && d.default_image_digest) {
+      form.elements.test_image_digest.value = d.default_image_digest;
+    }
+    if (form.elements.enabled_skill_ids) {
+      form.elements.enabled_skill_ids.value = JSON.stringify(det.recommended_skills || []);
+    }
+
+    // Populate member quick-pick dropdowns
+    const members = d.members || [];
+    const ownerPick = $('reg-owner-pick');
+    const revPick = $('reg-reviewer-pick');
+    if (ownerPick && members.length) {
+      ownerPick.innerHTML = '<option value="">快捷选择仓库成员 (Developer 30+)...</option>' +
+        members.map(m => `<option value="${esc(m.id)}">@${esc(m.username)} · ${esc(m.name)} (${esc(m.role_label)} · UID ${esc(m.id)})</option>`).join('');
+      ownerPick.value = String(d.recommended_owner_id || '');
+      ownerPick.hidden = false;
+    }
+    const maintainers = members.filter(m => Number(m.access_level || 0) >= 40);
+    if (revPick && maintainers.length) {
+      revPick.innerHTML = '<option value="">快捷选择审核人 (Maintainer 40+)...</option>' +
+        maintainers.map(m => `<option value="${esc(m.id)}">@${esc(m.username)} · ${esc(m.name)} (${esc(m.role_label)} · UID ${esc(m.id)})</option>`).join('');
+      revPick.value = String(d.recommended_reviewer_id || '');
+      revPick.hidden = false;
+    }
+
+    if (banner) {
+      const brPill = d.branch_protected
+        ? `<span class="pill pill-ok">分支 ${esc(d.default_branch)} 已受保护</span>`
+        : `<span class="pill pill-err">⚠️ 分支 ${esc(d.default_branch)} 尚未在 GitLab 开启分支保护</span>`;
+      const tokPill = d.has_broker_token
+        ? '<span class="pill pill-ok">Broker 已配置写 Token</span>'
+        : '<span class="pill pill-warn">建议填写下方写权限 Token 以便自动创建 MR</span>';
+      const regPill = d.already_registered
+        ? `<span class="pill pill-warn">该仓库已接入 (FDE #${esc(d.fde_project_id)})</span>`
+        : '<span class="pill pill-info">新仓库 · 可一键登记</span>';
+      banner.hidden = false;
+      banner.innerHTML = `
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <span class="pill pill-ok">识别技术栈：${esc(det.stack || '通用仓库')}</span>
+          ${brPill}
+          ${tokPill}
+          ${regPill}
+          <span style="font-size:12px;color:var(--ink-secondary);">已自动装配 ${esc((det.recommended_skills || []).length)} 个推荐 Skill 与默认沙盒镜像摘要</span>
+        </div>
+      `;
+    }
+    showToast(`已识别为「${det.stack || '通用仓库'}」并自动填充表单，可直接预检或一键登记`);
+  } catch (err) {
+    showToast('自动识别仓库失败: ' + err.message, true);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '✨ 自动识别填充'; }
+  }
+}
+
+$('btn-reg-discover')?.addEventListener('click', discoverGitLabRepos);
+$('btn-reg-inspect')?.addEventListener('click', inspectSelectedGitLabRepo);
+$('reg-owner-pick')?.addEventListener('change', e => {
+  if (e.target.value) $('register-form').elements.owner_id.value = e.target.value;
+});
+$('reg-reviewer-pick')?.addEventListener('change', e => {
+  if (e.target.value) $('register-form').elements.reviewer_id.value = e.target.value;
+});
+
 document.querySelectorAll('[data-cmd-preset]').forEach(btn => {
   btn.addEventListener('click', () => {
     $('register-form').elements.command.value = btn.dataset.cmdPreset;
@@ -2043,7 +2188,14 @@ $('register-form').addEventListener('submit', async e => {
   }
   const sum = $('register-summary-wrap');
   const out = $('register-output');
-  sum.innerHTML = '<div class="pill pill-info">正在连接 GitLab 核验仓库与受保护分支...</div>';
+  const isApply = e.submitter?.value === 'apply';
+  sum.innerHTML = `<div class="pill pill-info">${isApply ? '正在执行一键正式登记、装配 Skill 与扫描仓库...' : '正在连接 GitLab 核验仓库与受保护分支...'}</div>`;
+  let skillIds = [];
+  try {
+    const rawSkills = String(fd.get('enabled_skill_ids') || '').trim();
+    if (rawSkills) skillIds = JSON.parse(rawSkills);
+  } catch (_) { skillIds = []; }
+  const appGroupRaw = String(fd.get('app_group_id') || '').trim();
   try {
     const res = await apiPost('/api/product/projects/register', {
       gitlab_project_id: Number(fd.get('gitlab_project_id')),
@@ -2052,34 +2204,56 @@ $('register-form').addEventListener('submit', async e => {
       label: String(fd.get('label') || '').trim(),
       allowed_paths: paths,
       model_paths: paths,
-      command: String(fd.get('command') || '').trim().split(/\s+/),
+      command: String(fd.get('command') || '').trim().split(/\s+/).filter(Boolean),
       owner_id: Number(fd.get('owner_id')),
       reviewer_id: Number(fd.get('reviewer_id')),
       reason: String(fd.get('reason') || '').trim(),
       test_image_digest: String(fd.get('test_image_digest') || '').trim() || null,
-      apply: e.submitter?.value === 'apply',
+      publication_token: String(fd.get('publication_token') || '').trim(),
+      enable_immediately: Boolean(e.target.elements.enable_immediately?.checked),
+      app_group_id: appGroupRaw ? Number(appGroupRaw) : null,
+      test_jenkins_job: String(fd.get('test_jenkins_job') || '').trim(),
+      test_preview_url: String(fd.get('test_preview_url') || '').trim(),
+      enabled_skill_ids: Array.isArray(skillIds) ? skillIds : [],
+      apply: isApply,
     });
     out.textContent = JSON.stringify(res, null, 2);
     const gl = res.gitlab_verified || {};
+    const extraNotes = [];
+    if (res.broker_token_note) extraNotes.push(`<div>• <strong>Broker 写权限</strong>：${esc(res.broker_token_note)}</div>`);
+    if (res.app_group_bound) extraNotes.push(`<div>• <strong>归属业务项目</strong>：已自动加入「${esc(res.app_group_bound)}」</div>`);
+    if (res.catalog_scanned_count > 0) extraNotes.push(`<div>• <strong>公共方法资产库</strong>：已自动扫描并入库 ${esc(res.catalog_scanned_count)} 条可复用方法</div>`);
     sum.innerHTML = `
       <div class="summary-grid">
         <div class="summary-cell"><div class="k">核验状态</div><div class="v"><span class="pill pill-ok">${esc(res.status || 'verified')}</span></div></div>
-        <div class="summary-cell"><div class="k">仓库路径</div><div class="v mono">${esc(gl.path_with_namespace || fd.get('repository'))}</div></div>
+        <div class="summary-cell"><div class="k">仓库路径</div><div class="v mono">${esc(gl.path_with_namespace || res.repository || fd.get('repository'))}</div></div>
         <div class="summary-cell"><div class="k">分支保护</div><div class="v">${gl.branch_protected === false ? '<span class="pill pill-err">未保护</span>' : '<span class="pill pill-ok">已受保护</span>'}</div></div>
-        <div class="summary-cell"><div class="k">分支基线 SHA</div><div class="v mono">${esc((gl.head_sha || '已校验').slice(0, 12))}</div></div>
+        <div class="summary-cell"><div class="k">分支基线 SHA</div><div class="v mono">${esc((gl.head_sha || res.observed_branch_sha || '已校验').slice(0, 12))}</div></div>
       </div>
       <div class="proj-item">
-        <h4>三角色 SSH 隔离规划</h4>
+        <h4>${isApply ? '一键接入完成摘要' : '三角色 SSH / Token 隔离规划'}</h4>
         <div class="proj-meta">
+          ${extraNotes.length ? extraNotes.join('') : `
           <div>• <strong>Worker 只读密钥</strong>：仅用于拉取源码与分析修改</div>
           <div>• <strong>Supervisor 独立测试密钥</strong>：用于干净容器复测与加密签名</div>
-          <div>• <strong>Broker 发布密钥</strong>：仅限推送 Draft MR 草稿分支，无权直接推送受保护主分支</div>
+          <div>• <strong>Broker 发布凭证</strong>：仅限推送 Draft MR 草稿分支，无权直接推送受保护主分支</div>`}
         </div>
       </div>
     `;
-    const isRegistered = res.status === 'registered-disabled' || res.status === 'already-registered';
-    showToast(isRegistered ? '项目已登记成功，可直接配置模块分工！' : 'GitLab 项目连通性预检通过');
+    const isRegistered = ['registered-enabled', 'registered-disabled', 'already-registered'].includes(res.status);
+    if (isApply && e.target.elements.publication_token) {
+      e.target.elements.publication_token.value = '';
+    }
+    showToast(
+      res.status === 'registered-enabled'
+        ? '项目已一键接入并启用 FDE v2，可直接接收飞书/看板需求！'
+        : (isRegistered ? '项目已登记成功，可直接配置模块分工！' : 'GitLab 项目连通性预检通过')
+    );
     await loadOverview();
+    if (isRegistered) {
+      if (typeof loadAppGroups === 'function') await loadAppGroups();
+      state.gitlabDiscoveredLoaded = false;
+    }
     if (isRegistered && res.project_id) {
       if ($('matrix-project-select')) $('matrix-project-select').value = String(res.project_id);
       if ($('standards-project-select')) $('standards-project-select').value = String(res.project_id);

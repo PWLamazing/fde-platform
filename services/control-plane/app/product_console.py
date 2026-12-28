@@ -563,6 +563,13 @@ class WebProjectRegistrationRequest(BaseModel):
     test_image_digest: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
     reason: str = Field(default="通过 FDE Web 产品总控台登记项目", min_length=1, max_length=240)
     apply: bool = False
+    # FR-009: One-click onboarding extensions
+    publication_token: str = Field(default="", max_length=240)
+    enable_immediately: bool = False
+    app_group_id: int | None = Field(default=None, ge=1)
+    test_jenkins_job: str = Field(default="", max_length=120)
+    test_preview_url: str = Field(default="", max_length=300)
+    enabled_skill_ids: list[str] = Field(default_factory=list, max_length=30)
 
 
 def _humanize_registration_error(exc: Exception) -> str:
@@ -883,10 +890,143 @@ def product_update_project(project_id: int, body: ProjectBoundaryUpdateRequest):
     }
 
 
+@router.get("/gitlab/discover")
+def product_gitlab_discover():
+    """FR-009: Discover accessible GitLab repositories and annotate existing FDE registrations."""
+    try:
+        gl_projects = _gitlab_get("/api/v4/projects?membership=true&archived=false&per_page=50&order_by=last_activity_at")
+    except Exception as exc:
+        raise HTTPException(503, f"读取 GitLab 仓库列表失败: {exc}") from None
+    existing_rows = _db_query("SELECT id, gitlab_project_id, path, label FROM projects")
+    by_gpid = {int(r["gitlab_project_id"]): r for r in existing_rows}
+    items = []
+    for gp in (gl_projects if isinstance(gl_projects, list) else []):
+        gpid = gp.get("id")
+        if not isinstance(gpid, int):
+            continue
+        reg = by_gpid.get(gpid)
+        items.append({
+            "id": gpid,
+            "name": str(gp.get("name") or ""),
+            "path_with_namespace": str(gp.get("path_with_namespace") or ""),
+            "default_branch": str(gp.get("default_branch") or "main"),
+            "description": str(gp.get("description") or ""),
+            "last_activity_at": str(gp.get("last_activity_at") or ""),
+            "already_registered": reg is not None,
+            "fde_project_id": int(reg["id"]) if reg else None,
+            "fde_label": str(reg["label"]) if reg else "",
+        })
+    return {"items": items, "total": len(items)}
+
+
+@router.get("/gitlab/inspect/{gitlab_project_id}")
+def product_gitlab_inspect(gitlab_project_id: int):
+    """FR-009: Inspect a GitLab project to auto-detect stack, allowed_paths, command, members, and default digest."""
+    from . import project_onboarding
+
+    try:
+        gp = _gitlab_get(f"/api/v4/projects/{int(gitlab_project_id)}")
+    except Exception as exc:
+        raise HTTPException(422, f"无法访问 GitLab 项目 #{gitlab_project_id}: {exc}") from None
+
+    repo_path = str(gp.get("path_with_namespace") or "")
+    default_branch = str(gp.get("default_branch") or "main")
+    branch_enc = urllib.parse.quote(default_branch, safe="")
+
+    branch_protected = False
+    head_sha = ""
+    try:
+        br = _gitlab_get(f"/api/v4/projects/{int(gitlab_project_id)}/repository/branches/{branch_enc}")
+        branch_protected = br.get("protected") is True
+        head_sha = str((br.get("commit") or {}).get("id") or "")
+    except Exception:
+        pass
+
+    tree_entries: list[dict] = []
+    try:
+        tree_raw = _gitlab_get(f"/api/v4/projects/{int(gitlab_project_id)}/repository/tree?ref={branch_enc}&per_page=100")
+        if isinstance(tree_raw, list):
+            tree_entries = tree_raw
+    except Exception:
+        pass
+
+    detected = project_onboarding.detect_repo_stack(tree_entries, repo_path=repo_path)
+
+    members: list[dict] = []
+    try:
+        raw_members = _gitlab_get(f"/api/v4/projects/{int(gitlab_project_id)}/members/all?per_page=50")
+        seen_uids: set[int] = set()
+        for m in (raw_members if isinstance(raw_members, list) else []):
+            uid = m.get("id")
+            uname = str(m.get("username") or "")
+            level = int(m.get("access_level") or 0)
+            if (
+                not isinstance(uid, int)
+                or uid in seen_uids
+                or m.get("state") != "active"
+                or m.get("bot") is True
+                or uname.startswith("project_")
+                or uname.casefold() in ("fde-bot", "fde-ci")
+                or level < 30
+            ):
+                continue
+            seen_uids.add(uid)
+            members.append({
+                "id": uid,
+                "username": uname,
+                "name": str(m.get("name") or uname),
+                "access_level": level,
+                "role_label": "Owner" if level >= 50 else ("Maintainer" if level >= 40 else "Developer"),
+            })
+    except Exception:
+        pass
+
+    maintainers = [m for m in members if m["access_level"] >= 40]
+    developers = [m for m in members if m["access_level"] >= 30]
+    non_maint_devs = [m for m in developers if m["access_level"] == 30]
+    rec_owner = (non_maint_devs[0]["id"] if non_maint_devs else (developers[0]["id"] if developers else None))
+    rec_reviewer = maintainers[0]["id"] if maintainers else None
+
+    has_broker_token = False
+    if product_runtime.enabled():
+        bpath = Path("/etc/fde/broker/runtime.json")
+        if bpath.is_file():
+            try:
+                bcfg = json.loads(bpath.read_text(encoding="utf-8"))
+                p_entry = (bcfg.get("projects") or {}).get(str(int(gitlab_project_id))) or {}
+                has_broker_token = bool(str(p_entry.get("publication_token") or "").strip())
+            except Exception:
+                pass
+
+    existing_rows = _db_query(
+        f"SELECT id, label FROM projects WHERE gitlab_project_id = {int(gitlab_project_id)}"
+    )
+    return {
+        "ok": True,
+        "gitlab_project_id": int(gitlab_project_id),
+        "repository": repo_path,
+        "name": str(gp.get("name") or repo_path.split("/")[-1]),
+        "default_branch": default_branch,
+        "branch_protected": branch_protected,
+        "head_sha": head_sha,
+        "already_registered": bool(existing_rows),
+        "fde_project_id": int(existing_rows[0]["id"]) if existing_rows else None,
+        "detected": detected,
+        "default_image_digest": project_onboarding.default_sandbox_image_digest(),
+        "members": members,
+        "recommended_owner_id": rec_owner,
+        "recommended_reviewer_id": rec_reviewer,
+        "has_broker_token": has_broker_token,
+    }
+
+
 @router.post("/projects/register")
-def product_register_project(body: WebProjectRegistrationRequest):
-    """Run read-only preflight or apply new project registration directly from the Web UI."""
+def product_register_project(body: WebProjectRegistrationRequest, request: Request):
+    """Run read-only preflight or apply new project registration directly from the Web UI (with FR-009 one-click onboarding)."""
+    from . import project_onboarding
+
     work_slug = body.repository.replace("/", "-")
+    resolved_digest = body.test_image_digest or project_onboarding.default_sandbox_image_digest()
     reg_payload = {
         "gitlab_project_id": body.gitlab_project_id,
         "repository": body.repository,
@@ -896,7 +1036,7 @@ def product_register_project(body: WebProjectRegistrationRequest):
         "allowed_paths": body.allowed_paths,
         "model_paths": body.model_paths,
         "worker_id": "resident-portable-worker-1",
-        "image_digest": "sha256:6b21a3fb7a2835e18ca4e148f8e71a9cf3421a4b67cd2ca6648b8473501c3a9f",
+        "image_digest": resolved_digest,
         "timeout_seconds": body.timeout_seconds,
         "owner_id": body.owner_id,
         "reviewer_id": body.reviewer_id,
@@ -906,19 +1046,166 @@ def product_register_project(body: WebProjectRegistrationRequest):
 
     if product_runtime.enabled():
         from psycopg import Error
+        from psycopg.types.json import Jsonb
         from .project_registration import Registration, register
 
-        if not body.test_image_digest:
-            raise HTTPException(422, "请填写项目独立测试镜像的 SHA-256 ID")
-        reg_payload.update(worker_id="resident-worker", image_digest=body.test_image_digest)
+        reg_payload.update(worker_id="resident-worker", image_digest=resolved_digest)
         try:
             config = Registration.model_validate_json(json.dumps(reg_payload))
             with _product_db("control") as conn:
-                return register(conn, config, _gitlab_get, apply=body.apply, expected_database="fde_control")
+                res = register(conn, config, _gitlab_get, apply=body.apply, expected_database="fde_control")
         except (Error, ValueError) as exc:
             raise HTTPException(422, _humanize_registration_error(exc)) from exc
         except Exception as exc:
             raise HTTPException(503, f"GitLab 或项目登记服务暂不可用: {exc}") from exc
+
+        if not body.apply:
+            res["resolved_image_digest"] = resolved_digest
+            return res
+
+        project_id = int(res.get("project_id") or 0)
+        actor = str(getattr(request.state, "console_user", None) or "fde-console-admin")
+
+        # FR-009 Step A: Optional Broker publication_token onboarding
+        broker_token_saved = False
+        broker_token_note = ""
+        pub_tok = body.publication_token.strip()
+        if pub_tok:
+            try:
+                import httpx
+                settings = _load_system_settings()
+                gl_base = settings["gitlab_internal_url"].rstrip("/")
+                with httpx.Client(timeout=6.0, follow_redirects=False, trust_env=False) as client:
+                    u_resp = client.get(f"{gl_base}/api/v4/user", headers={"PRIVATE-TOKEN": pub_tok})
+                    if u_resp.status_code != 200:
+                        raise ValueError(f"GitLab Token 鉴权失败 (HTTP {u_resp.status_code})")
+                    u_obj = u_resp.json()
+                    pub_uid = int(u_obj["id"])
+                broker_token_saved = project_onboarding.upsert_broker_project_token(
+                    gitlab_project_id=body.gitlab_project_id,
+                    repository=body.repository,
+                    default_branch=body.default_branch,
+                    publication_token=pub_tok,
+                    publication_user_id=pub_uid,
+                    gitlab_internal_url=gl_base,
+                )
+                broker_token_note = f"已写入 Broker 写权限 Token（GitLab UID {pub_uid}）" if broker_token_saved else "未找到 broker/runtime.json"
+            except Exception as exc:
+                broker_token_note = f"Broker Token 写入跳过：{exc}"
+
+        # FR-009 Step B: Optional immediate enable + Jenkins/Preview URL + recommended Skills + reusable catalog scan
+        want_v2_patch = (
+            body.enable_immediately
+            or bool(body.test_jenkins_job.strip())
+            or bool(body.test_preview_url.strip())
+            or bool(body.enabled_skill_ids)
+        )
+        catalog_scanned_count = 0
+        if project_id and want_v2_patch:
+            from . import engineering_assets, requirement_engine
+            rows = _db_query(
+                f"""
+                SELECT h.version AS config_version, r.config AS current_config
+                FROM project_config_heads h
+                JOIN project_config_revisions r ON r.project_id = h.project_id AND r.version = h.version
+                WHERE h.project_id = {project_id}
+                """
+            )
+            if rows:
+                old_ver = int(rows[0]["config_version"])
+                new_ver = old_ver + 1
+                cfg = dict(rows[0].get("current_config") or {})
+                if body.enable_immediately:
+                    cfg["enabled"] = True
+                    cfg["mode"] = "feishu-intake-enabled"
+                if body.test_jenkins_job.strip():
+                    cfg["test_jenkins_job"] = body.test_jenkins_job.strip()
+                if body.test_preview_url.strip():
+                    cfg["test_preview_url"] = body.test_preview_url.strip()
+
+                scanned_catalog = []
+                if body.enable_immediately:
+                    try:
+                        files = requirement_engine._gitlab_repo_files(
+                            body.gitlab_project_id,
+                            body.default_branch,
+                            allowed_paths=list(cfg.get("allowed_paths") or []) or None,
+                        )
+                        scanned_catalog = engineering_assets.scan_reusable_catalog(files, source_tag="auto_scanned")
+                        catalog_scanned_count = len(scanned_catalog)
+                    except Exception:
+                        scanned_catalog = []
+
+                if body.enabled_skill_ids or scanned_catalog:
+                    std_existing = engineering_assets.normalize_project_standards(cfg.get("engineering_standards"))
+                    std_merged = engineering_assets.normalize_project_standards({
+                        **std_existing,
+                        "enabled_skill_ids": list(body.enabled_skill_ids) if body.enabled_skill_ids else std_existing["enabled_skill_ids"],
+                        "reusable_catalog": scanned_catalog or std_existing["reusable_catalog"],
+                        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    })
+                    cfg["engineering_standards"] = std_merged
+
+                with _product_db("control") as conn:
+                    conn.execute(
+                        "INSERT INTO project_config_revisions(project_id,version,config,actor_id,actor_name,reason) "
+                        "VALUES(%s,%s,%s,0,%s,%s)",
+                        (project_id, new_ver, Jsonb(cfg), actor, "FR-009 一键接入向导：启用 v2、装配 Skill 与公共方法库"),
+                    )
+                    conn.execute(
+                        "UPDATE project_config_heads SET version=%s WHERE project_id=%s",
+                        (new_ver, project_id),
+                    )
+                    conn.execute(
+                        "INSERT INTO audit_logs(actor_id,actor_name,project_id,action,result,data) "
+                        "VALUES(0,%s,%s,'console.project.onboard','ok',%s)",
+                        (
+                            actor,
+                            project_id,
+                            Jsonb({
+                                "version": new_ver,
+                                "enabled": bool(cfg.get("enabled")),
+                                "broker_token_saved": broker_token_saved,
+                                "catalog_scanned_count": catalog_scanned_count,
+                                "app_group_id": body.app_group_id,
+                            }),
+                        ),
+                    )
+                res["config_version"] = new_ver
+                res["execution_enabled"] = bool(cfg.get("enabled"))
+                if body.enable_immediately:
+                    res["status"] = "registered-enabled"
+
+        # FR-009 Step C: Optional App Group binding
+        app_group_bound = ""
+        if project_id and body.app_group_id:
+            try:
+                from . import requirement_engine
+                groups = requirement_engine.list_app_groups()
+                target_grp = next((g for g in groups if int(g["id"]) == int(body.app_group_id)), None)
+                if target_grp:
+                    pids = [int(x) for x in (target_grp.get("project_ids") or [])]
+                    if project_id not in pids:
+                        pids.append(project_id)
+                        requirement_engine.save_app_group(
+                            group_id=int(target_grp["id"]),
+                            code=str(target_grp["code"]),
+                            name=str(target_grp["name"]),
+                            description=str(target_grp.get("description") or ""),
+                            feishu_chat_ids=list(target_grp.get("feishu_chat_ids") or []),
+                            project_ids=pids,
+                            enabled=bool(target_grp.get("enabled", True)),
+                            actor_name=actor,
+                        )
+                    app_group_bound = f"{target_grp['name']} ({target_grp['code']})"
+            except Exception:
+                pass
+
+        res["broker_token_saved"] = broker_token_saved
+        res["broker_token_note"] = broker_token_note
+        res["catalog_scanned_count"] = catalog_scanned_count
+        res["app_group_bound"] = app_group_bound
+        return res
 
     # Verify against live GitLab API first
     try:
